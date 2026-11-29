@@ -525,8 +525,8 @@ JSONC
         *) fail "the remote prologue did not choose the global version maximum when $guard_newer was newer" ;;
       esac
     done
-    # The launcher adds group/other write protection to the caller's umask and
-    # never loosens a stricter one.
+    # The launcher adds group/other read and write protection to the caller's
+    # umask (at least 077) and never loosens a stricter one.
     guard_umask_home="$tmp/guards-umask"
     guard_launcher="$guard_umask_home/.local/bin/roundhouse"
     mkdir -p "$guard_umask_home/.claude/plugins/cache/test/roundhouse/0.10.0/scripts"
@@ -535,7 +535,11 @@ JSONC
     HOME="$guard_umask_home" PATH=/usr/bin:/bin \
       ROUNDHOUSE_CONFIG="$tmp/launcher-config.json" \
       "$cli" launcher-install "$guard_launcher" test-host >/dev/null
-    for guard_mask in 002:0022 077:0077 027:0027; do
+    grep -Fq '8#077' "$guard_launcher" ||
+      fail "the emitted launcher does not contain 8#077"
+    ! grep -Fq '8#022' "$guard_launcher" ||
+      fail "the emitted launcher still contains 8#022"
+    for guard_mask in 002:0077 077:0077 027:0077 177:0177; do
       guard_got=$(umask "${guard_mask%%:*}"; HOME="$guard_umask_home" PATH=/usr/bin:/bin "$guard_launcher")
       [ "$guard_got" = "${guard_mask##*:}" ] ||
         fail "the launcher turned umask ${guard_mask%%:*} into $guard_got, not ${guard_mask##*:}"

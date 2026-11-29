@@ -94,7 +94,7 @@
     },
     {
       "path": "scripts/launcher-install",
-      "sha256": "6d7cc04bdcc554a25855061eaceac38a5cb71a9b8deddae5606d5d7b28869679"
+      "sha256": "0314c335e8a4c5c8ea733ee506c9832e5c4e4061061078c3b6a65c2cbc0b6528"
     },
     {
       "path": "scripts/lib/apply-claude.sh",

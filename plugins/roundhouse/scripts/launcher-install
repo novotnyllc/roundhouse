@@ -17,11 +17,11 @@ fi
 cat <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
-# Plugin installs and state written through Roundhouse stay non-writable by
-# group and others even where the login umask is 002 (the WSL default). The
-# write bits are added to the caller's mask, so a stricter umask such as 077
-# is kept.
-umask "$(printf '%04o' "$(( 8#$(umask) | 8#022 ))")"
+# Plugin installs and state written through Roundhouse stay owner-only
+# (files 600, directories 700) even where the login umask is 002 (the WSL
+# default) or 022. The bits are added to the caller's mask, so a stricter
+# umask such as 177 is kept.
+umask "$(printf '%04o' "$(( 8#$(umask) | 8#077 ))")"
 
 roundhouse_version_valid() {
   case "$1" in
