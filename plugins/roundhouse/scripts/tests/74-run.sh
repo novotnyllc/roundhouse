@@ -392,7 +392,7 @@ SH
 printf '%s\n' "$*" >>"$GREEDY_LOG"
 case "$1 $2" in
   '--caskroom ') printf '%s\n' "$GREEDY_CASKROOM" ;;
-  'list --cask') printf '%s\n' claude example ;;
+  'list --cask') [ -z "${GREEDY_LIST_FAIL:-}" ] || exit 1; printf '%s\n' claude example ;;
   'list --formula') ;;
   'outdated --cask')
     [ -z "${GREEDY_OUTDATED_SLEEP:-}" ] || sleep "$GREEDY_OUTDATED_SLEEP"
@@ -502,6 +502,25 @@ SH
       ! grep -q '^upgrade.*claude' "$run_greedy_log" &&
         grep -Fq '  hold  packages.claude — no app bundle known for cask claude' \
           "$run_root/greedy-out" || fail "a greedy cask with no known app was upgraded"
+
+      # The installed-cask query fails: the greedy cask is held, never sent
+      # to a plain upgrade, and the rest still upgrade.
+      GREEDY_LIST_FAIL=1 run_greedy "$run_greedy_defs"
+      ! grep -q '^upgrade.*claude' "$run_greedy_log" &&
+        grep -Fqx 'upgrade example' "$run_greedy_log" &&
+        grep -Fq '  hold  packages (greedy casks) — the installed-cask query failed; none upgraded this pass' \
+          "$run_root/greedy-out" || fail "a failed cask inventory let a greedy cask through ungated"
+
+      # A tap-qualified name joins on its token and is asked of brew as given.
+      run_greedy_qualified='{"packages":{"claude":{"homebrew":{"name":"homebrew/cask/claude","cask":true,"greedy":true}}}}'
+      GREEDY_RUNNING='Claude' run_greedy "$run_greedy_qualified"
+      ! grep -q '^upgrade.*claude' "$run_greedy_log" &&
+        grep -Fq 'outdated --cask --greedy --json=v2 homebrew/cask/claude' "$run_greedy_log" ||
+        fail "a tap-qualified greedy cask was upgraded while running"
+      run_greedy "$run_greedy_qualified"
+      grep -Fqx 'upgrade --cask --greedy homebrew/cask/claude' "$run_greedy_log" &&
+        [ "$(grep -c '^upgrade.*claude' "$run_greedy_log")" -eq 1 ] ||
+        fail "a closed tap-qualified greedy cask was not upgraded once, by its given name"
 
       # Not greedy: exactly the batch it always was, and no greedy query.
       run_greedy '{"packages":{"claude":{"homebrew":{"cask":true}}}}'

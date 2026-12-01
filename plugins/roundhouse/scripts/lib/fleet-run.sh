@@ -4824,19 +4824,29 @@ fleet_run_greedy_casks() {
   # needs_relaunch record. The record is journaled only when it changes.
   greedy_tmp=$3
   greedy_state=$(fleet_run_needs_relaunch_path)
-  bounded_brew_casks -1 </dev/null >"$greedy_tmp/greedy.casks" 2>/dev/null ||
-    : >"$greedy_tmp/greedy.casks"
-  # Installed as casks only; any other name keeps the path it always had.
-  LC_ALL=C awk -F'\t' 'FILENAME == ARGV[1] { c[$0] = 1; next }
-    ($1 in c) && !($1 in s) { s[$1] = 1; print }' \
-    "$greedy_tmp/greedy.casks" "$greedy_tmp/brew.greedy" >"$greedy_tmp/greedy.mine"
-  cut -f1 "$greedy_tmp/greedy.mine" >"$greedy_tmp/greedy.names"
+  # Out of the plain lists FIRST, whatever happens next: from here on a
+  # greedy cask is upgraded by this function or not at all.
+  cut -f1 "$greedy_tmp/brew.greedy" | LC_ALL=C sort -u >"$greedy_tmp/greedy.declared"
   for greedy_list in brew.batch brew.single; do
     [ -f "$greedy_tmp/$greedy_list" ] || continue
-    grep -Fvx -f "$greedy_tmp/greedy.names" "$greedy_tmp/$greedy_list" \
+    grep -Fvx -f "$greedy_tmp/greedy.declared" "$greedy_tmp/$greedy_list" \
       >"$greedy_tmp/$greedy_list.kept" || :
     mv "$greedy_tmp/$greedy_list.kept" "$greedy_tmp/$greedy_list"
   done
+  if ! bounded_brew_casks -1 </dev/null >"$greedy_tmp/greedy.casks" 2>/dev/null; then
+    printf '  hold  packages (greedy casks) — the installed-cask query failed; none upgraded this pass\n'
+    return 0
+  fi
+  # `<token>\t<package>\t<requested name>`, installed casks only. `brew list
+  # --cask -1` and `brew info` speak in bare tokens and a definition may name
+  # the cask tap-qualified, so they are joined on the token and brew is asked
+  # by the name the definition gave. A name not installed has nothing to
+  # upgrade; the fast pass installs it.
+  LC_ALL=C awk -F'\t' 'FILENAME == ARGV[1] { c[$0] = 1; next }
+    { t = $1; sub(/.*\//, "", t) }
+    (t in c) && !(t in s) { s[t] = 1; print t "\t" $2 "\t" $1 }' \
+    "$greedy_tmp/greedy.casks" "$greedy_tmp/brew.greedy" >"$greedy_tmp/greedy.mine"
+  cut -f3 "$greedy_tmp/greedy.mine" >"$greedy_tmp/greedy.names"
   : >"$greedy_tmp/greedy.relaunch"
   if [ -s "$greedy_tmp/greedy.names" ]; then
     greedy_names=()
@@ -4856,7 +4866,8 @@ fleet_run_greedy_casks() {
       return 0
     fi
     if [ -s "$greedy_tmp/greedy.outdated" ]; then
-      cut -f1 "$greedy_tmp/greedy.outdated" >"$greedy_tmp/greedy.outdated.names"
+      LC_ALL=C awk -F'\t' 'FILENAME == ARGV[1] { r[$1] = $3; next } ($1 in r) { print r[$1] }' \
+        "$greedy_tmp/greedy.mine" "$greedy_tmp/greedy.outdated" >"$greedy_tmp/greedy.outdated.names"
       greedy_outdated=()
       while IFS= read -r greedy_name; do greedy_outdated+=("$greedy_name"); done \
         <"$greedy_tmp/greedy.outdated.names"
@@ -4871,6 +4882,9 @@ fleet_run_greedy_casks() {
         [ -n "$greedy_name" ] || continue
         greedy_package=$(LC_ALL=C awk -F'\t' -v n="$greedy_name" '$1 == n { print $2; exit }' \
           "$greedy_tmp/greedy.mine")
+        greedy_requested=$(LC_ALL=C awk -F'\t' -v n="$greedy_name" '$1 == n { print $3; exit }' \
+          "$greedy_tmp/greedy.mine")
+        [ -n "$greedy_requested" ] || continue
         greedy_apps=$(LC_ALL=C awk -F'\t' -v n="$greedy_name" '$1 == n { print $2; exit }' \
           "$greedy_tmp/greedy.apps")
         if [ -z "$greedy_apps" ]; then
@@ -4900,11 +4914,11 @@ fleet_run_greedy_casks() {
             "$greedy_package" "$greedy_name"
         else
           greedy_rc=0
-          bounded_verb brew upgrade --cask --greedy "$greedy_name" >/dev/null 2>&1 </dev/null ||
+          bounded_verb brew upgrade --cask --greedy "$greedy_requested" >/dev/null 2>&1 </dev/null ||
             greedy_rc=$?
           [ "$greedy_rc" -ne 124 ] ||
             printf '  hold  packages.%s — brew upgrade --cask --greedy %s timed out\n' \
-              "$greedy_package" "$greedy_name"
+              "$greedy_package" "$greedy_requested"
         fi
       done 8<"$greedy_tmp/greedy.outdated"
     fi
