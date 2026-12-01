@@ -424,8 +424,11 @@ SH
       PATH="$run_greedy_bin:$PATH"
       GREEDY_LOG=$run_greedy_log
       GREEDY_CASKROOM=$run_root/caskroom
+      # shellcheck disable=SC2089,SC2090 # JSON text for the brew stub, not argv
       GREEDY_OUTDATED='{"formulae":[],"casks":[{"name":"claude","installed_versions":["1.0"],"current_version":"2.0"}]}'
+      # shellcheck disable=SC2089,SC2090 # JSON text for the brew stub, not argv
       GREEDY_INFO='{"formulae":[],"casks":[{"token":"claude","artifacts":[{"uninstall":[{"quit":"com.example.claude"}]},{"app":["Claude.app"]}]}]}'
+      # shellcheck disable=SC2089,SC2090 # JSON text for the brew stub, not argv
       export PATH GREEDY_LOG GREEDY_CASKROOM GREEDY_OUTDATED GREEDY_INFO
       run_greedy() {
         : >"$run_greedy_log"
