@@ -383,6 +383,143 @@ SH
       [ ! -s "$run_package_upgrade_marker" ] ||
         fail "full cadence ran brew for an apt-resolved package"
     )
+    # --- greedy casks: self-updating apps, upgraded only while closed --------
+    run_greedy_bin="$run_root/greedy-bin"
+    run_greedy_log="$run_root/greedy-log"
+    mkdir -p "$run_greedy_bin" "$run_root/greedy-tmp" "$run_root/caskroom"
+    cat >"$run_greedy_bin/brew" <<'SH'
+#!/bin/sh
+printf '%s\n' "$*" >>"$GREEDY_LOG"
+case "$1 $2" in
+  '--caskroom ') printf '%s\n' "$GREEDY_CASKROOM" ;;
+  'list --cask') printf '%s\n' claude example ;;
+  'list --formula') ;;
+  'outdated --cask')
+    [ -z "${GREEDY_OUTDATED_SLEEP:-}" ] || sleep "$GREEDY_OUTDATED_SLEEP"
+    printf '%s\n' "$GREEDY_OUTDATED"
+    exit 1 ;;
+  'outdated '*) printf '%s\n' '{"formulae":[],"casks":[]}' ;;
+  'info --cask') printf '%s\n' "$GREEDY_INFO" ;;
+esac
+exit 0
+SH
+    cat >"$run_greedy_bin/pgrep" <<'SH'
+#!/bin/sh
+printf 'pgrep %s\n' "$*" >>"$GREEDY_LOG"
+[ -n "${GREEDY_RUNNING:-}" ] || exit 1
+case "$*" in *"$GREEDY_RUNNING"*) exit 0 ;; esac
+exit 1
+SH
+    chmod 755 "$run_greedy_bin/brew" "$run_greedy_bin/pgrep"
+    run_greedy_fold='{"packages":{"claude":"enabled","example":"enabled"},"package_managers":["homebrew"]}'
+    run_greedy_defs='{"packages":{"claude":{"homebrew":{"cask":true,"greedy":true}}}}'
+    (
+      fleet_trust_prune_expired() { :; }
+      fleet_records_age() { :; }
+      fleet_enroll_process_joins() { :; }
+      fleet_seed_command() { :; }
+      fleet_run_proposals() { :; }
+      fleet_package_pinned() { return 1; }
+      fleet_doctor_command() { :; }
+      PATH="$run_greedy_bin:$PATH"
+      GREEDY_LOG=$run_greedy_log
+      GREEDY_CASKROOM=$run_root/caskroom
+      GREEDY_OUTDATED='{"formulae":[],"casks":[{"name":"claude","installed_versions":["1.0"],"current_version":"2.0"}]}'
+      GREEDY_INFO='{"formulae":[],"casks":[{"token":"claude","artifacts":[{"uninstall":[{"quit":"com.example.claude"}]},{"app":["Claude.app"]}]}]}'
+      export PATH GREEDY_LOG GREEDY_CASKROOM GREEDY_OUTDATED GREEDY_INFO
+      run_greedy() {
+        : >"$run_greedy_log"
+        fleet_run_full_pass "$run_store" vireo "$run_greedy_fold" "$1" \
+          "$run_root/layers" "$run_root/greedy-tmp" >"$run_root/greedy-out" 2>&1
+      }
+      run_greedy_relaunches() {
+        { fleet_journal_entries "$run_store" vireo || :; } |
+          jq -c 'select(.outcome == "needs_relaunch")' | grep -c . || :
+      }
+
+      # Outdated and closed: upgraded by name with --greedy, and out of the batch.
+      run_greedy "$run_greedy_defs"
+      grep -Fq 'outdated --cask --greedy --json=v2 claude' "$run_greedy_log" &&
+        grep -Fqx 'pgrep -f -- /Claude\.app/Contents/MacOS/' "$run_greedy_log" &&
+        grep -Fqx 'upgrade --cask --greedy claude' "$run_greedy_log" &&
+        grep -Fqx 'upgrade example' "$run_greedy_log" ||
+        fail "a greedy cask that is outdated and closed was not upgraded with --greedy"
+      [ "$(grep -c '^upgrade.*claude' "$run_greedy_log")" -eq 1 ] ||
+        fail "a greedy cask was also left in the plain brew upgrade batch"
+
+      # Outdated and open: not upgraded, nothing quit, journaled once.
+      GREEDY_RUNNING='Claude' run_greedy "$run_greedy_defs"
+      ! grep -q '^upgrade.*claude' "$run_greedy_log" &&
+        grep -Fqx 'upgrade example' "$run_greedy_log" ||
+        fail "a greedy cask was upgraded while its app was running"
+      ! grep -Eq '^(pkill|kill|osascript|open)' "$run_greedy_log" ||
+        fail "the greedy pass touched a running app"
+      grep -Fq '  note  packages.claude — claude is running; 1.0 -> 2.0 waits for a relaunch' \
+        "$run_root/greedy-out" || fail "a running greedy cask was not reported"
+      [ "$(run_greedy_relaunches)" -eq 1 ] ||
+        fail "a running greedy cask was not journaled needs_relaunch"
+      { fleet_journal_entries "$run_store" vireo || :; } |
+        jq -e 'select(.outcome == "needs_relaunch") | .item == "packages.claude" and
+          .installed == "1.0" and .available == "2.0"' >/dev/null ||
+        fail "the needs_relaunch record does not carry both versions"
+      fleet_run_needs_relaunch_summary | grep -Fqx 'waiting on a relaunch: claude 1.0 -> 2.0' ||
+        fail "fleet-doctor's needs-relaunch row does not name the waiting cask"
+      GREEDY_RUNNING='Claude' run_greedy "$run_greedy_defs"
+      [ "$(run_greedy_relaunches)" -eq 1 ] ||
+        fail "an unchanged needs_relaunch was journaled again"
+
+      # A failed or timed-out query upgrades nothing and keeps the record.
+      (
+        ROUNDHOUSE_SELFTEST=1 ROUNDHOUSE_TEST_QUERY_TIMEOUT=2 GREEDY_OUTDATED_SLEEP=6
+        export ROUNDHOUSE_SELFTEST ROUNDHOUSE_TEST_QUERY_TIMEOUT GREEDY_OUTDATED_SLEEP
+        run_greedy "$run_greedy_defs"
+      )
+      grep -Fq '  hold  packages (greedy casks) — brew outdated --greedy timed out; none upgraded this pass' \
+        "$run_root/greedy-out" && ! grep -q '^upgrade.*claude' "$run_greedy_log" &&
+        grep -Fqx 'upgrade example' "$run_greedy_log" ||
+        fail "a timed-out greedy query did not hold the greedy casks alone"
+      fleet_run_needs_relaunch_summary | grep -Fq 'claude 1.0 -> 2.0' ||
+        fail "a timed-out greedy query dropped the needs_relaunch record"
+
+      # Closed again: upgraded, and the record clears.
+      run_greedy "$run_greedy_defs"
+      grep -Fqx 'upgrade --cask --greedy claude' "$run_greedy_log" &&
+        fleet_run_needs_relaunch_summary |
+          grep -Fqx 'no self-updating cask is waiting on a relaunch' ||
+        fail "a closed greedy cask was not upgraded or its record did not clear"
+
+      # Current: nothing runs for it.
+      GREEDY_OUTDATED='{"formulae":[],"casks":[]}' run_greedy "$run_greedy_defs"
+      ! grep -q '^upgrade.*claude' "$run_greedy_log" && ! grep -q '^pgrep' "$run_greedy_log" ||
+        fail "a current greedy cask was upgraded or probed"
+
+      # No app bundle known: cannot be told closed, so held.
+      GREEDY_INFO='{"formulae":[],"casks":[{"token":"claude","artifacts":[]}]}' \
+        run_greedy "$run_greedy_defs"
+      ! grep -q '^upgrade.*claude' "$run_greedy_log" &&
+        grep -Fq '  hold  packages.claude — no app bundle known for cask claude' \
+          "$run_root/greedy-out" || fail "a greedy cask with no known app was upgraded"
+
+      # Not greedy: exactly the batch it always was, and no greedy query.
+      run_greedy '{"packages":{"claude":{"homebrew":{"cask":true}}}}'
+      grep -Fqx 'upgrade claude example' "$run_greedy_log" &&
+        ! grep -Fq -- '--greedy' "$run_greedy_log" && ! grep -q '^pgrep' "$run_greedy_log" ||
+        fail "a package without greedy: true changed behavior"
+    )
+    # `greedy:` is a cask attribute and a boolean; anything else holds.
+    fleet_resolve_package '{"packages":{"x":{"homebrew":{"cask":true,"greedy":true}}}}' x homebrew |
+      jq -e '.resolved == true and .attributes.greedy == true' >/dev/null ||
+      fail "a greedy cask definition did not resolve"
+    for run_greedy_bad in 'homebrew {"homebrew":{"greedy":true}}' \
+      'homebrew {"homebrew":{"cask":true,"greedy":"yes"}}' \
+      'winget {"winget":{"name":"X.X","greedy":true}}'; do
+      run_greedy_manager=${run_greedy_bad%% *}
+      run_greedy_bad="{\"packages\":{\"x\":${run_greedy_bad#* }}}"
+      ! fleet_resolve_package "$run_greedy_bad" x "$run_greedy_manager" >/dev/null ||
+        fail "an invalid greedy definition resolved: $run_greedy_bad"
+      [ -z "$(printf 'x\n' | fleet_resolve_packages "$run_greedy_bad" "$run_greedy_manager")" ] ||
+        fail "the batch resolver decided a greedy definition itself: $run_greedy_bad"
+    done
     run_unsafe_market=$(fleet_run_plugin_marketplaces \
       '{"plugins":{"example":"enabled"}}' \
       '{"plugins":{"example":{"marketplace":"../hosts"}}}')

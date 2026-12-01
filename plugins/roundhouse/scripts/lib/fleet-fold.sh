@@ -909,6 +909,25 @@ fleet_resolve_package() {
         }
       fi
     fi
+    # `greedy: true` marks a Homebrew cask that updates itself: the full pass
+    # asks `brew outdated --greedy` for it and upgrades it only while its app
+    # is closed (fleet_run_greedy_casks). It means nothing anywhere else, so
+    # anywhere else it is a definition error, like a malformed npm updater.
+    if printf '%s\n' "$resolve_spec" | jq -e '.attributes | has("greedy")' >/dev/null; then
+      case $resolve_manager in
+        homebrew | linuxbrew)
+          printf '%s\n' "$resolve_spec" | jq -e '(.attributes.greedy | type) == "boolean" and
+            (.attributes.greedy == false or .attributes.cask == true)' >/dev/null || {
+            resolve_detail="greedy for $resolve_concrete must be true or false, and true only on a cask"
+            continue
+          }
+          ;;
+        *)
+          resolve_detail="greedy applies only to a Homebrew cask, not $resolve_manager"
+          continue
+          ;;
+      esac
+    fi
     resolve_version=$(printf '%s\n' "$resolve_spec" | jq -r '.version // empty')
     resolve_pin=null
     if [ -n "$resolve_version" ]; then
@@ -972,6 +991,8 @@ fleet_resolve_packages() {
         | if (.unavailable // false) == true then
             walk_managers($i + 1; .detail // "explicitly unavailable on \($m)")
           elif $m == "npm" then "slow"
+          # `greedy:` is validated in shell (fleet_resolve_package).
+          elif (.attributes | type == "object" and has("greedy")) then "slow"
           else
             (.name | if type == "string" then . else tojson end) as $concrete |
             # The resolver reads the version with `jq -r ".version // empty"`.

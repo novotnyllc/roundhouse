@@ -1763,6 +1763,10 @@ EOF
       "$(printf '%s' "$doctor_overrides" | grep -c .) in the last $fleet_journal_override_window_days days: $(printf '%s' "$doctor_overrides" | tr '\n' ';')"
   fi
 
+  # Advisory: a self-updating cask the full pass left alone because its app
+  # was open (fleet_run_greedy_casks). Relaunching it is the operator's call.
+  fleet_doctor_row ok needs-relaunch "$(fleet_run_needs_relaunch_summary)"
+
   # --- rows that need the reviewed layers ---
   if [ -d "$doctor_tmp/layers" ]; then
     doctor_fold=$(fleet_fold "$doctor_tmp/layers" "$doctor_host" 2>/dev/null || printf '{}')
