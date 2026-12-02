@@ -542,42 +542,29 @@ JSON
     : >"$run_plugin_order_log"
     fleet_run_marketplace_repair_reset
     run_saved_running=$(declare -f fleet_run_claude_running)
-    # A live (or unknowable) Claude session defers the refresh: no uninstall.
-    for run_live in 0 75; do
-      eval "fleet_run_claude_running() { return $run_live; }"
-      run_status=0
-      CLAUDE_UPDATE_NOOP=1 CODEX_PLUGIN_SHA="$run_sha_new" CLAUDE_PLUGIN_CATALOG_FILE="$run_plugin_catalog" \
-        CLAUDE_CONFIG_DIR="$HOME/.claude" \
-        CLAUDE_PLUGIN_ENABLED_FILE="$run_plugin_enabled_file" \
-        CLAUDE_INSTALL_MARKER="$run_plugin_install_marker" \
-        fleet_run_apply_item "$run_store" vireo "$run_plugin_defs" plugins.example \
-          '"enabled"' '' >/dev/null 2>"$run_root/refresh-err" || run_status=$?
-      [ "$run_status" -eq 74 ] && ! grep -q '^uninstall ' "$run_plugin_order_log" &&
-        grep -q 'not reinstalling while a claude session may be running' "$run_root/refresh-err" ||
-        fail "a plugin refresh did not defer for a live session (probe $run_live, got $run_status): $(tr '\n' ';' <"$run_plugin_order_log")"
-      fleet_run_marketplace_repair_reset
-      : >"$run_plugin_order_log"
-    done
-    fleet_run_claude_running() { return 1; }
-    # Claude Code inside the desktop app (Claude.app) counts as a live
-    # session too, as does a probe that cannot rule it out.
     run_saved_desktop=$(declare -f fleet_run_claude_desktop_running)
-    for run_live in 0 75; do
-      eval "fleet_run_claude_desktop_running() { return $run_live; }"
-      run_status=0
-      CLAUDE_UPDATE_NOOP=1 CODEX_PLUGIN_SHA="$run_sha_new" CLAUDE_PLUGIN_CATALOG_FILE="$run_plugin_catalog" \
-        CLAUDE_CONFIG_DIR="$HOME/.claude" \
-        CLAUDE_PLUGIN_ENABLED_FILE="$run_plugin_enabled_file" \
-        CLAUDE_INSTALL_MARKER="$run_plugin_install_marker" \
-        fleet_run_apply_item "$run_store" vireo "$run_plugin_defs" plugins.example \
-          '"enabled"' '' >/dev/null 2>"$run_root/refresh-err" || run_status=$?
-      [ "$run_status" -eq 74 ] && ! grep -q '^uninstall ' "$run_plugin_order_log" &&
-        grep -q 'refresh skipped: Claude Desktop (Claude.app) is running or cannot be ruled out' "$run_root/refresh-err" ||
-        fail "a plugin refresh did not defer for Claude Desktop (probe $run_live, got $run_status): $(tr '\n' ';' <"$run_plugin_order_log") $(cat "$run_root/refresh-err")"
-      fleet_run_marketplace_repair_reset
-      : >"$run_plugin_order_log"
-    done
-    fleet_run_claude_desktop_running() { return 1; }
+    # Same version + new SHA, with both session probes reporting running:
+    # refresh anyway. Plugins do not need the apps closed to be refreshed.
+    fleet_run_claude_running() { return 0; }
+    fleet_run_claude_desktop_running() { return 0; }
+    run_status=0
+    CLAUDE_UPDATE_NOOP=1 CODEX_PLUGIN_SHA="$run_sha_new" CLAUDE_PLUGIN_CATALOG_FILE="$run_plugin_catalog" \
+      CLAUDE_CONFIG_DIR="$HOME/.claude" \
+      CLAUDE_PLUGIN_ENABLED_FILE="$run_plugin_enabled_file" \
+      CLAUDE_INSTALL_MARKER="$run_plugin_install_marker" \
+      fleet_run_apply_item "$run_store" vireo "$run_plugin_defs" plugins.example \
+        '"enabled"' '' >/dev/null 2>"$run_root/refresh-err" || run_status=$?
+    [ "$run_status" -eq 0 ] &&
+      [ "$(grep -E '^(update|uninstall|install) ' "$run_plugin_order_log" | tr '\n' ';')" = \
+        'update example@test-market;uninstall example@test-market;install example@test-market;' ] ||
+      fail "a no-op plugin update with live claude and Claude.app was not refreshed (got $run_status): $(tr '\n' ';' <"$run_plugin_order_log") $(cat "$run_root/refresh-err")"
+    grep -q "claude plugin update left example@test-market at $run_sha_old, not $run_sha_new; reinstalling it once this pass" \
+      "$run_root/refresh-err" || fail "the live-session plugin refresh was not logged: $(cat "$run_root/refresh-err")"
+    [ "$(jq -r '.plugins["example@test-market"][0].gitCommitSha' "$run_plugin_installed")" = "$run_sha_new" ] ||
+      fail "the live-session plugin refresh did not reach the catalog identity"
+    printf '%s\n' "{\"version\":2,\"plugins\":{\"example@test-market\":[{\"scope\":\"user\",\"version\":\"1.2.3\",\"gitCommitSha\":\"$run_sha_old\"}]}}" >"$run_plugin_installed"
+    fleet_run_marketplace_repair_reset
+    : >"$run_plugin_order_log"
     # A plugin with saved options or secrets is not refreshed (uninstall
     # drops them), and neither is one whose options cannot be read.
     for run_opts in configured fail; do
@@ -700,8 +687,8 @@ JSON
     [ "$(sed -n '2,$p' "$run_plugin_order_log" | tr '\n' ';')" = \
       'uninstall example@test-market;install example@test-market;' ] ||
       fail "hook approval ran before stale post-update identity was rejected, or the refresh was not tried once: $(tr '\n' ';' <"$run_plugin_order_log")"
-    # The no-session stub stays in force through the fixture above, so a
-    # claude process on the test host cannot defer its refresh.
+    # The running-session stubs stay in force through the fixture above;
+    # a live session no longer defers a refresh. Restore the real probes.
     eval "$run_saved_running"
     eval "$run_saved_desktop"
 

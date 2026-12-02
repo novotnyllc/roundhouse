@@ -295,8 +295,10 @@ once the host reconnects.
   commit.
 - **Held items.** A held "marketplace identity unavailable" item re-registers and refreshes before
   holding again.
-- **Live sessions.** Uninstalls and version-replacing updates wait, for up to 24 h, while a
-  `claude` or `codex` process is running.
+- **Live sessions.** Uninstalls of an enabled plugin wait, for up to 24 h, while a
+  `claude` or `codex` process is running. A same-version refresh (`claude plugin
+  update` left the old bytes, then uninstall + install) does not wait: plugins do
+  not need the apps closed to be refreshed.
 
 ### 3.6 Versions and the canary
 
