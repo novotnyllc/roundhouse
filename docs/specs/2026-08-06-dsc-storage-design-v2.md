@@ -592,6 +592,8 @@ packages:
   # pass ask `brew outdated --cask --greedy` for it and upgrade it only while
   # its app is closed; while it runs, the pass journals `needs_relaunch` and
   # fleet-doctor lists it. Nothing is ever quit, killed, focused or opened.
+  # Upgrades use --no-quit: an app opened after the probe keeps running on
+  # the old bundle until a later relaunch.
   claude:
     homebrew: {cask: true, greedy: true}
 

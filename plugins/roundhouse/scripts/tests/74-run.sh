@@ -396,16 +396,20 @@ case "$1 $2" in
   'list --formula') ;;
   'outdated --cask')
     [ -z "${GREEDY_OUTDATED_SLEEP:-}" ] || sleep "$GREEDY_OUTDATED_SLEEP"
+    [ -z "${GREEDY_OUTDATED_EMPTY:-}" ] || exit 1
     printf '%s\n' "$GREEDY_OUTDATED"
     exit 1 ;;
   'outdated '*) printf '%s\n' '{"formulae":[],"casks":[]}' ;;
-  'info --cask') printf '%s\n' "$GREEDY_INFO" ;;
+  'info --cask')
+    printf '%s\n' "$GREEDY_INFO"
+    [ -z "${GREEDY_INFO_FAIL:-}" ] || exit 1 ;;
 esac
 exit 0
 SH
     cat >"$run_greedy_bin/pgrep" <<'SH'
 #!/bin/sh
 printf 'pgrep %s\n' "$*" >>"$GREEDY_LOG"
+[ -z "${GREEDY_PGREP_FAIL:-}" ] || exit 2
 [ -n "${GREEDY_RUNNING:-}" ] || exit 1
 case "$*" in *"$GREEDY_RUNNING"*) exit 0 ;; esac
 exit 1
@@ -440,13 +444,13 @@ SH
           jq -c 'select(.outcome == "needs_relaunch")' | grep -c . || :
       }
 
-      # Outdated and closed: upgraded by name with --greedy, and out of the batch.
+      # Outdated and closed: upgraded by name with --no-quit, and out of the batch.
       run_greedy "$run_greedy_defs"
       grep -Fq 'outdated --cask --greedy --json=v2 claude' "$run_greedy_log" &&
         grep -Fqx 'pgrep -f -- /Claude\.app/Contents/MacOS/' "$run_greedy_log" &&
-        grep -Fqx 'upgrade --cask --greedy claude' "$run_greedy_log" &&
+        grep -Fqx 'upgrade --cask --greedy --no-quit claude' "$run_greedy_log" &&
         grep -Fqx 'upgrade example' "$run_greedy_log" ||
-        fail "a greedy cask that is outdated and closed was not upgraded with --greedy"
+        fail "a greedy cask that is outdated and closed was not upgraded with --greedy --no-quit"
       [ "$(grep -c '^upgrade.*claude' "$run_greedy_log")" -eq 1 ] ||
         fail "a greedy cask was also left in the plain brew upgrade batch"
 
@@ -484,17 +488,45 @@ SH
       fleet_run_needs_relaunch_summary | grep -Fq 'claude 1.0 -> 2.0' ||
         fail "a timed-out greedy query dropped the needs_relaunch record"
 
+      GREEDY_OUTDATED_EMPTY=1 run_greedy "$run_greedy_defs"
+      grep -Fq '  hold  packages (greedy casks) — brew outdated --greedy failed; none upgraded this pass' \
+        "$run_root/greedy-out" && ! grep -q '^upgrade.*claude' "$run_greedy_log" &&
+        grep -Fqx 'upgrade example' "$run_greedy_log" ||
+        fail "an empty greedy query did not hold the greedy casks alone"
+      fleet_run_needs_relaunch_summary | grep -Fq 'claude 1.0 -> 2.0' ||
+        fail "an empty greedy query dropped the needs_relaunch record"
+
+      # An unknown app status holds the cask and keeps its last record.
+      GREEDY_INFO_FAIL=1 run_greedy "$run_greedy_defs"
+      grep -Fq '  hold  packages.claude — no app bundle known for cask claude' \
+        "$run_root/greedy-out" && ! grep -q '^upgrade.*claude' "$run_greedy_log" &&
+        grep -Fqx 'upgrade example' "$run_greedy_log" ||
+        fail "a failed greedy info query did not hold the greedy cask alone"
+      fleet_run_needs_relaunch_summary | grep -Fq 'claude 1.0 -> 2.0' ||
+        fail "a failed greedy info query dropped the needs_relaunch record"
+
+      GREEDY_PGREP_FAIL=1 run_greedy "$run_greedy_defs"
+      grep -Fq '  hold  packages.claude — could not tell whether claude is running' \
+        "$run_root/greedy-out" && ! grep -q '^upgrade.*claude' "$run_greedy_log" &&
+        grep -Fqx 'upgrade example' "$run_greedy_log" ||
+        fail "a failed greedy app probe did not hold the greedy cask alone"
+      fleet_run_needs_relaunch_summary | grep -Fq 'claude 1.0 -> 2.0' ||
+        fail "a failed greedy app probe dropped the needs_relaunch record"
+
       # Closed again: upgraded, and the record clears.
       run_greedy "$run_greedy_defs"
-      grep -Fqx 'upgrade --cask --greedy claude' "$run_greedy_log" &&
+      grep -Fqx 'upgrade --cask --greedy --no-quit claude' "$run_greedy_log" &&
         fleet_run_needs_relaunch_summary |
           grep -Fqx 'no self-updating cask is waiting on a relaunch' ||
         fail "a closed greedy cask was not upgraded or its record did not clear"
 
-      # Current: nothing runs for it.
+      # Current: nothing runs for it, and the old record clears.
+      GREEDY_RUNNING='Claude' run_greedy "$run_greedy_defs"
       GREEDY_OUTDATED='{"formulae":[],"casks":[]}' run_greedy "$run_greedy_defs"
       ! grep -q '^upgrade.*claude' "$run_greedy_log" && ! grep -q '^pgrep' "$run_greedy_log" ||
         fail "a current greedy cask was upgraded or probed"
+      fleet_run_needs_relaunch_summary | grep -Fqx 'no self-updating cask is waiting on a relaunch' ||
+        fail "an empty outdated casks list did not clear the needs_relaunch record"
 
       # No app bundle known: cannot be told closed, so held.
       GREEDY_INFO='{"formulae":[],"casks":[{"token":"claude","artifacts":[]}]}' \
@@ -502,6 +534,8 @@ SH
       ! grep -q '^upgrade.*claude' "$run_greedy_log" &&
         grep -Fq '  hold  packages.claude — no app bundle known for cask claude' \
           "$run_root/greedy-out" || fail "a greedy cask with no known app was upgraded"
+      fleet_run_needs_relaunch_summary | grep -Fqx 'no self-updating cask is waiting on a relaunch' ||
+        fail "a greedy cask with no known app gained a needs_relaunch record"
 
       # The installed-cask query fails: the greedy cask is held, never sent
       # to a plain upgrade, and the rest still upgrade.
@@ -518,14 +552,14 @@ SH
         grep -Fq 'outdated --cask --greedy --json=v2 homebrew/cask/claude' "$run_greedy_log" ||
         fail "a tap-qualified greedy cask was upgraded while running"
       run_greedy "$run_greedy_qualified"
-      grep -Fqx 'upgrade --cask --greedy homebrew/cask/claude' "$run_greedy_log" &&
+      grep -Fqx 'upgrade --cask --greedy --no-quit homebrew/cask/claude' "$run_greedy_log" &&
         [ "$(grep -c '^upgrade.*claude' "$run_greedy_log")" -eq 1 ] ||
         fail "a closed tap-qualified greedy cask was not upgraded once, by its given name"
 
       # Not greedy: exactly the batch it always was, and no greedy query.
       run_greedy '{"packages":{"claude":{"homebrew":{"cask":true}}}}'
       grep -Fqx 'upgrade claude example' "$run_greedy_log" &&
-        ! grep -Fq -- '--greedy' "$run_greedy_log" && ! grep -q '^pgrep' "$run_greedy_log" ||
+        ! grep -Eq -- '--greedy|--no-quit|^pgrep' "$run_greedy_log" ||
         fail "a package without greedy: true changed behavior"
     )
     # `greedy:` is a cask attribute and a boolean; anything else holds.

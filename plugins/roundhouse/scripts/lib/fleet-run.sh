@@ -4815,10 +4815,13 @@ fleet_run_greedy_casks() {
   # taken out of TMP/brew.batch and TMP/brew.single and decided here:
   #
   #   current           nothing runs
-  #   outdated, closed  `brew upgrade --cask --greedy NAME`
+  #   outdated, closed  `brew upgrade --cask --greedy --no-quit NAME`
   #   outdated, open    not upgraded: a cask upgrade may quit the app (its
   #                     `uninstall quit:`), and this never quits, kills,
   #                     focuses or opens one. Recorded as needs_relaunch.
+  #
+  # If opened after the probe, --no-quit leaves the app running on the old
+  # bundle until a later relaunch.
   #
   # A query that fails or times out upgrades nothing and keeps the last
   # needs_relaunch record. The record is journaled only when it changes.
@@ -4857,7 +4860,9 @@ fleet_run_greedy_casks() {
       </dev/null >"$greedy_tmp/greedy.outdated.json" 2>/dev/null || greedy_rc=$?
     # `brew outdated` exits 1 when it lists something; only JSON decides.
     if [ "$greedy_rc" -eq 124 ] ||
-      ! jq -r '.casks | if type == "array" then .[] else error("no casks") end |
+      ! jq -es 'length == 1 and (.[0] | type == "object" and (.casks | type == "array"))' \
+        <"$greedy_tmp/greedy.outdated.json" >/dev/null 2>&1 ||
+      ! jq -r '.casks[] |
         [(.name | split("/") | last), ((.installed_versions // []) | join(",")),
          (.current_version // "")] | @tsv' \
         <"$greedy_tmp/greedy.outdated.json" >"$greedy_tmp/greedy.outdated" 2>/dev/null; then
@@ -4873,10 +4878,12 @@ fleet_run_greedy_casks() {
         <"$greedy_tmp/greedy.outdated.names"
       # The bundles each cask installs: a target when it names one, its
       # source otherwise, and both when it gives both (either may be open).
-      bounded_query brew info --cask --json=v2 "${greedy_outdated[@]}" </dev/null 2>/dev/null |
+      bounded_query brew info --cask --json=v2 "${greedy_outdated[@]}" \
+        </dev/null >"$greedy_tmp/greedy.info.json" 2>/dev/null &&
         jq -r '.casks[]? | [.token, ([.artifacts[]? | objects | .app? // empty | .[] |
           if type == "string" then . elif type == "object" then (.target // empty) else empty end |
-          strings] | join("\u001f"))] | @tsv' >"$greedy_tmp/greedy.apps" 2>/dev/null ||
+          strings] | join("\u001f"))] | @tsv' \
+          <"$greedy_tmp/greedy.info.json" >"$greedy_tmp/greedy.apps" 2>/dev/null ||
         : >"$greedy_tmp/greedy.apps"
       while IFS=$'\t' read -r greedy_name greedy_installed greedy_available <&8; do
         [ -n "$greedy_name" ] || continue
@@ -4890,6 +4897,8 @@ fleet_run_greedy_casks() {
         if [ -z "$greedy_apps" ]; then
           printf '  hold  packages.%s — no app bundle known for cask %s, so it cannot be told closed; not upgraded\n' \
             "$greedy_package" "$greedy_name"
+          LC_ALL=C awk -F'\t' -v n="$greedy_name" '$1 == n' "$greedy_state" \
+            >>"$greedy_tmp/greedy.relaunch" 2>/dev/null || :
           continue
         fi
         greedy_open=false
@@ -4912,9 +4921,11 @@ fleet_run_greedy_casks() {
         elif [ "$greedy_unknown" = true ]; then
           printf '  hold  packages.%s — could not tell whether %s is running; not upgraded\n' \
             "$greedy_package" "$greedy_name"
+          LC_ALL=C awk -F'\t' -v n="$greedy_name" '$1 == n' "$greedy_state" \
+            >>"$greedy_tmp/greedy.relaunch" 2>/dev/null || :
         else
           greedy_rc=0
-          bounded_verb brew upgrade --cask --greedy "$greedy_requested" >/dev/null 2>&1 </dev/null ||
+          bounded_verb brew upgrade --cask --greedy --no-quit "$greedy_requested" >/dev/null 2>&1 </dev/null ||
             greedy_rc=$?
           [ "$greedy_rc" -ne 124 ] ||
             printf '  hold  packages.%s — brew upgrade --cask --greedy %s timed out\n' \
@@ -4923,9 +4934,8 @@ fleet_run_greedy_casks() {
       done 8<"$greedy_tmp/greedy.outdated"
     fi
   fi
-  # The record is rewritten only from a complete answer, and journaled only
-  # where it changed: a cask left open for days is one record, not one per
-  # pass.
+  # Unknown app status keeps the previous row. The record is journaled only
+  # where it changed: a cask left open for days is one record, not one per pass.
   mkdir -p "${greedy_state%/*}" 2>/dev/null || :
   LC_ALL=C awk -F'\t' 'FILENAME == ARGV[1] { o[$0] = 1; next } !($0 in o)' \
     "$greedy_state" "$greedy_tmp/greedy.relaunch" 2>/dev/null >"$greedy_tmp/greedy.new" ||
