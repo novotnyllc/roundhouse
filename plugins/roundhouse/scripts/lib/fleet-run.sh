@@ -5082,10 +5082,17 @@ fleet_seed_inventory_timeouts() {
   done
 }
 
+# An fnm runtime record would resolve to a system node package. An npm
+# global needs a hand-authored npm definition to resolve to the npm manager.
+fleet_seed_package_records='
+  .[] | select(.status == "present" and .kind == "package") |
+  select((((.id // "") | startswith("fnm:") or startswith("npm:")) or
+    .data.manager == "fnm" or .data.manager == "npm") | not)'
+
 fleet_seed_command() (
   # `roundhouse fleet-seed` — §10.2/§12. Discovery writes this host's OWN
-  # `hosts/<name>.yaml` and `applied/<host>.yaml` to match what is installed —
-  # for PACKAGES, so the first convergence after seeding is a no-op for them
+  # `hosts/<name>.yaml` and `applied/<host>.yaml` to capture selected installed
+  # packages, so the first convergence after seeding is a no-op for them
   # BY CONSTRUCTION. That is the safety property worth paying for: a seeding
   # pass that treated the larger host as truth would install 83 packages
   # someone deliberately kept off a machine, and the reverse mistake deletes 83.
@@ -5135,45 +5142,18 @@ fleet_seed_command() (
       fleet_seed_inventory_timeouts "$seed_store" "$seed_host" "$seed_tmp/snapshot.jsonl" || :
   fi
 
-  # ponytail: plugins, standalone skills and packages — the three surfaces the
-  # shipped collector observes. `agents`, `mcp_servers` and `hooks` have no
-  # observed-state side at all (declared boundary B-3), so seeding them would
-  # be inventing state rather than reading it.
-  # The plugins apply surface is Claude-owned. Codex rows share plugin names
-  # but can name a different marketplace or state; reducing both harnesses
-  # into this map would overwrite Claude's record and ask its manager to
-  # install Codex-only plugins. Unknown ownership cannot prove a Claude want.
-  seed_desired=$(jq -sc '
-    # `.enabled // true` would read FALSE as absent — jq'\''s alternative operator
-    # treats false and null alike, and a disabled plugin would seed as enabled.
-    def state($e): if $e.data.enabled == false then "disabled" else "enabled" end;
-    reduce (.[] | select(.status == "present")) as $r ({};
-      if $r.kind == "plugin" and $r.data.agent == "claude" then
-        .plugins[$r.data.name] = (if ($r.data.marketplace // "") == "" then state($r)
-          else {state: state($r), marketplace: $r.data.marketplace} end)
-      elif $r.kind == "skill" then .skills[$r.data.name] = "enabled"
-      # The fnm runtime record (`fnm:node`) is a package record only so the
-      # sealed updates lane can carry a switch. It is never a package: seeding
-      # it would manufacture `packages.node`, which Homebrew resolves to its
-      # own `node` formula. `runtimes.node` is not seeded either; the store
-      # gains `runtimes:` by hand, once every host understands the category.
-      # An npm global is not seeded either: npm manages a package only through
-      # a definition with an `npm:` entry, which seeding cannot author, so a
-      # seeded `packages.<npm name>` would resolve to a system manager and
-      # own the global without ever carrying it across a Node switch.
-      elif $r.kind == "package" and
-        (((($r.id // "") | startswith("fnm:") or startswith("npm:")) or
-          $r.data.manager == "fnm" or $r.data.manager == "npm") | not) then
-        .packages[$r.data.name] = "enabled"
-      else . end)' "$seed_tmp/snapshot.jsonl")
-  # §3.1/§8.2 P0: RE-SEED NO LONGER WRITES THE AGENT KEYS. A seed snapshots
-  # whatever this machine has installed into its own host layer, the narrowest
-  # one, so every re-seed re-added a plugin the fleet had retired and
-  # overrode every change made anywhere else. `plugins` and `skills` are
-  # dropped here, after the reducer, and nothing else is: packages and the
-  # host facts below seed exactly as before, and an agent entry already in the
-  # host file is left alone (re-seed upserts, it never removes).
-  seed_desired=$(printf '%s\n' "$seed_desired" | jq -c 'del(.plugins, .skills)')
+  seed_scope=$(jq -r --arg host "$seed_host" '
+    .machines[$host].seed_scope // "manual"
+    ' "$(config_path)" 2>/dev/null) || seed_scope=manual
+
+  # For each eligible name, any present record can qualify it for seeding.
+  seed_packages=$(jq -sc --arg scope "$seed_scope" "
+    reduce ($fleet_seed_package_records)"' as $r ({};
+      .[$r.data.name] |= (. == true or $scope == "all" or
+        $r.data.manual == true or ($r.data | has("manual") | not)))
+    ' "$seed_tmp/snapshot.jsonl")
+  seed_desired=$(printf '%s\n' "$seed_packages" | jq -c '
+    reduce (to_entries[] | select(.value)) as $p ({}; .packages[$p.key] = "enabled")')
 
   # MACHINE TRUTH, seeded from the one file that already states it. `platform`
   # and `groups` are host FACTS rather than desired items — the fold reads them
@@ -5267,9 +5247,14 @@ fleet_seed_command() (
     fleet_record_write "$seed_applied" "$seed_record"
   fi
 
+  seed_count=$(awk 'END {print NR}' "$seed_tmp/items")
   printf 'roundhouse: seeded %s items into %s and applied/%s.yaml (working copy only — the next run publishes them)\n' \
-    "$(fleet_items "$seed_desired" | grep -c . || printf 0)" \
-    "${seed_file#"$seed_store/"}" "$seed_host"
+    "$seed_count" "${seed_file#"$seed_store/"}" "$seed_host"
+  if [ "$seed_scope" = manual ]; then
+    seed_skipped=$(printf '%s\n' "$seed_packages" | jq 'map(select(. == false)) | length')
+    printf 'roundhouse: seed scope manual: %s package(s) seeded, %s dependency/unknown package(s) not seeded\n' \
+      "$seed_count" "$seed_skipped" >&2
+  fi
 )
 
 fleet_adopt_pin_command() (

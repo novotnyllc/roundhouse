@@ -926,6 +926,278 @@ p0jj_disown() {
   [ ! -e "$vireo/orphan-probe.yaml" ] || fail "the stale-head probe left its file in the working copy"
 }
 
+p0jj_prune_seeded() {
+  prune_host=$(runjj_lib vireo fleet_host_name)
+  prune_host_file="$vireo/hosts/$prune_host.yaml"
+  prune_applied=$(fleet_applied_path "$vireo" "$prune_host")
+  prune_config="$rjj/prune-config.json"
+  prune_snapshot="$rjj/prune-snapshot.jsonl"
+  prune_main=$(fleet_vcs_heads_local "$vireo")
+  prune_at=$(fleet_now)
+  mkdir -p "$vireo/hosts/$prune_host" "$vireo/os" "$vireo/definitions" "$rjj/no-package-manager"
+  cat >"$rjj/no-package-manager/brew" <<'STUB'
+#!/bin/sh
+printf '%s\n' "$*" >>"$ROUNDHOUSE_TEST_PRUNE_PACKAGE_CALLS"
+exit 99
+STUB
+  chmod +x "$rjj/no-package-manager/brew"
+  PATH="$rjj/no-package-manager:$PATH"
+  ROUNDHOUSE_TEST_PRUNE_PACKAGE_CALLS="$rjj/package-manager-called"
+  export PATH ROUNDHOUSE_TEST_PRUNE_PACKAGE_CALLS
+  jq -cn --arg host "$prune_host" '
+    {version:1,machines:{($host):{platform:"macos",transport:"local",package_managers:["homebrew"]}}}
+  ' >"$prune_config"
+  # Keep the baseline config item desired alongside the packages.
+  cat >"$vireo/fleet.yaml" <<'YAML'
+policy:
+  canary_wait_hours: 0
+  max_removals_per_run: 100
+  max_removal_fraction: 1
+packages:
+  shared-fleet: enabled
+config_files:
+  ~/.claude/settings.json:
+    keys:
+      env.DISABLE_TELEMETRY: managed
+YAML
+  printf 'packages:\n  shared-group: enabled\n' >"$vireo/groups/development.yaml"
+  printf 'packages:\n  shared-os: enabled\n' >"$vireo/os/macos.yaml"
+  printf 'packages:\n  split-only: enabled\n' >"$vireo/hosts/$prune_host/split.yaml"
+  printf 'platform: macos\npackages:\n  dependency-1: enabled\n' >"$vireo/hosts/wren.yaml"
+  printf 'items: {}\n' >"$vireo/applied/wren.yaml"
+  mkdir -p "$vireo/journal/wren"
+  printf '[]\n' >"$vireo/journal/wren/2001-02-01.yaml"
+  printf 'packages: {}\n' >"$vireo/definitions/packages.yaml"
+  cat >"$prune_host_file" <<'YAML'
+platform: macos
+groups: [development, canary]
+package_managers: [homebrew]
+packages:
+  shared-fleet: enabled
+  shared-group: enabled
+  shared-os: enabled
+  split-only: enabled
+  unowned: enabled
+  manual-present: enabled
+  mixed-manual: enabled
+  mixed-unknown: enabled
+  unknown-null: enabled
+  unknown-key: enabled
+  uninstalled: enabled
+  npm-only: enabled
+  fnm-only: enabled
+  disabled-form: disabled
+  pinned-form: {version: v1}
+  absent-form: absent
+  "wild*card": enabled
+  wildXcard: enabled
+YAML
+  for prune_idx in $(seq 1 101); do
+    printf '  dependency-%s: enabled\n' "$prune_idx"
+  done >>"$prune_host_file"
+  # More than the cap's absolute term, plus shared, split-only and unowned
+  # candidates. Construct applied in one batch to keep the test fast.
+  prune_owned=$(jq -cn '
+    [range(1;102) | "dependency-\(.)"] + ["shared-fleet","shared-group","shared-os","split-only","mixed-manual"]')
+  fleet_record_write "$prune_applied" \
+    "$(fleet_record_read "$prune_applied" '{}' | jq -c --argjson owned "$prune_owned" --arg at "$prune_at" '
+      reduce $owned[] as $name (.;
+        .items["packages."+$name] = {digest:("digest-"+$name),at:$at})
+    ')"
+  fleet_journal_append "$vireo" "$prune_host" \
+    "$(jq -cn --arg at "$prune_at" '
+      {item:"packages.mixed-manual",digest:"digest-mixed-manual",outcome:"applied",at:$at}
+    ')"
+  jq -cn '
+    def package($name;$manual): {kind:"package",status:"present",data:{name:$name,manual:$manual}};
+    (range(1;102) | package("dependency-\(.)";false)),
+    (["shared-fleet","shared-group","shared-os","split-only","unowned","mixed-manual",
+      "mixed-unknown","unknown-key","disabled-form","pinned-form","absent-form",
+      "wild*card"][] | package(.;false)),
+    package("manual-present";true),
+    package("wildXcard";true),
+    package("mixed-manual";true),
+    package("mixed-unknown";null),
+    package("unknown-null";null),
+    (package("unknown-key";null) | del(.data.manual)),
+    (package("uninstalled";false) | .status = "absent"),
+    (package("dependency-1";true) | .status = "absent"),
+    (package("npm-only";false) | .id = "npm:npm-only"),
+    (package("fnm-only";false) | .data.manager = "fnm")
+  ' >"$prune_snapshot"
+
+  prune_cli() {
+    runjj vireo env ROUNDHOUSE_CONFIG="$prune_config" \
+      ROUNDHOUSE_SEED_SNAPSHOT="$prune_snapshot" "$cli" "$@"
+  }
+  prune_checksums() (
+    cd "$vireo" || exit 1
+    find . \( -name .jj -o -name .git \) -prune -o -type f -print | LC_ALL=C sort |
+      while IFS= read -r prune_file; do shasum "$prune_file"; done
+  )
+  prune_unrelated() {
+    awk -v host="$prune_host" '
+      $2 != "./hosts/"host".yaml" && $2 != "./applied/"host".yaml" &&
+        index($2, "./journal/"host"/") != 1
+    ' "$1"
+  }
+  prune_checksums >"$rjj/before-prune"
+  prune_lock="$vireo.lock"
+  sleep 300 &
+  prune_holder=$!
+  runjj_lib vireo fleet_lock_acquire "$prune_lock" "$prune_holder"
+  prune_preview_status=0
+  prune_out=$(prune_cli fleet-prune-seeded 2>&1) || prune_preview_status=$?
+  prune_status=0
+  prune_cli fleet-prune-seeded --apply >"$rjj/prune.err" 2>&1 || prune_status=$?
+  kill "$prune_holder" 2>/dev/null || :
+  wait "$prune_holder" 2>/dev/null || :
+  rm -rf "$prune_lock"
+  [ "$prune_preview_status" -eq 0 ] ||
+    fail "fleet-prune-seeded preview waited for the run lock: $prune_out"
+  [ "$prune_status" -eq 75 ] ||
+    fail "fleet-prune-seeded --apply accepted a live run lock (exit $prune_status): $(cat "$rjj/prune.err")"
+  for prune_count in 'host entries: 119' 'candidates: 107' 'kept as manual: 3' \
+    'kept as unknown: 6' 'kept as not-the-seeded-form: 3' 'wanted by shared layers: 3' \
+    'applied records to forget: 101'; do
+    printf '%s\n' "$prune_out" | grep -Fq "$prune_count" ||
+      fail "fleet-prune-seeded preview omitted $prune_count: $prune_out"
+  done
+  case $prune_out in
+    *dependency-1*|*shared-group*|*mixed-manual*) fail "the default preview printed package names: $prune_out" ;;
+  esac
+  prune_out=$(prune_cli fleet-prune-seeded --list) ||
+    fail "fleet-prune-seeded --list failed: $prune_out"
+  assert_contains "$prune_out" dependency-101
+  assert_contains "$prune_out" shared-group
+  prune_out=$(runjj vireo env ROUNDHOUSE_CONFIG="$prune_config" PRUNE_FIXTURE="$prune_snapshot" \
+    bash -c 'set -eu
+      ROUNDHOUSE_LIB_ONLY=1 . "$0"
+      collect_command() {
+        [ "$#" -eq 6 ] && [ "$1 $3 $4 $5" = "--target --section packages --output" ] &&
+          [ "$2" = "$(fleet_host_name)" ] || return 64
+        cp "$PRUNE_FIXTURE" "$6" || return 1
+        return 2
+      }
+      fleet_prune_seeded_command' "$cli") ||
+    fail "fleet-prune-seeded refused usable records from a partial collection: $prune_out"
+  assert_contains "$prune_out" 'candidates: 107'
+  prune_checksums >"$rjj/after-prune"
+  cmp -s "$rjj/before-prune" "$rjj/after-prune" ||
+    fail "preview, list or lock refusal changed the working copy"
+
+  cp "$prune_config" "$rjj/default-prune-config.json"
+  jq --arg host "$prune_host" '.machines[$host].seed_scope = "all"' \
+    "$rjj/default-prune-config.json" >"$prune_config"
+  prune_status=0
+  prune_out=$(prune_cli fleet-prune-seeded --apply 2>&1) || prune_status=$?
+  [ "$prune_status" -eq 64 ] ||
+    fail "fleet-prune-seeded accepted seed_scope all (exit $prune_status): $prune_out"
+  assert_contains "$prune_out" seed_scope
+  mv "$rjj/default-prune-config.json" "$prune_config"
+  mv "$prune_snapshot" "$rjj/saved-prune-snapshot.jsonl"
+  prune_status=0
+  prune_out=$(prune_cli fleet-prune-seeded --apply 2>&1) || prune_status=$?
+  [ "$prune_status" -eq 65 ] ||
+    fail "fleet-prune-seeded accepted a missing snapshot (exit $prune_status): $prune_out"
+  mv "$rjj/saved-prune-snapshot.jsonl" "$prune_snapshot"
+  prune_checksums >"$rjj/after-prune"
+  cmp -s "$rjj/before-prune" "$rjj/after-prune" ||
+    fail "seed_scope or snapshot refusal changed the working copy"
+
+  cp "$prune_host_file" "$rjj/seeded-host.yaml"
+  printf 'packages: [broken\n' >"$prune_host_file"
+  prune_checksums >"$rjj/malformed-prune"
+  prune_status=0
+  prune_out=$(prune_cli fleet-prune-seeded --apply 2>&1) || prune_status=$?
+  [ "$prune_status" -eq 65 ] ||
+    fail "fleet-prune-seeded accepted malformed host YAML (exit $prune_status): $prune_out"
+  prune_checksums >"$rjj/after-prune"
+  cmp -s "$rjj/malformed-prune" "$rjj/after-prune" ||
+    fail "malformed-YAML refusal changed the working copy"
+  cp "$rjj/seeded-host.yaml" "$prune_host_file"
+
+  prune_status=0
+  prune_out=$(runjj vireo env ROUNDHOUSE_CONFIG="$prune_config" \
+    ROUNDHOUSE_SEED_SNAPSHOT="$prune_snapshot" PRUNE_HOST_FILE="$prune_host_file" bash -c '
+      set -eu
+      ROUNDHOUSE_LIB_ONLY=1 . "$0"
+      mv() {
+        # Remove the staging file to make this host-file rename fail.
+        [ "${3:-}" != "$PRUNE_HOST_FILE" ] || rm -f "$2"
+        command mv "$@"
+      }
+      fleet_prune_seeded_command --apply' "$cli" 2>&1) || prune_status=$?
+  [ "$prune_status" -eq 65 ] ||
+    fail "fleet-prune-seeded accepted a failed host-file write (exit $prune_status): $prune_out"
+  assert_contains "$prune_out" 'could not write seeded prune records'
+  cmp -s "$rjj/seeded-host.yaml" "$prune_host_file" ||
+    fail "a failed host-file write changed the host layer"
+  fleet_record_read "$prune_applied" '{}' | jq -e '
+    [.items | keys[] | select(startswith("packages."))] ==
+      ["packages.mixed-manual","packages.shared-fleet","packages.shared-group","packages.shared-os","packages.split-only"]
+  ' >/dev/null || fail "the host write failed before ownership was forgotten, or wanted ownership was lost"
+  fleet_journal_entries "$vireo" "$prune_host" | jq -es '
+    any(.[]; .item == "packages.mixed-manual" and .outcome == "applied") and
+    ([.[] | select(.outcome == "disowned")] |
+      (length == 101) and
+      ([.[].item] | sort) == ([range(1;102) | "packages.dependency-\(.)"] | sort) and
+      all(.[]; .digest == ("digest-" + (.item | ltrimstr("packages.")))))
+  ' >/dev/null || fail "the host write failed before the journal recorded the forgotten items"
+  prune_checksums >"$rjj/after-failed-prune"
+
+  prune_out=$(prune_cli fleet-prune-seeded --apply) || fail "fleet-prune-seeded retry failed: $prune_out"
+  assert_contains "$prune_out" 'removed 107 host entries, forgot 0 applied records'
+  assert_contains "$prune_out" 'working copy only — the next run publishes them'
+  [ "$(fleet_vcs_heads_local "$vireo")" = "$prune_main" ] &&
+    [ "$(fleet_vcs_head_origin "$vireo")" = "$prune_main" ] ||
+    fail "fleet-prune-seeded published its edits"
+  [ ! -e "$prune_lock" ] || fail "fleet-prune-seeded left the run lock behind"
+  prune_checksums >"$rjj/after-prune"
+  diff -u <(prune_unrelated "$rjj/before-prune") <(prune_unrelated "$rjj/after-prune") ||
+    fail "fleet-prune-seeded changed files outside the host layer or its own records"
+  diff -u <(awk -v path="./hosts/$prune_host.yaml" '$2 != path' "$rjj/after-failed-prune") \
+    <(awk -v path="./hosts/$prune_host.yaml" '$2 != path' "$rjj/after-prune") ||
+    fail "retrying fleet-prune-seeded rewrote files other than the host layer"
+  prune_remaining=$(fleet_record_read "$prune_host_file" '{}')
+  printf '%s\n' "$prune_remaining" | jq -e '
+    .packages == {
+      "manual-present":"enabled","mixed-manual":"enabled","mixed-unknown":"enabled",
+      "unknown-null":"enabled","unknown-key":"enabled","uninstalled":"enabled",
+      "npm-only":"enabled","fnm-only":"enabled","disabled-form":"disabled",
+      "pinned-form":{version:"v1"},"absent-form":"absent",
+      "wildXcard":"enabled"}
+  ' >/dev/null || fail "fleet-prune-seeded removed a deliberate or unproven entry, or left a candidate"
+
+  # The ordinary run computes prunes as applied item IDs missing from its
+  # full item universe, then passes that set to the unchanged cap function.
+  prune_fold=$(fleet_fold "$vireo" "$prune_host")
+  fleet_run_item_digests "$prune_fold" "$vireo" >"$rjj/prune-values"
+  fleet_record_read "$prune_applied" '{}' | jq -r '(.items // {}) | keys[]' |
+    LC_ALL=C awk 'FILENAME == ARGV[1] { present[$1] = 1; next }
+      $0 != "" && !($0 in present) { print "prune " $0 }' "$rjj/prune-values" - \
+    >"$rjj/next-prunes"
+  [ ! -s "$rjj/next-prunes" ] ||
+    fail "the next run would prune items after fleet-prune-seeded: $(cat "$rjj/next-prunes")"
+  [ -z "$(fleet_run_removals_over "$rjj/next-prunes" \
+    "$(fleet_applied_count "$vireo" "$prune_host")" "$prune_fold")" ] &&
+    [ ! -e "$vireo/alerts/$prune_host/removal-cap.yaml" ] ||
+    fail "fleet-prune-seeded left a removal-cap condition or alert"
+
+  prune_out=$(prune_cli fleet-prune-seeded --apply) ||
+    fail "the second fleet-prune-seeded --apply failed: $prune_out"
+  assert_contains "$prune_out" 'nothing to prune'
+  prune_checksums >"$rjj/after-repeat"
+  cmp -s "$rjj/after-prune" "$rjj/after-repeat" ||
+    fail "the second fleet-prune-seeded wrote again"
+  prune_cli fleet-seed >/dev/null || fail "re-seeding after fleet-prune-seeded failed"
+  fleet_record_read "$prune_host_file" '{}' |
+    jq -e --argjson before "$prune_remaining" '.packages == $before.packages' >/dev/null ||
+    fail "default fleet-seed changed the pruned package map"
+  [ ! -e "$ROUNDHOUSE_TEST_PRUNE_PACKAGE_CALLS" ] ||
+    fail "fleet-prune-seeded invoked a package manager: $(cat "$ROUNDHOUSE_TEST_PRUNE_PACKAGE_CALLS")"
+}
+
 p0jj_abort() {
   # --- an abort mid-apply still lands the queued records ---
   # The loop queues applied/ and journal writes (one batch per pass). A pass
@@ -1522,6 +1794,7 @@ YAML
 }
 
 if [ "$real_jj_ok" = true ] && section_part 2; then
+  p0jj_block prune-seeded p0jj_prune_seeded 'seeded dependency prune: preview, bulk disown, no prune after'
   p0jj_block tombstone p0jj_tombstone 'capped tombstone uninstall, then silent'
   p0jj_block takeover p0jj_takeover 'dead-holder lock takeover, alerted and published'
   p0jj_block compaction p0jj_compaction \

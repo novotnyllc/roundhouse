@@ -58,7 +58,7 @@
     },
     {
       "path": "scripts/collect-posix",
-      "sha256": "f653bc4f74b9c9e4b0c0af5c61ca86144ebbe87820105c6d3363b4f5c68b7375"
+      "sha256": "a0f0ad1362f1bae207967757ef4aa485da41957598091759f477e9f08203a507"
     },
     {
       "path": "scripts/collect-windows.ps1",
@@ -114,7 +114,7 @@
     },
     {
       "path": "scripts/lib/config.sh",
-      "sha256": "ddb5a364f7a04ac36f43ad013540d4ffc9d54749c1affc1ae048a705bdf5e3ec"
+      "sha256": "84c3eaf8e008713462b35c47a380ed29fd23afd20275f60be07008c6b3004b03"
     },
     {
       "path": "scripts/lib/fleet-alerts.sh",
@@ -142,7 +142,7 @@
     },
     {
       "path": "scripts/lib/fleet-publish-verbs.sh",
-      "sha256": "243847e3c7fc0d9519fb49434548b02222d5840d1283dcf200015439c27dff28"
+      "sha256": "4af6ae70cfcbb6bc3593ae6e286a967640ec1b2d1a3375f327b77bfd614b9c82"
     },
     {
       "path": "scripts/lib/fleet-records.sh",
@@ -154,7 +154,7 @@
     },
     {
       "path": "scripts/lib/fleet-run.sh",
-      "sha256": "4fb6d99540ad95b21a011fb4fbc2bd3a21bb1ab1c767530f7c0d7d90fe98fcbf"
+      "sha256": "f1b0c0c9587c2250edc77b5a073c7c017506aeb7382d8dd6a1f7302e66daab75"
     },
     {
       "path": "scripts/lib/fleet-schedule-plan.sh",
@@ -290,7 +290,7 @@
     },
     {
       "path": "scripts/roundhouse",
-      "sha256": "69005657825133eb7afa310cb001c3368b91bb8dab2c0ffd5f65abb0ee36fec7"
+      "sha256": "ac3a26eb67e69b254debc0a7fe1c6e1a22f0a36d6baa55ae65e023eb13fde349"
     },
     {
       "path": "scripts/roundhouse-trustd",
@@ -310,7 +310,7 @@
     },
     {
       "path": "skills/fleet-agents/SKILL.md",
-      "sha256": "c002168d58d222026b88f3c6769a355fa8b5043b14752d1287702c39a6f9fcfb"
+      "sha256": "35f0dcc5843b4c72dbf8f80b30ae8152b3c788e7ac7ceb685bd4f77cf8b18de4"
     },
     {
       "path": "skills/fleet-agents/agents/openai.yaml",

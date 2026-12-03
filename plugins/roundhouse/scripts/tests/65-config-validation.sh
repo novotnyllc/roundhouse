@@ -4,6 +4,21 @@
 # standalone test file. See that driver for why.
 # shellcheck shell=bash
 
+for seed_scope in '"manual"' '"all"' null; do
+  jq --argjson scope "$seed_scope" '.machines["test-host"].seed_scope = $scope' \
+    "$tmp/config.json" >"$tmp/valid-seed-scope.json"
+  ROUNDHOUSE_CONFIG="$tmp/valid-seed-scope.json" "$cli" validate-config >/dev/null ||
+    fail "valid machine seed scope $seed_scope was rejected"
+done
+for seed_scope in '"dependencies"' false; do
+  jq --argjson scope "$seed_scope" '.machines["test-host"].seed_scope = $scope' \
+    "$tmp/config.json" >"$tmp/invalid-seed-scope.json"
+  if ROUNDHOUSE_CONFIG="$tmp/invalid-seed-scope.json" \
+    "$cli" validate-config >/dev/null 2>&1; then
+    fail "invalid machine seed scope $seed_scope passed validation"
+  fi
+done
+
 jq '.capabilities."example-research".requires_auth = ["missing-auth"]' \
   "$tmp/config.json" >"$tmp/invalid-capability-reference.json"
 if ROUNDHOUSE_CONFIG="$tmp/invalid-capability-reference.json" \
@@ -445,6 +460,22 @@ jq -se '
     .data.update_available == true)) | length) == 1
 ' "$tmp/brew-overlap.jsonl" >/dev/null || fail "Homebrew formula and cask identities were conflated"
 
+jq -se '
+  [.[] | select(.kind == "package") | {key:.id,value:.data.manual}] | from_entries |
+  ."homebrew:git" == true and ."homebrew:jq" == false and
+  ."homebrew-cask:visual-tool" == true
+' "$tmp/brew-overlap.jsonl" >/dev/null || fail "incorrect Homebrew manual package classification"
+
+BREW_LEAVES_FAIL=1 "$cli" collect --target test-host --section packages \
+  --output "$tmp/brew-leaves-failed.jsonl" ||
+  fail "failed brew leaves query made package inventory partial"
+jq -se '
+  [.[] | select(.kind == "package" and .data.manager == "homebrew")] |
+  length == 2 and all(.status == "present" and (.data | has("manual") and .manual == null))
+' "$tmp/brew-leaves-failed.jsonl" >/dev/null || fail "failed brew leaves query lost package or unknown manual state"
+[ "$(jq -r 'select(.id == "homebrew-cask:visual-tool") | .data.manual' \
+  "$tmp/brew-leaves-failed.jsonl")" = true ] || fail "failed brew leaves query changed cask manual state"
+
 BREW_KEG_MODE=shuffled "$cli" collect --target test-host --section packages \
   --output "$tmp/brew-multi-keg.jsonl"
 "$cli" validate "$tmp/brew-multi-keg.jsonl"
@@ -522,6 +553,20 @@ set -e
 [ "$(jq -r 'select(.id == "apt:foreign-explicit:i386") | .data.candidate_version' \
   "$tmp/apt.jsonl")" = 3.0.0 ] ||
   fail "explicit foreign-architecture APT candidate did not join its installed package"
+
+jq -se '
+  [.[] | select(.kind == "package") | {key:.id,value:.data.manual}] | from_entries |
+  ."apt:example" == true and ."apt:native-qualified:amd64" == true and
+  ."apt:foreign-unqualified:i386" == false and ."apt:foreign-explicit:i386" == true
+' "$tmp/apt.jsonl" >/dev/null || fail "incorrect APT manual package classification"
+
+APT_MARK_FAIL=1 "$cli" collect --target test-apt --section packages \
+  --output "$tmp/apt-mark-failed.jsonl" ||
+  fail "failed apt-mark query made package inventory partial"
+jq -se '
+  [.[] | select(.kind == "package" and .data.manager == "apt")] |
+  length == 4 and all(.status == "present" and (.data | has("manual") and .manual == null))
+' "$tmp/apt-mark-failed.jsonl" >/dev/null || fail "failed apt-mark query lost package or unknown manual state"
 
 set +e
 APT_LIST_FAIL=1 "$cli" collect --target test-apt --section packages \
