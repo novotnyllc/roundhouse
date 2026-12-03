@@ -27,6 +27,48 @@ if [ -n "$fleet_fixture_yq" ]; then
     export ROUNDHOUSE_FLEET_STORE HOME
     mkdir -p "$HOME"
 
+    # --- the pass flush keeps current state and journals changes plus heartbeats ---
+    (
+      run_batch_store="$run_root/journal-batch/store"
+      for run_batch_at in 2026-08-07T23:40:00Z 2026-08-07T23:55:00Z \
+        2026-08-08T00:10:00Z 2026-08-08T00:30:00Z; do
+        fleet_run_batch_open "$run_root/journal-batch/queue"
+        fleet_run_applied_queue "$run_batch_store" vireo packages.journal-applied d1 "$run_batch_at"
+        fleet_run_journal_queue "$run_batch_store" vireo packages.journal-applied d1 applied "$run_batch_at"
+        fleet_run_journal_queue "$run_batch_store" vireo packages.journal-satisfied d1 satisfied "$run_batch_at"
+        fleet_run_journal_queue "$run_batch_store" vireo packages.journal-held d1 held "$run_batch_at" canary
+        fleet_run_batch_flush "$run_batch_store" vireo
+      done
+      fleet_journal_entries "$run_batch_store" vireo | jq -es '
+        . == [("2026-08-07T23:40:00Z", "2026-08-08T00:10:00Z") as $at |
+          ("applied", "satisfied", "held") as $outcome |
+          {item:("packages.journal-" + $outcome), digest:"d1", outcome:$outcome, at:$at}]
+      ' >/dev/null || fail "the pass flush did not journal each outcome once per UTC day"
+      fleet_record_read "$run_batch_store/applied/vireo.yaml" '{}' | jq -e '
+        .items == {"packages.journal-applied": {digest:"d1", at:"2026-08-08T00:30:00Z"}}
+      ' >/dev/null || fail "journal filtering changed the applied record for the latest pass"
+
+      (
+        fleet_journal_state_filter() { return 1; }
+        fleet_run_journal_queue "$run_batch_store" vireo packages.journal-applied d1 held \
+          2026-08-08T00:40:00Z canary
+        fleet_run_journal_queue "$run_batch_store" vireo packages.journal-satisfied d1 satisfied \
+          2026-08-08T00:40:00Z
+        fleet_run_batch_flush "$run_batch_store" vireo
+      )
+      fleet_run_journal_queue "$run_batch_store" vireo packages.journal-applied d1 applied \
+        2026-08-08T00:50:00Z
+      fleet_run_batch_flush "$run_batch_store" vireo
+      fleet_journal_entries "$run_batch_store" vireo | jq -es '
+        map(select(.at >= "2026-08-08T00:40:00Z") | [.item, .outcome, .at]) ==
+        [["packages.journal-applied", "held", "2026-08-08T00:40:00Z"],
+         ["packages.journal-satisfied", "satisfied", "2026-08-08T00:40:00Z"],
+         ["packages.journal-applied", "applied", "2026-08-08T00:50:00Z"]]
+      ' >/dev/null || fail "the pass flush lost journal rows during or after filter failure"
+    )
+
+    printf 'run: journal batch fixture passed\n'
+
     # Failed cask installs leave empty directories, but a fresh directory or
     # one still holding files belongs to its installer. The pass's EXIT trap
     # must reap them even when the fast poll floor skips convergence.

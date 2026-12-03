@@ -186,73 +186,74 @@ fleet_journal_append() {
     return 1
   }
   journal_file=$(fleet_journal_path "$1" "$2" "$journal_at")
+  # A direct append supersedes any queued outcome cached for this item.
+  # Forget it first so an interrupted write can only cause an extra row.
+  if journal_item=$(printf '%s\n' "$3" | jq -er '.item // empty'); then
+    fleet_journal_state_forget "$1" "$journal_item" || return 1
+  fi
   fleet_record_write "$journal_file" \
-    "$(fleet_record_read "$journal_file" '[]' | jq -c --argjson e "$3" '. + [$e]')" ||
-    return 1
-  # A non-`held` record for an item ends its journaled hold: the next `held`
-  # for it is a change again, so it is written (fleet_journal_held_filter).
-  journal_held_item=$(printf '%s\n' "$3" |
-    jq -r 'select(.outcome != "held" and (.item | type) == "string") | .item')
-  [ -z "$journal_held_item" ] || fleet_journal_held_forget "$1" "$journal_held_item"
+    "$(fleet_record_read "$journal_file" '[]' | jq -c --argjson e "$3" '. + [$e]')"
 }
 
-# --- `held` is written when it changes, not every pass ------------------------
-#
-# A held item is re-judged on every pass, and one `held` record per held item
-# per pass grew the journal by ~21 MB a day on a host holding 1,500 items. A
-# `held` record carries (item, digest) and nothing else, so a repeat of the last
-# one says nothing new. The pass writes a `held` record only when the item's
-# journaled hold CHANGED (a different digest or reason, or the first hold after
-# any other outcome for it), plus the first one of each day, which is the
-# heartbeat that keeps the newest withdrawal at most a day old. Nothing reads a
-# `held` record's count; the readers that matter (the canary gate, the revert
-# signature, aging) read the latest withdrawal's time and whether anything
-# followed it, and a dropped repeat never has a record for the item after it:
-# any other outcome for the item ends the hold, and the next `held` is written.
-#
-# What the last written `held` was is host-local (store.run/, never
-# replicated), one `item<US>digest<US>reason<US>at` line per item. Losing it
-# costs one extra record per held item, never a missing one.
+# --- Queued journal transitions and daily item heartbeats --------------------
 
-fleet_journal_held_state_path() {
-  printf '%s/store.run/held-journaled\n' "$(dirname "$1")"
+fleet_journal_state_path() {
+  printf '%s/store.run/journal-state\n' "$(dirname "$1")"
 }
 
-fleet_journal_held_forget() {
-  # fleet_journal_held_forget STORE ITEM — ITEM's journaled hold ended.
-  held_state=$(fleet_journal_held_state_path "$1")
-  [ -f "$held_state" ] || return 0
-  held_tmp=$(mktemp "${TMPDIR:-/tmp}/roundhouse-held.XXXXXX") || return 0
-  LC_ALL=C awk -v sep="$fleet_run_sep" -v item="$2" \
-    '{ split($0, f, sep); if (f[1] != item) print }' "$held_state" >"$held_tmp" &&
-    cat "$held_tmp" >"$held_state" || :
-  rm -f "$held_tmp"
-}
+fleet_journal_state_forget() (
+  journal_state=$(fleet_journal_state_path "$1")
+  if [ -L "$journal_state" ]; then
+    rm -f "$journal_state"
+    return
+  fi
+  [ -f "$journal_state" ] || return 0
+  journal_tmp=$(mktemp "${journal_state}.XXXXXX") || {
+    rm -f "$journal_state"
+    return
+  }
+  if JOURNAL_ITEM=$2 LC_ALL=C awk -F "$fleet_run_sep" \
+    '"x" $1 != "x" ENVIRON["JOURNAL_ITEM"]' "$journal_state" >"$journal_tmp" &&
+    mv -f "$journal_tmp" "$journal_state"; then
+    return 0
+  fi
+  rm -f "$journal_tmp" "$journal_state"
+)
 
-fleet_journal_held_filter() {
-  # fleet_journal_held_filter STATE QUEUE KEPT NEXT-STATE — QUEUE is the pass's
-  # `item<US>digest<US>outcome<US>at[<US>reason]` lines in order. KEPT gets the
-  # lines to write; NEXT-STATE gets the state once they are written.
-  LC_ALL=C awk -v sep="$fleet_run_sep" -v kept="$3" -v out="$4" '
+fleet_journal_state_filter() {
+  # STATE QUEUE KEPT NEXT-STATE. Both inputs use
+  # item<US>digest<US>outcome<US>at[<US>reason]. The state is host-local and
+  # only tracks the last written row per item for repeatable outcomes.
+  local state=$1
+  [ -f "$state" ] && [ ! -L "$state" ] || state=/dev/null
+  LC_ALL=C awk -F "$fleet_run_sep" -v kept="$3" -v out="$4" '
+    function repeatable(outcome) {
+      return outcome == "held" || outcome == "applied" || outcome == "satisfied"
+    }
     FILENAME == ARGV[1] {
-      split($0, f, sep); sd[f[1]] = f[2]; sr[f[1]] = f[3]; sa[f[1]] = f[4]; next
+      if (NF != 5 || $1 == "" || !repeatable($3) || ($1 in at) ||
+          $4 !~ /^[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]T[0-9][0-9]:[0-9][0-9]:[0-9][0-9]Z$/) {
+        invalid = 1
+        exit 1
+      }
+      digest[$1] = $2; outcome[$1] = $3; at[$1] = $4; reason[$1] = $5
+      next
     }
     {
-      split($0, f, sep)
-      day = substr(f[4], 1, 10)
-      if (day > last) last = day
-      if (f[3] != "held") { delete sd[f[1]]; delete sr[f[1]]; delete sa[f[1]]; print > kept; next }
-      if ((f[1] in sd) && sd[f[1]] == f[2] && sr[f[1]] == f[5] &&
-          substr(sa[f[1]], 1, 10) == day) next
-      sd[f[1]] = f[2]; sr[f[1]] = f[5]; sa[f[1]] = f[4]
+      if (!repeatable($3)) { delete at[$1]; print > kept; next }
+      if (ARGV[1] != "/dev/null" && ($1 in at) &&
+          ("x" digest[$1]) == ("x" $2) && outcome[$1] == $3 &&
+          ("x" reason[$1]) == ("x" $5) && substr(at[$1], 1, 10) == substr($4, 1, 10)) next
+      digest[$1] = $2; outcome[$1] = $3; at[$1] = $4; reason[$1] = $5
       print > kept
     }
     END {
+      if (invalid) exit 1
       printf "" > kept
-      for (i in sd) if (substr(sa[i], 1, 10) == last)
-        print i sep sd[i] sep sr[i] sep sa[i] > out
+      OFS = FS
+      for (i in at) print i, digest[i], outcome[i], at[i], reason[i] > out
       printf "" > out
-    }' "$1" "$2"
+    }' "$state" "$2"
 }
 
 fleet_journal_entries() {
@@ -508,17 +509,13 @@ fleet_records_age() {
   return "$age_rc"
 }
 
-# --- journal compaction: drop the `held` repeats an older build wrote -------------
+# --- journal compaction: drop repeated unchanged outcomes -------------------
 
 fleet_journal_compact() {
-  # fleet_journal_compact STORE HOST [--apply] — the journal as the writer above
-  # would have left it: a `held` record is dropped when the previous record for
-  # its item is a `held` for the same digest on the same day (the item has no
-  # other outcome in between). Everything else stays, so the oldest and newest
-  # of every run of holds, the first of each day, and every record of any other
-  # outcome are all still there; nothing a reader asks of the journal changes
-  # (see fleet_journal_held_filter). HOST's own journal only, a host being the
-  # one writer of it.
+  # fleet_journal_compact STORE HOST [--apply] — drop plain held, applied
+  # and satisfied repeats of the previous outcome and digest on the same UTC
+  # day. Hold reasons are local, so they are unavailable during compaction.
+  # Only this host's own journal is compacted.
   #
   # DRY RUN BY DEFAULT: it prints what it would drop and the bytes that would
   # save, and changes nothing. `--apply` rewrites the day files that shrink
@@ -544,18 +541,21 @@ fleet_journal_compact() {
     if ! yq -o=json -I=0 '. // []' "$compact_file" >"$compact_work/day.json" 2>/dev/null ||
       ! jq -c --slurpfile st "$compact_work/state" '
         (if type == "array" then . else error("not a sequence") end) as $rows |
-        ["item", "digest", "outcome", "at"] as $plain |
-        reduce range(0; $rows | length) as $i ({st: $st[0], kept: [], n: 0};
-          $rows[$i] as $r |
+        ["at", "digest", "item", "outcome"] as $plain |
+        {held: 0, applied: 0, satisfied: 0} as $counts |
+        reduce $rows[] as $r ({st: $st[0], kept: [], counts: $counts};
           if ($r | type) != "object" or ($r.item | type) != "string" then .kept += [$r]
-          elif $r.outcome == "held" then
-            ((($r.at // "") | tostring)[0:10]) as $day |
-            (.st[$r.item] // null) as $s |
-            if ($r | keys - $plain | length) == 0 and $s != null and $day != "" and
-              $s.digest == $r.digest and $s.day == $day then .n += 1
-            else .st[$r.item] = {digest: $r.digest, day: $day} | .kept += [$r] end
+          elif $counts | has($r.outcome | strings // "") then
+            (($r.at | strings // "")[0:10]) as $day |
+            {digest: $r.digest, outcome: $r.outcome, day: $day,
+             identity: ($r.identity // "")} as $key |
+            # Identity-qualified evidence cannot stand in for a plain row.
+            if ($r | keys) == $plain and ($r.digest | type) == "string" and
+              ($day | test("^[0-9]{4}-[0-9]{2}-[0-9]{2}$")) and .st[$r.item] == $key
+            then .counts[$r.outcome] += 1
+            else .st[$r.item] = $key | .kept += [$r] end
           else del(.st[$r.item]) | .kept += [$r] end) |
-        {kept, dropped: .n, st}' "$compact_work/day.json" >"$compact_work/out.json" 2>/dev/null; then
+        {kept, counts, st}' "$compact_work/day.json" >"$compact_work/out.json" 2>/dev/null; then
       printf 'roundhouse: journal compaction: %s does not parse; nothing compacted until it is repaired\n' \
         "$compact_file" >&2
       compact_rc=1
@@ -564,7 +564,8 @@ fleet_journal_compact() {
     jq -c '.st' "$compact_work/out.json" >"$compact_work/state.next" &&
       mv "$compact_work/state.next" "$compact_work/state" || { compact_rc=1; break; }
     compact_rows=$(jq 'length' "$compact_work/day.json")
-    compact_dropped=$(jq '.dropped' "$compact_work/out.json")
+    IFS=$'\t' read -r compact_dropped compact_held compact_applied compact_satisfied <<<"$(jq -r '
+      .counts | [([.[]] | add), .held, .applied, .satisfied] | @tsv' "$compact_work/out.json")"
     compact_before=$(wc -c <"$compact_file" | tr -d ' ')
     compact_after=$compact_before
     if [ "$compact_dropped" -gt 0 ]; then
@@ -573,24 +574,33 @@ fleet_journal_compact() {
           >"$compact_work/$compact_name.kept.yaml" || { compact_rc=1; break; }
       compact_after=$(wc -c <"$compact_work/$compact_name.kept.yaml" | tr -d ' ')
     fi
-    printf '%s\t%s\t%s\t%s\t%s\n' "$compact_name" "$compact_rows" "$compact_dropped" \
-      "$compact_before" "$compact_after" >>"$compact_work/plan"
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$compact_name" "$compact_rows" "$compact_dropped" \
+      "$compact_before" "$compact_after" "$compact_held" "$compact_applied" "$compact_satisfied" >>"$compact_work/plan"
   done
   if [ "$compact_rc" -ne 0 ]; then
     rm -rf "$compact_work"
     return 1
   fi
   if [ "$compact_apply" = true ]; then
+    compact_cache=$(fleet_journal_state_path "$compact_store")
     while IFS='	' read -r compact_name _ compact_dropped _; do
       [ "$compact_dropped" -gt 0 ] || continue
+      # The row behind the cached tuple may be among those removed.
+      if [ -f "$compact_cache" ] || [ -L "$compact_cache" ]; then
+        rm -f "$compact_cache" || { compact_rc=1; break; }
+      fi
       fleet_record_write "$compact_dir/$compact_name.yaml" \
         "$(cat "$compact_work/$compact_name.kept.json")" || compact_rc=1
     done <"$compact_work/plan"
   fi
   awk -F'\t' '
-    { rows += $2; dropped += $3; before += $4; after += $5 }
+    { rows += $2; dropped += $3; before += $4; after += $5
+      held += $6; applied += $7; satisfied += $8 }
     $3 > 0 { days++; printf "  %s: %d of %d records, %d -> %d bytes\n", $1, $3, $2, $4, $5 }
-    END { printf "journal/%s: %d of %d records are repeats of an unchanged hold (%d day files rewritten); %d -> %d bytes, %d saved\n", host, dropped, rows, days, before, after, before - after }
+    END {
+      printf "journal/%s: %d of %d records are repeats of an unchanged outcome (held %d, applied %d, satisfied %d); %d day files rewritten; %d -> %d bytes, %d saved\n",
+        host, dropped, rows, held, applied, satisfied, days, before, after, before - after
+    }
   ' host="$compact_host" "$compact_work/plan" |
     {
       if [ "$compact_apply" = true ]; then

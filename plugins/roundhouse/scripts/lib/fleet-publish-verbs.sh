@@ -109,8 +109,8 @@ fleet_age_evidence_command() (
 )
 
 fleet_compact_journal_command() (
-  # `roundhouse fleet-compact-journal [--apply]` — drop the repeated `held`
-  # records an older build wrote every pass (fleet_journal_compact). DRY RUN BY
+  # `roundhouse fleet-compact-journal [--apply]` — drop repeats of unchanged
+  # held, applied and satisfied outcomes (fleet_journal_compact). DRY RUN BY
   # DEFAULT: with no option it prints what it would drop and the bytes it
   # would save, and changes nothing. `--apply` rewrites THIS host's day files
   # and publishes like the other verbs here. Never scheduled.
@@ -146,7 +146,7 @@ fleet_compact_journal_command() (
     exit 0
   fi
   fleet_run_publish "$compact_verb_store" "$compact_verb_host" interactive/human \
-    "compact repeated held records in the journal on $compact_verb_host" - \
+    "compact repeated outcomes in the journal on $compact_verb_host" - \
     "compact journal on $compact_verb_host" || exit $?
   printf 'roundhouse: published the journal compaction\n'
 )

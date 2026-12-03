@@ -1046,26 +1046,20 @@ confident wrong merge.
 # EVIDENCE ONLY: item, digest, outcome, host, time. Not authorization, and not
 # prose. The verdict that authorized the apply, and its reason, live in
 # ~/.config/roundhouse/store.run/ on vireo and are never replicated.
+# Queued applied, satisfied and held rows record changes to the outcome,
+# digest or hold reason, plus the first row per item each UTC day.
+# Filter state is host-local in store.run/journal-state. Current applied state
+# is in applied/<host>.yaml. fleet-compact-journal --apply drops plain same-day
+# repeats of these outcomes.
 - item: plugins.railyard
   digest: 4f1c9a02e8...
   outcome: applied              # applied | satisfied | held | reverted | alive
-  change: qpvuntsmwlqt          # jj change id of the last commit touching a layer
-  commit: 8a3f19c4bb21          # what the signature was verified against
   at: 2026-08-07T09:14:02Z
 
 - item: skills.legal
   digest: b71e...
   outcome: held
   at: 2026-08-07T09:14:05Z
-  # `held` is written when the item's hold CHANGES (a new digest or reason, or
-  # the first hold after any other outcome for it), and once a day as a
-  # heartbeat. It is not rewritten on every pass: a repeat of the last `held`
-  # says nothing, and one per held item per pass grew a host holding ~1,500
-  # items by ~21 MB a day. What the last written `held` was is host-local, in
-  # store.run/held-journaled. The readers lose nothing (the canary gate, the
-  # revert signature and aging read the latest withdrawal's time and whether
-  # anything followed it), and `roundhouse fleet-compact-journal` drops the
-  # repeats an older build already wrote.
 
 # `satisfied` is the no-op-BECAUSE-CORRECT record, and it is a distinct outcome
 # from `held` so an audit can tell it from no-op-because-blocked. It is written

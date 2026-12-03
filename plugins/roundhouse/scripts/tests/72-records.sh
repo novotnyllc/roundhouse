@@ -1240,7 +1240,7 @@ SH
 fi
 
 if [ -n "$fleet_fixture_yq" ]; then
-  printf 'records: a hold is journaled when it changes, and the journal compacts\n'
+  printf 'records: queued outcomes are journaled on changes and daily, and the journal compacts\n'
   (
     set -eu
     PATH=$fleet_fixture_path
@@ -1249,7 +1249,7 @@ if [ -n "$fleet_fixture_yq" ]; then
     ROUNDHOUSE_LIB_ONLY=1 . "$cli"
     held="$tmp/held-retention"
     rm -rf "$held"
-    mkdir -p "$held/store"
+    mkdir -p "$held/store" "$held/store.run"
     ROUNDHOUSE_FLEET_STORE="$held/store"
     export ROUNDHOUSE_FLEET_STORE
     held_day1="$held/store/journal/vireo/2026-12-01.yaml"
@@ -1271,9 +1271,44 @@ EOT
     }
     held_count() { yq -r "[.[] | select(.item == \"$2\" and .outcome == \"$3\")] | length" "$1"; }
 
+    # Each repeatable outcome uses the last written tuple, independently of
+    # other items. Exercise the filter directly in append order.
+    for retention_outcome in held applied satisfied; do
+      case $retention_outcome in applied) retention_other=satisfied ;; *) retention_other=applied ;; esac
+      retention_state="$held/filter-state"
+      rm -f "$retention_state"
+      printf 'a%s01%s%s%s2026-12-01T00:00:00Z%s\n' \
+        "$fleet_run_sep" "$fleet_run_sep" "$retention_outcome" "$fleet_run_sep" "$fleet_run_sep" \
+        >"$retention_state"
+      while read -r retention_digest retention_result retention_at; do
+        printf 'a%s%s%s%s%s%s\n' "$fleet_run_sep" "$retention_digest" \
+          "$fleet_run_sep" "$retention_result" "$fleet_run_sep" "$retention_at"
+      done >"$held/filter-queue" <<EOF
+01 $retention_outcome 2026-12-01T00:10:00Z
+1 $retention_outcome 2026-12-01T00:20:00Z
+1 $retention_other 2026-12-01T00:30:00Z
+1 $retention_outcome 2026-12-01T00:40:00Z
+1 $retention_outcome 2026-12-02T00:00:00Z
+1 $retention_outcome 2026-12-02T00:10:00Z
+1 reverted 2026-12-02T00:20:00Z
+1 reverted 2026-12-02T00:30:00Z
+1 $retention_outcome 2026-12-02T00:40:00Z
+EOF
+      fleet_journal_state_filter "$retention_state" "$held/filter-queue" \
+        "$held/filter-kept" "$held/filter-next"
+      sed -n '2,5p;7,9p' "$held/filter-queue" >"$held/filter-expected"
+      cmp -s "$held/filter-kept" "$held/filter-expected" ||
+        fail "the journal filter kept the wrong transitions for $retention_outcome"
+      [ "$(cut -d "$fleet_run_sep" -f 4 "$held/filter-next")" = 2026-12-02T00:40:00Z ] ||
+        fail "the journal filter lost the latest written $retention_outcome"
+    done
+
     # --- an unchanged hold writes nothing, a changed one writes one ---
+    printf 'legacy state\n' >"$held/store.run/held-journaled"
     held_pass 2026-12-01T10:00:00Z a,d1,held,canary b,d1,held,verdict
     [ "$(yq -r 'length' "$held_day1")" -eq 2 ] || fail "the first pass did not journal both holds"
+    [ -f "$held/store.run/journal-state" ] && [ ! -e "$held/store.run/held-journaled" ] ||
+      fail "the journal filter did not replace the old host-local state"
     held_sum=$(shasum <"$held_day1")
     held_pass 2026-12-01T10:20:00Z a,d1,held,canary b,d1,held,verdict
     held_pass 2026-12-01T10:40:00Z a,d1,held,canary b,d1,held,verdict
@@ -1298,6 +1333,11 @@ EOT
     held_pass 2026-12-01T13:00:00Z b,d1,held,integrity
     [ "$(held_count "$held_day1" b held)" -eq 3 ] ||
       fail "a hold after a directly appended applied was dropped as a repeat"
+    fleet_journal_append "$held/store" vireo \
+      '{"item":"b","digest":"d1","outcome":"held","at":"2026-12-01T13:10:00Z"}'
+    held_pass 2026-12-01T13:20:00Z a,d2,held,canary b,d1,held,integrity
+    [ "$(held_count "$held_day1" a held)" -eq 3 ] && [ "$(held_count "$held_day1" b held)" -eq 5 ] ||
+      fail "a directly appended hold did not clear just its own cache entry"
 
     # --- the heartbeat: the first hold of each day is written ---
     held_pass 2026-12-02T00:10:00Z a,d2,held,canary b,d1,held,integrity
@@ -1308,11 +1348,15 @@ EOT
     [ "$(yq -r 'length' "$held_day2")" -eq 2 ] || fail "a third pass the same day wrote again"
 
     # --- losing the state costs one record per held item, never a missing one ---
-    rm -f "$held/store.run/held-journaled"
+    rm -f "$held/store.run/journal-state"
     held_pass 2026-12-02T23:55:00Z a,d2,held,canary b,d1,held,integrity
     [ "$(yq -r 'length' "$held_day2")" -eq 4 ] || fail "a lost hold state did not rewrite the holds once"
     held_pass 2026-12-02T23:58:00Z a,d2,held,canary b,d1,held,integrity
     [ "$(yq -r 'length' "$held_day2")" -eq 4 ] || fail "the hold state was not rebuilt"
+    printf 'corrupt state\n' >>"$held/store.run/journal-state"
+    held_pass 2026-12-02T23:59:00Z a,d2,held,canary b,d1,held,integrity
+    [ "$(yq -r 'length' "$held_day2")" -eq 6 ] ||
+      fail "a corrupt journal state did not write all queued rows"
 
     # --- compaction: dry run by default, and the journal reads the same ---
     old="$held/old"
@@ -1322,6 +1366,11 @@ EOT
 - {item: plugins.p, digest: d1, outcome: held, at: "2026-11-01T00:20:00Z"}
 - {item: plugins.p, digest: d1, outcome: applied, at: "2026-11-01T02:00:00Z"}
 - {item: plugins.q, digest: q1, outcome: applied, at: "2026-11-01T02:00:00Z"}
+- {item: plugins.p, digest: d1, outcome: applied, at: "2026-11-01T02:10:00Z"}
+- {item: plugins.p, digest: d1, outcome: applied, at: "2026-11-01T02:20:00Z", detail: fixture}
+- {item: plugins.p, digest: d1, outcome: applied, at: "2026-11-01T02:30:00Z", detail: fixture}
+- {item: plugins.t, digest: t1, outcome: satisfied, at: "2026-11-01T02:40:00Z"}
+- {item: plugins.t, digest: t1, outcome: satisfied, at: "2026-11-01T02:50:00Z"}
 - {item: plugins.q, digest: q1, outcome: held, at: "2026-11-01T03:00:00Z"}
 - {item: plugins.q, digest: q1, outcome: held, at: "2026-11-01T03:20:00Z"}
 - {item: plugins.q, digest: q1, outcome: held, at: "2026-11-01T03:40:00Z"}
@@ -1333,8 +1382,29 @@ YAML
 - {item: plugins.r, digest: r2, outcome: held, at: "2026-11-02T00:20:00Z"}
 - {item: plugins.s, digest: s1, outcome: held, identity: x, at: "2026-11-02T00:20:00Z"}
 - {item: plugins.s, digest: s1, outcome: held, identity: x, at: "2026-11-02T00:40:00Z"}
+- {item: plugins.s, digest: s1, outcome: held, at: "2026-11-02T00:50:00Z"}
+- {item: plugins.s, digest: s1, outcome: held, at: "2026-11-02T01:00:00Z"}
 - {outcome: alive, at: "2026-11-02T05:00:00Z"}
 YAML
+    # Replay plain rows through the queued writer and extra-key rows through
+    # the direct writer. Compaction can reconstruct this history because the
+    # fixture's held items have a constant reason.
+    replay="$held/replay/store"
+    fleet_journal_entries "$old" oldhost >"$held/replay-input"
+    while IFS= read -r retention_row; do
+      if printf '%s\n' "$retention_row" |
+        jq -e 'keys == ["at", "digest", "item", "outcome"]' >/dev/null; then
+        IFS=$'\t' read -r retention_item retention_digest retention_result retention_at <<<"$(
+          printf '%s\n' "$retention_row" | jq -r '[.item, .digest, .outcome, .at] | @tsv'
+        )"
+        fleet_run_batch_open "$held/batch"
+        fleet_run_journal_queue "$replay" oldhost "$retention_item" "$retention_digest" \
+          "$retention_result" "$retention_at"
+        fleet_run_batch_close "$replay" oldhost
+      else
+        fleet_journal_append "$replay" oldhost "$retention_row"
+      fi
+    done <"$held/replay-input"
     cp "$old/journal/oldhost/2026-11-01.yaml" "$old/journal/peer/2026-11-01.yaml"
     old_now=2026-11-03T00:00:00Z
     old_gates() {
@@ -1345,12 +1415,15 @@ YAML
     }
     old_gate_before=$(old_gates)
     [ "$old_gate_before" = 'pass hold ' ] || fail "the compaction fixture does not exercise the canary gate: $old_gate_before"
+    printf 'cached outcome\n' >"$held/store.run/journal-state"
     old_sum=$(cat "$old"/journal/*/*.yaml | shasum)
     old_dry=$(fleet_journal_compact "$old" oldhost) || fail "the compaction dry run failed"
     [ "$(cat "$old"/journal/*/*.yaml | shasum)" = "$old_sum" ] ||
       fail "the compaction dry run changed the journal"
+    [ "$(cat "$held/store.run/journal-state")" = 'cached outcome' ] ||
+      fail "the compaction dry run changed the journal cache"
     case $old_dry in
-      *'dry run, nothing changed'*'journal/oldhost: 4 of 14 records are repeats of an unchanged hold (2 day files rewritten)'*) ;;
+      *'dry run, nothing changed'*'journal/oldhost: 7 of 21 records are repeats of an unchanged outcome (held 5, applied 1, satisfied 1); 2 day files rewritten'*) ;;
       *) fail "the compaction dry run did not report what it would drop: $old_dry" ;;
     esac
     case $old_dry in *' saved'*) ;; *) fail "the compaction dry run did not report the bytes saved" ;; esac
@@ -1363,17 +1436,18 @@ YAML
     [ "$(cat "$old"/journal/*/*.yaml | shasum)" = "$old_sum" ] ||
       fail "an unreadable day file changed the journal"
     fleet_journal_compact "$old" oldhost --apply >/dev/null || fail "compaction failed"
-    [ "$(yq -r 'length' "$old/journal/oldhost/2026-11-01.yaml")" -eq 6 ] &&
-      [ "$(yq -r 'length' "$old/journal/oldhost/2026-11-02.yaml")" -eq 4 ] ||
-      fail "compaction kept the wrong records"
+    [ ! -e "$held/store.run/journal-state" ] || fail "compaction kept a stale journal cache"
+    [ "$(fleet_journal_entries "$old" oldhost | jq -Sc .)" = \
+      "$(fleet_journal_entries "$replay" oldhost | jq -Sc .)" ] ||
+      fail "compaction and the queued writer kept different records"
     [ "$(old_gates)" = "$old_gate_before" ] || fail "compaction changed the canary gate's answer"
     grep -q 'outcome: alive' "$old/journal/oldhost/2026-11-02.yaml" || fail "compaction dropped the heartbeat"
     cmp -s "$old/journal/peer/2026-11-01.yaml" "$old/journal/oldhost/2026-11-01.yaml" &&
       fail "the peer fixture is not the original"
-    [ "$(yq -r 'length' "$old/journal/peer/2026-11-01.yaml")" -eq 9 ] ||
+    [ "$(yq -r 'length' "$old/journal/peer/2026-11-01.yaml")" -eq 14 ] ||
       fail "compaction touched another host's journal"
     case $(fleet_journal_compact "$old" oldhost) in
-      *'journal/oldhost: 0 of 10 records'*) ;;
+      *'journal/oldhost: 0 of 14 records'*) ;;
       *) fail "a second compaction found more to drop" ;;
     esac
   ) || exit 1

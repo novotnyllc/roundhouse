@@ -996,14 +996,18 @@ p0jj_compact_journal() {
 - {item: plugins.q, digest: q1, outcome: held, at: "2001-02-01T01:00:00Z"}
 - {item: plugins.q, digest: q1, outcome: held, at: "2001-02-01T01:20:00Z"}
 - {item: plugins.q, digest: q1, outcome: held, at: "2001-02-01T01:40:00Z"}
+- {item: config_files.p, digest: p1, outcome: applied, at: "2001-02-01T01:40:00Z"}
+- {item: config_files.p, digest: p1, outcome: applied, at: "2001-02-01T01:50:00Z"}
+- {item: mcp_servers.r, digest: r1, outcome: satisfied, at: "2001-02-01T01:50:00Z"}
+- {item: mcp_servers.r, digest: r1, outcome: satisfied, at: "2001-02-01T02:00:00Z"}
 YAML
   runjj vireo "$cli" fleet-run --fast >/dev/null ||
-    fail "vireo could not publish the repeated-hold fixture"
+    fail "vireo could not publish the repeated-outcome fixture"
   runjj_sum=$(shasum <"$vireo/journal/vireo/2001-02-01.yaml")
   runjj_out=$(runjj vireo "$cli" fleet-compact-journal) ||
     fail "fleet-compact-journal failed: $runjj_out"
   case $runjj_out in
-    *'dry run, nothing changed'*'2 of '*' records are repeats of an unchanged hold'*) ;;
+    *'dry run, nothing changed'*'4 of '*' records are repeats of an unchanged outcome'*'held 2, applied 1, satisfied 1'*) ;;
     *) fail "the compaction did not default to a dry run that reports the repeats: $runjj_out" ;;
   esac
   [ "$(shasum <"$vireo/journal/vireo/2001-02-01.yaml")" = "$runjj_sum" ] ||
@@ -1014,7 +1018,7 @@ YAML
     *'published the journal compaction'*) ;;
     *) fail "the journal compaction did not publish: $runjj_out" ;;
   esac
-  [ "$(yq -r 'length' "$vireo/journal/vireo/2001-02-01.yaml")" -eq 1 ] ||
+  [ "$(yq -r 'length' "$vireo/journal/vireo/2001-02-01.yaml")" -eq 3 ] ||
     fail "fleet-compact-journal --apply kept the repeats"
 }
 

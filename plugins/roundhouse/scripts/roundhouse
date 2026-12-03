@@ -72,6 +72,7 @@ Usage:
   roundhouse fleet-compact-alerts
   roundhouse fleet-age-evidence [--dry-run]
   roundhouse fleet-compact-journal [--apply]
+    Drop repeats of an unchanged held, applied or satisfied outcome. Dry run by default.
   roundhouse fleet-disown [--dry-run] [--host-only] [ITEM...]
   roundhouse fleet-journal ENTRY.json|-
   roundhouse fleet-finding SLUG SUMMARY [QUOTE]
