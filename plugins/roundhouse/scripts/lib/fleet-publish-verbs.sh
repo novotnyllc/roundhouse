@@ -439,11 +439,11 @@ fleet_prune_seeded_command() (
       if length == 1 and (.[0] | type == "object" and
         (.packages == null or (.packages | type == "object"))) then .[0]
       else error("expected one host mapping with a packages map") end |
-      reduce ($records | present_packages) as $r ({};
+      (reduce ($records | present_packages) as $r ({};
         .[$r.data.name] |= (
           if . == "manual" or $r.data.manual == true then "manual"
           elif . == "unknown" or $r.data.manual != false then "unknown"
-          else "candidate" end)) as $live |
+          else "candidate" end))) as $live |
       (.packages // {}) | to_entries |
       reduce .[] as $entry ({};
         (if $entry.value == "enabled" then $live[$entry.key] // "unknown"

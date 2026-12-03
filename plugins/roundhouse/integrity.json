@@ -142,7 +142,7 @@
     },
     {
       "path": "scripts/lib/fleet-publish-verbs.sh",
-      "sha256": "1d733e0e833d7d49961f0945964fc543867d6a2a729ac230eac5ef8fca599924"
+      "sha256": "4af6ae70cfcbb6bc3593ae6e286a967640ec1b2d1a3375f327b77bfd614b9c82"
     },
     {
       "path": "scripts/lib/fleet-records.sh",
