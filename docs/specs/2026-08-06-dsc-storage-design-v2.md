@@ -588,6 +588,15 @@ packages:
       name: tailscale
       cask: true          # map form when there is more to say
 
+  # A cask that updates itself (auto_updates): `greedy: true` makes the full
+  # pass ask `brew outdated --cask --greedy` for it and upgrade it only while
+  # its app is closed; while it runs, the pass journals `needs_relaunch` and
+  # fleet-doctor lists it. Nothing is ever quit, killed, focused or opened.
+  # Upgrades use --no-quit: an app opened after the probe keeps running on
+  # the old bundle until a later relaunch.
+  claude:
+    homebrew: {cask: true, greedy: true}
+
   # A pinned package. Absent `version:` means `latest` (§5.1.1).
   # NOTE the homebrew entry: brew cannot select a version at install time, so a
   # pin there resolves only via a real <name>@<version> formula (§5.1.1).

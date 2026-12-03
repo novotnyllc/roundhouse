@@ -4780,6 +4780,177 @@ fleet_run_full_node_runtime() (
   exit 0
 )
 
+fleet_run_greedy_app_running() {
+  # fleet_run_greedy_app_running APP — 0 when a process runs from APP's
+  # bundle (`<anything>/APP/Contents/MacOS/...`), 1 when none does, any other
+  # status when that cannot be told. The pattern is escaped, which also keeps
+  # it from matching the bounded wrapper's own argv: that holds the escaped
+  # text, and `Claude\.app` is not `Claude.app`.
+  greedy_app_pattern=$(printf '%s' "/${1##*/}/Contents/MacOS/" |
+    sed 's/[][\.*^$+?(){}|]/\\&/g')
+  bounded_query pgrep -f -- "$greedy_app_pattern" >/dev/null 2>&1 </dev/null
+}
+
+fleet_run_needs_relaunch_path() {
+  printf '%s/needs-relaunch.tsv\n' "$(fleet_run_state_dir)"
+}
+
+fleet_run_needs_relaunch_summary() {
+  # One line for fleet-doctor: the greedy casks the last full pass left
+  # alone because their app was running, `name installed -> available`.
+  greedy_summary=$(LC_ALL=C awk -F'\t' 'NF >= 4 { printf "%s%s %s -> %s", s, $1, $3, $4; s = "; " }' \
+    "$(fleet_run_needs_relaunch_path)" 2>/dev/null) || greedy_summary=
+  if [ -n "$greedy_summary" ]; then
+    printf 'waiting on a relaunch: %s\n' "$greedy_summary"
+  else
+    printf 'no self-updating cask is waiting on a relaunch\n'
+  fi
+}
+
+fleet_run_greedy_casks() {
+  # fleet_run_greedy_casks STORE HOST TMP — the full pass's `greedy: true`
+  # casks (TMP/brew.greedy, `<brew name>\t<package>`). Homebrew leaves a cask
+  # that updates itself out of `brew outdated` unless asked with --greedy,
+  # and a NAMED `brew upgrade` of a cask is greedy by itself, so these are
+  # taken out of TMP/brew.batch and TMP/brew.single and decided here:
+  #
+  #   current           nothing runs
+  #   outdated, closed  `brew upgrade --cask --greedy --no-quit NAME`
+  #   outdated, open    not upgraded: a cask upgrade may quit the app (its
+  #                     `uninstall quit:`), and this never quits, kills,
+  #                     focuses or opens one. Recorded as needs_relaunch.
+  #
+  # If opened after the probe, --no-quit leaves the app running on the old
+  # bundle until a later relaunch.
+  #
+  # A query that fails or times out upgrades nothing and keeps the last
+  # needs_relaunch record. The record is journaled only when it changes.
+  greedy_tmp=$3
+  greedy_state=$(fleet_run_needs_relaunch_path)
+  # Out of the plain lists FIRST, whatever happens next: from here on a
+  # greedy cask is upgraded by this function or not at all.
+  cut -f1 "$greedy_tmp/brew.greedy" | LC_ALL=C sort -u >"$greedy_tmp/greedy.declared"
+  for greedy_list in brew.batch brew.single; do
+    [ -f "$greedy_tmp/$greedy_list" ] || continue
+    grep -Fvx -f "$greedy_tmp/greedy.declared" "$greedy_tmp/$greedy_list" \
+      >"$greedy_tmp/$greedy_list.kept" || :
+    mv "$greedy_tmp/$greedy_list.kept" "$greedy_tmp/$greedy_list"
+  done
+  if ! bounded_brew_casks -1 </dev/null >"$greedy_tmp/greedy.casks" 2>/dev/null; then
+    printf '  hold  packages (greedy casks) — the installed-cask query failed; none upgraded this pass\n'
+    return 0
+  fi
+  # `<token>\t<package>\t<requested name>`, installed casks only. `brew list
+  # --cask -1` and `brew info` speak in bare tokens and a definition may name
+  # the cask tap-qualified, so they are joined on the token and brew is asked
+  # by the name the definition gave. A name not installed has nothing to
+  # upgrade; the fast pass installs it.
+  LC_ALL=C awk -F'\t' 'FILENAME == ARGV[1] { c[$0] = 1; next }
+    { t = $1; sub(/.*\//, "", t) }
+    (t in c) && !(t in s) { s[t] = 1; print t "\t" $2 "\t" $1 }' \
+    "$greedy_tmp/greedy.casks" "$greedy_tmp/brew.greedy" >"$greedy_tmp/greedy.mine"
+  cut -f3 "$greedy_tmp/greedy.mine" >"$greedy_tmp/greedy.names"
+  : >"$greedy_tmp/greedy.relaunch"
+  if [ -s "$greedy_tmp/greedy.names" ]; then
+    greedy_names=()
+    while IFS= read -r greedy_name; do greedy_names+=("$greedy_name"); done \
+      <"$greedy_tmp/greedy.names"
+    greedy_rc=0
+    bounded_query brew outdated --cask --greedy --json=v2 "${greedy_names[@]}" \
+      </dev/null >"$greedy_tmp/greedy.outdated.json" 2>/dev/null || greedy_rc=$?
+    # `brew outdated` exits 1 when it lists something; only JSON decides.
+    if [ "$greedy_rc" -eq 124 ] ||
+      ! jq -es 'length == 1 and (.[0] | type == "object" and (.casks | type == "array"))' \
+        <"$greedy_tmp/greedy.outdated.json" >/dev/null 2>&1 ||
+      ! jq -r '.casks[] |
+        [(.name | split("/") | last), ((.installed_versions // []) | join(",")),
+         (.current_version // "")] | @tsv' \
+        <"$greedy_tmp/greedy.outdated.json" >"$greedy_tmp/greedy.outdated" 2>/dev/null; then
+      printf '  hold  packages (greedy casks) — brew outdated --greedy %s; none upgraded this pass\n' \
+        "$([ "$greedy_rc" -eq 124 ] && printf 'timed out' || printf 'failed')"
+      return 0
+    fi
+    if [ -s "$greedy_tmp/greedy.outdated" ]; then
+      LC_ALL=C awk -F'\t' 'FILENAME == ARGV[1] { r[$1] = $3; next } ($1 in r) { print r[$1] }' \
+        "$greedy_tmp/greedy.mine" "$greedy_tmp/greedy.outdated" >"$greedy_tmp/greedy.outdated.names"
+      greedy_outdated=()
+      while IFS= read -r greedy_name; do greedy_outdated+=("$greedy_name"); done \
+        <"$greedy_tmp/greedy.outdated.names"
+      # The bundles each cask installs: a target when it names one, its
+      # source otherwise, and both when it gives both (either may be open).
+      bounded_query brew info --cask --json=v2 "${greedy_outdated[@]}" \
+        </dev/null >"$greedy_tmp/greedy.info.json" 2>/dev/null &&
+        jq -r '.casks[]? | [.token, ([.artifacts[]? | objects | .app? // empty | .[] |
+          if type == "string" then . elif type == "object" then (.target // empty) else empty end |
+          strings] | join("\u001f"))] | @tsv' \
+          <"$greedy_tmp/greedy.info.json" >"$greedy_tmp/greedy.apps" 2>/dev/null ||
+        : >"$greedy_tmp/greedy.apps"
+      while IFS=$'\t' read -r greedy_name greedy_installed greedy_available <&8; do
+        [ -n "$greedy_name" ] || continue
+        greedy_package=$(LC_ALL=C awk -F'\t' -v n="$greedy_name" '$1 == n { print $2; exit }' \
+          "$greedy_tmp/greedy.mine")
+        greedy_requested=$(LC_ALL=C awk -F'\t' -v n="$greedy_name" '$1 == n { print $3; exit }' \
+          "$greedy_tmp/greedy.mine")
+        [ -n "$greedy_requested" ] || continue
+        greedy_apps=$(LC_ALL=C awk -F'\t' -v n="$greedy_name" '$1 == n { print $2; exit }' \
+          "$greedy_tmp/greedy.apps")
+        if [ -z "$greedy_apps" ]; then
+          printf '  hold  packages.%s — no app bundle known for cask %s, so it cannot be told closed; not upgraded\n' \
+            "$greedy_package" "$greedy_name"
+          LC_ALL=C awk -F'\t' -v n="$greedy_name" '$1 == n' "$greedy_state" \
+            >>"$greedy_tmp/greedy.relaunch" 2>/dev/null || :
+          continue
+        fi
+        greedy_open=false
+        greedy_unknown=false
+        while IFS= read -r -d $'\037' greedy_app; do
+          [ -n "$greedy_app" ] || continue
+          greedy_app_rc=0
+          fleet_run_greedy_app_running "$greedy_app" || greedy_app_rc=$?
+          case $greedy_app_rc in
+            0) greedy_open=true ;;
+            1) ;;
+            *) greedy_unknown=true ;;
+          esac
+        done < <(printf '%s\037' "$greedy_apps")
+        if [ "$greedy_open" = true ]; then
+          printf '  note  packages.%s — %s is running; %s -> %s waits for a relaunch\n' \
+            "$greedy_package" "$greedy_name" "$greedy_installed" "$greedy_available"
+          printf '%s\t%s\t%s\t%s\n' "$greedy_name" "$greedy_package" "$greedy_installed" \
+            "$greedy_available" >>"$greedy_tmp/greedy.relaunch"
+        elif [ "$greedy_unknown" = true ]; then
+          printf '  hold  packages.%s — could not tell whether %s is running; not upgraded\n' \
+            "$greedy_package" "$greedy_name"
+          LC_ALL=C awk -F'\t' -v n="$greedy_name" '$1 == n' "$greedy_state" \
+            >>"$greedy_tmp/greedy.relaunch" 2>/dev/null || :
+        else
+          greedy_rc=0
+          bounded_verb brew upgrade --cask --greedy --no-quit "$greedy_requested" >/dev/null 2>&1 </dev/null ||
+            greedy_rc=$?
+          [ "$greedy_rc" -ne 124 ] ||
+            printf '  hold  packages.%s — brew upgrade --cask --greedy %s timed out\n' \
+              "$greedy_package" "$greedy_requested"
+        fi
+      done 8<"$greedy_tmp/greedy.outdated"
+    fi
+  fi
+  # Unknown app status keeps the previous row. The record is journaled only
+  # where it changed: a cask left open for days is one record, not one per pass.
+  mkdir -p "${greedy_state%/*}" 2>/dev/null || :
+  LC_ALL=C awk -F'\t' 'FILENAME == ARGV[1] { o[$0] = 1; next } !($0 in o)' \
+    "$greedy_state" "$greedy_tmp/greedy.relaunch" 2>/dev/null >"$greedy_tmp/greedy.new" ||
+    cp "$greedy_tmp/greedy.relaunch" "$greedy_tmp/greedy.new"
+  while IFS=$'\t' read -r greedy_name greedy_package greedy_installed greedy_available; do
+    [ -n "$greedy_name" ] || continue
+    fleet_journal_append "$1" "$2" "$(jq -cn --arg item "packages.$greedy_package" \
+      --arg installed "$greedy_installed" --arg available "$greedy_available" \
+      --arg at "$(fleet_now)" \
+      '{item:$item,digest:$available,outcome:"needs_relaunch",installed:$installed,available:$available,at:$at}')" ||
+      :
+  done <"$greedy_tmp/greedy.new"
+  cp "$greedy_tmp/greedy.relaunch" "$greedy_state" 2>/dev/null || :
+}
+
 fleet_run_full_pass() (
   # fleet_run_full_pass STORE HOST FOLD DEFS LAYERDIR TMP — everything the fast
   # run does NOT do, and the reason the fast interval can be 20 minutes:
@@ -4891,6 +5062,15 @@ EOF
       case $full_manager in
         homebrew | linuxbrew)
           printf '%s\n' "$full_name" >>"$full_pkg_tmp/brew"
+          # A `greedy: true` cask updates itself, so plain `brew outdated`
+          # never lists it; fleet_run_greedy_casks asks for it by name.
+          case $full_resolved in
+            *'"greedy":true'*)
+              ! printf '%s\n' "$full_resolved" |
+                jq -e '.attributes.greedy == true and .attributes.cask == true' >/dev/null 2>&1 ||
+                printf '%s\t%s\n' "$full_name" "$full_package" >>"$full_pkg_tmp/brew.greedy"
+              ;;
+          esac
           ;;
         winget) winget upgrade --id "$(printf '%s\n' "$full_resolved" | jq -r '.name')" \
           --silent --accept-package-agreements --accept-source-agreements >/dev/null 2>&1 </dev/null || : ;;
@@ -4974,6 +5154,10 @@ EOF
       FILENAME == ARGV[1] { i[$0] = 1; next }
       !($0 in seen) { seen[$0] = 1; if ($0 in i) print > batch; else print > single }' \
       "$full_pkg_tmp/brew.installed" "$full_pkg_tmp/brew"
+    # The greedy casks leave the batch first and are upgraded one by one,
+    # only when their app is not running (fleet_run_greedy_casks).
+    [ ! -s "$full_pkg_tmp/brew.greedy" ] ||
+      fleet_run_greedy_casks "$full_store" "$full_host" "$full_pkg_tmp" || :
     if [ -s "$full_pkg_tmp/brew.batch" ]; then
       tr '\n' '\0' <"$full_pkg_tmp/brew.batch" |
         # One process for many upgrades, so twice one install's ceiling.

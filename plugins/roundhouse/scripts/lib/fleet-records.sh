@@ -159,6 +159,11 @@ fleet_journal_entry_ok() {
         ((.sides // []) | length) == 2 and
         all(.sides[]; (.change | type == "string") and (.host | type == "string")) and
         (.resolution | type == "string")
+      elif $o == "needs_relaunch" then
+        # A `greedy: true` cask the full pass did not upgrade because its app
+        # was running (fleet_run_greedy_casks): the versions, nothing else.
+        (.item | type == "string") and (.digest | type == "string") and
+        (.installed | type == "string") and (.available | type == "string")
       elif ($o == "applied" or $o == "satisfied" or $o == "held" or
             $o == "reverted" or $o == "disowned") then
         # `disowned` is an OWNERSHIP record, not a value one: this host

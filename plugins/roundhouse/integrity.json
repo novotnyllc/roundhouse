@@ -122,11 +122,11 @@
     },
     {
       "path": "scripts/lib/fleet-doctor.sh",
-      "sha256": "42bcb36179367bb4d6bcff21349ebd475bfabab8d6ef0c76a2795f6a8b38f60e"
+      "sha256": "9d8281da0ec37eb0f58bbf81ebabfd6b7a26076f2b7667a3ab959e68b2133f3f"
     },
     {
       "path": "scripts/lib/fleet-fold.sh",
-      "sha256": "8b2db559040ab39b714418133b059c50b3e4ec840a583327e42dfe002c0e1f20"
+      "sha256": "f408662f97095b564da70213947692c76f6ef9b089cc8ef8b2a8746eb11047e0"
     },
     {
       "path": "scripts/lib/fleet-init.sh",
@@ -146,7 +146,7 @@
     },
     {
       "path": "scripts/lib/fleet-records.sh",
-      "sha256": "ec5d0c0a8d22efd37cd59e469a1865cafb02713d68f07a9a0e4f74fd5506e081"
+      "sha256": "271b7a9fc9ec0a7470d3384fc3452b725ad3044963afe24e9724ae66709ef5c6"
     },
     {
       "path": "scripts/lib/fleet-resolve.sh",
@@ -154,7 +154,7 @@
     },
     {
       "path": "scripts/lib/fleet-run.sh",
-      "sha256": "4fb6d99540ad95b21a011fb4fbc2bd3a21bb1ab1c767530f7c0d7d90fe98fcbf"
+      "sha256": "1dcd8c13d773e03490a453ee9fbcbf9d7569276b8ea32220284e652a76d9fb9c"
     },
     {
       "path": "scripts/lib/fleet-schedule-plan.sh",
