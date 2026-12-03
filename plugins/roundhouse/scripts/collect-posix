@@ -95,9 +95,7 @@ emit_package_lines() {
     --rawfile manual_list "${manual_file:-/dev/null}" \
     --arg native_arch "$native_arch" '
       def manual_name:
-        if $manager == "apt" then
-          if $native_arch == "" then . else rtrimstr(":" + $native_arch) end
-        else split("/") | last end;
+        if $native_arch == "" then . else rtrimstr(":" + $native_arch) end;
       INDEX($manual_list | split("\n")[]; manual_name) as $manual_names |
       inputs | split("\t") as $fields |
       select(($fields | length) >= 2 and $fields[0] != "") |
@@ -113,6 +111,7 @@ emit_package_lines() {
           candidate_version:(if $candidate == "" then null else $candidate end),
           update_available:($candidate != "" and $candidate != $version),
           manual:(if $manager | endswith("-cask") then true
+            elif $manager == "homebrew" or $manager == "linuxbrew" then $fields[3] | fromjson
             elif $manual_file == "" then null
             else $manual_names | has($fields[0] | manual_name) end)
         },
@@ -133,7 +132,7 @@ join_package_candidates() {
         sub(":" native_arch "$", "", name)
         version = candidate[name]
       }
-      print $1 "\t" $2 "\t" version
+      print $1 "\t" $2 "\t" version "\t" $3
     }
   ' "$candidates" "$installed"
 }
@@ -2072,15 +2071,14 @@ if has_section packages; then
                    else null end) as $current |
                   if ($current | version_text) and ($versions | all(version_text)) and
                     ($versions | map(select(. == $current)) | length) == 1 then
-                    [.name, $current]
+                    (.installed[] | select(.version == $current) | .installed_on_request |
+                      if type == "boolean" then . else null end | tostring) as $manual |
+                    [.name, $current, $manual]
                   else error("installed current keg is not authoritative") end
                 ) | .[] | @tsv
               ' >"$installed_formulae" 2>/dev/null; then
-            manual_formulae="$package_tmp/formulae-manual"
-            query_reset
-            bounded_query brew leaves >"$manual_formulae" 2>/dev/null || manual_formulae=
             join_package_candidates "$installed_formulae" "$candidate_formulae" |
-              emit_package_lines "$manager" info-installed-formulae "$manual_formulae"
+              emit_package_lines "$manager" info-installed-formulae
           else
             emit error "packages:$manager" unavailable high '{}' '[]' \
               "$(query_errors manager_query_failed 'brew package inventory failed')"

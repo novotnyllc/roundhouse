@@ -512,10 +512,10 @@ fleet_records_age() {
 # --- journal compaction: drop repeated unchanged outcomes -------------------
 
 fleet_journal_compact() {
-  # fleet_journal_compact STORE HOST [--apply] — drop plain held, applied
-  # and satisfied repeats of the previous outcome and digest on the same UTC
-  # day. Hold reasons are local, so they are unavailable during compaction.
-  # Only this host's own journal is compacted.
+  # fleet_journal_compact STORE HOST [--apply] — keep the first and last plain
+  # held, applied and satisfied rows in each same-day run of an item's digest
+  # and outcome. Hold reasons are local, so they are unavailable here. Only
+  # this host's own journal is compacted.
   #
   # DRY RUN BY DEFAULT: it prints what it would drop and the bytes that would
   # save, and changes nothing. `--apply` rewrites the day files that shrink
@@ -532,37 +532,43 @@ fleet_journal_compact() {
     return 0
   }
   compact_work=$(mktemp -d "${TMPDIR:-/tmp}/roundhouse-compact.XXXXXX") || return 1
-  printf '{}\n' >"$compact_work/state"
   : >"$compact_work/plan"
   compact_rc=0
   for compact_file in "$compact_dir"/*.yaml; do
     [ -f "$compact_file" ] && [ ! -L "$compact_file" ] || continue
     compact_name=$(basename "$compact_file" .yaml)
     if ! yq -o=json -I=0 '. // []' "$compact_file" >"$compact_work/day.json" 2>/dev/null ||
-      ! jq -c --slurpfile st "$compact_work/state" '
+      ! jq -c '
+        def flush($item):
+          if .pending[$item] == null then .
+          else .kept += [.pending[$item]] | del(.pending[$item]) end;
         (if type == "array" then . else error("not a sequence") end) as $rows |
         ["at", "digest", "item", "outcome"] as $plain |
         {held: 0, applied: 0, satisfied: 0} as $counts |
-        reduce $rows[] as $r ({st: $st[0], kept: [], counts: $counts};
-          if ($r | type) != "object" or ($r.item | type) != "string" then .kept += [$r]
-          elif $counts | has($r.outcome | strings // "") then
+        (reduce ($rows | to_entries[]) as {key: $i, value: $r}
+          ({runs: {}, pending: {}, kept: [], counts: $counts};
+          if ($r | type) != "object" or ($r.item | type) != "string" then .kept += [$i]
+          else
+            $r.item as $item |
             (($r.at | strings // "")[0:10]) as $day |
-            {digest: $r.digest, outcome: $r.outcome, day: $day,
-             identity: ($r.identity // "")} as $key |
-            # Identity-qualified evidence cannot stand in for a plain row.
-            if ($r | keys) == $plain and ($r.digest | type) == "string" and
-              ($day | test("^[0-9]{4}-[0-9]{2}-[0-9]{2}$")) and .st[$r.item] == $key
-            then .counts[$r.outcome] += 1
-            else .st[$r.item] = $key | .kept += [$r] end
-          else del(.st[$r.item]) | .kept += [$r] end) |
-        {kept, counts, st}' "$compact_work/day.json" >"$compact_work/out.json" 2>/dev/null; then
+            [$r.digest, $r.outcome, $day] as $run |
+            if ($r | keys) == $plain and ($counts | has($r.outcome | strings // "")) and
+              ($r.digest | type) == "string" and ($day | test("^[0-9]{4}-[0-9]{2}-[0-9]{2}$"))
+            then
+              if .runs[$item] == $run then
+                if .pending[$item] != null then .counts[$r.outcome] += 1 else . end |
+                .pending[$item] = $i
+              else flush($item) | .runs[$item] = $run | .kept += [$i] end
+            else flush($item) | del(.runs[$item]) | .kept += [$i] end
+          end)) as $result |
+        # Flush the remaining pending rows and preserve the original append order.
+        {kept: (($result.kept + [$result.pending[]]) | sort | map($rows[.])),
+         counts: $result.counts}' "$compact_work/day.json" >"$compact_work/out.json" 2>/dev/null; then
       printf 'roundhouse: journal compaction: %s does not parse; nothing compacted until it is repaired\n' \
         "$compact_file" >&2
       compact_rc=1
       break
     fi
-    jq -c '.st' "$compact_work/out.json" >"$compact_work/state.next" &&
-      mv "$compact_work/state.next" "$compact_work/state" || { compact_rc=1; break; }
     compact_rows=$(jq 'length' "$compact_work/day.json")
     IFS=$'\t' read -r compact_dropped compact_held compact_applied compact_satisfied <<<"$(jq -r '
       .counts | [([.[]] | add), .held, .applied, .satisfied] | @tsv' "$compact_work/out.json")"

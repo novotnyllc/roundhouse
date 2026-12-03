@@ -364,7 +364,7 @@ EOF
 )
 
 fleet_prune_seeded_write() {
-  # The shared writer can miss a failed rename. Verify before advancing.
+  # Verify each record before advancing to the next prune write.
   if [ ! -L "$1" ] && [ ! -L "${1%/*}" ] && { [ ! -e "$1" ] || [ -f "$1" ]; } &&
     fleet_record_write "$1" "$2" &&
     { printf '%s\n' "$2"; fleet_record_read "$1"; } | jq -se 'length == 2 and .[0] == .[1]' >/dev/null; then
@@ -525,6 +525,11 @@ fleet_prune_seeded_command() (
       ' <<<"$prune_journal_doc") || exit 65
     prune_applied_edit=$(jq -ce --argjson names "$prune_forget" \
       'delpaths($names | map(["items", .]))' <<<"$prune_applied_doc") || exit 65
+    # Forget queued-outcome history first, as a direct journal append does.
+    prune_items=$(jq -r '.[]' <<<"$prune_forget") || exit 65
+    while IFS= read -r prune_item; do
+      fleet_journal_state_forget "$prune_store" "$prune_item" || exit 65
+    done <<<"$prune_items"
     fleet_prune_seeded_write "$prune_journal" "$prune_journal_edit" || exit $?
     fleet_prune_seeded_write "$prune_applied" "$prune_applied_edit" || exit $?
   fi

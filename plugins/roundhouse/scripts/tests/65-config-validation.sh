@@ -4,6 +4,15 @@
 # standalone test file. See that driver for why.
 # shellcheck shell=bash
 
+(
+  # shellcheck source=../lib/host.sh
+  . "$script_dir/lib/host.sh"
+  mv() { return 42; }
+  safe_output_rc=0
+  safe_output "$tmp/config.json" "$tmp/safe-output.json" || safe_output_rc=$?
+  [ "$safe_output_rc" -eq 42 ] || fail "safe_output did not propagate a failed rename"
+)
+
 for seed_scope in '"manual"' '"all"' null; do
   jq --argjson scope "$seed_scope" '.machines["test-host"].seed_scope = $scope' \
     "$tmp/config.json" >"$tmp/valid-seed-scope.json"
@@ -461,34 +470,25 @@ jq -se '
 ' "$tmp/brew-overlap.jsonl" >/dev/null || fail "Homebrew formula and cask identities were conflated"
 
 jq -se '
-  [.[] | select(.kind == "package") | {key:.id,value:.data.manual}] | from_entries |
+  [.[] | select(.kind == "package" and .status == "present") |
+    {key:.id,value:.data.manual}] | from_entries |
   ."homebrew:git" == true and ."homebrew:jq" == false and
   ."homebrew-cask:visual-tool" == true
 ' "$tmp/brew-overlap.jsonl" >/dev/null || fail "incorrect Homebrew manual package classification"
-
-BREW_LEAVES_FAIL=1 "$cli" collect --target test-host --section packages \
-  --output "$tmp/brew-leaves-failed.jsonl" ||
-  fail "failed brew leaves query made package inventory partial"
-jq -se '
-  [.[] | select(.kind == "package" and .data.manager == "homebrew")] |
-  length == 2 and all(.status == "present" and (.data | has("manual") and .manual == null))
-' "$tmp/brew-leaves-failed.jsonl" >/dev/null || fail "failed brew leaves query lost package or unknown manual state"
-[ "$(jq -r 'select(.id == "homebrew-cask:visual-tool") | .data.manual' \
-  "$tmp/brew-leaves-failed.jsonl")" = true ] || fail "failed brew leaves query changed cask manual state"
 
 BREW_KEG_MODE=shuffled "$cli" collect --target test-host --section packages \
   --output "$tmp/brew-multi-keg.jsonl"
 "$cli" validate "$tmp/brew-multi-keg.jsonl"
 jq -se '
   [.[] | select(.kind == "package" and .data.manager == "homebrew")] as $packages |
-  ([{name:"openexr",version:"3.4.15_1"},{name:"snappy",version:"1.3.1"},
-    {name:"kept-old",version:"2.0"},{name:"keg-only-single",version:"1.0_1"},
-    {name:"unlinked-single",version:"1.2"}] | all(. as $expected |
-      ($packages | map(select(.data.name == $expected.name and
+  ([{name:"openexr",version:"3.4.15_1",manual:true},{name:"snappy",version:"1.3.1",manual:false},
+    {name:"kept-old",version:"2.0",manual:true},{name:"keg-only-single",version:"1.0_1",manual:null},
+    {name:"unlinked-single",version:"1.2",manual:null}] | all(. as $expected |
+      ($packages | map(select(.status == "present" and .data.name == $expected.name and
         .data.installed_version == $expected.version and .data.candidate_version == null and
-        .data.update_available == false)) | length) == 1))
+        .data.update_available == false and (.data | has("manual") and .manual == $expected.manual))) | length) == 1))
 ' "$tmp/brew-multi-keg.jsonl" >/dev/null ||
-  fail "Homebrew inventory chose a keg by listing order instead of exact linked or sole-installed metadata"
+  fail "Homebrew inventory did not use the current keg's version and boolean install intent"
 
 for brew_keg_mode in linked-not-installed unlinked-multiple duplicate-version invalid-json invalid-shape; do
   set +e

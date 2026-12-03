@@ -1370,15 +1370,22 @@ EOF
 - {item: plugins.p, digest: d1, outcome: applied, at: "2026-11-01T02:20:00Z", detail: fixture}
 - {item: plugins.p, digest: d1, outcome: applied, at: "2026-11-01T02:30:00Z", detail: fixture}
 - {item: plugins.t, digest: t1, outcome: satisfied, at: "2026-11-01T02:40:00Z"}
+- {item: plugins.t, digest: t1, outcome: satisfied, at: "2026-11-01T02:45:00Z"}
 - {item: plugins.t, digest: t1, outcome: satisfied, at: "2026-11-01T02:50:00Z"}
-- {item: plugins.q, digest: q1, outcome: held, at: "2026-11-01T03:00:00Z"}
-- {item: plugins.q, digest: q1, outcome: held, at: "2026-11-01T03:20:00Z"}
-- {item: plugins.q, digest: q1, outcome: held, at: "2026-11-01T03:40:00Z"}
 - {item: plugins.r, digest: r1, outcome: held, at: "2026-11-01T03:00:00Z"}
 - {item: plugins.r, digest: r2, outcome: held, at: "2026-11-01T03:20:00Z"}
+- {item: plugins.e, digest: a, outcome: applied, at: "2026-11-01T08:00:00Z"}
+- {item: plugins.e, digest: a, outcome: applied, at: "2026-11-01T08:30:00Z"}
+- {item: plugins.q, digest: q1, outcome: held, at: "2026-11-01T09:00:00Z"}
+- {item: plugins.q, digest: q1, outcome: held, at: "2026-11-01T09:30:00Z"}
+- {item: plugins.q, digest: q1, outcome: held, at: "2026-11-01T11:00:00Z"}
+- {item: plugins.q, digest: q1, outcome: applied, at: "2026-11-01T10:00:00Z"}
+- {item: plugins.e, digest: a, outcome: applied, at: "2026-11-01T10:00:00Z"}
+- {outcome: alive, at: "2026-11-01T13:00:00Z"}
 YAML
     cat >"$old/journal/oldhost/2026-11-02.yaml" <<'YAML'
 - {item: plugins.r, digest: r2, outcome: held, at: "2026-11-02T00:00:00Z"}
+- {item: plugins.r, digest: r2, outcome: held, at: "2026-11-02T00:10:00Z"}
 - {item: plugins.r, digest: r2, outcome: held, at: "2026-11-02T00:20:00Z"}
 - {item: plugins.s, digest: s1, outcome: held, identity: x, at: "2026-11-02T00:20:00Z"}
 - {item: plugins.s, digest: s1, outcome: held, identity: x, at: "2026-11-02T00:40:00Z"}
@@ -1386,31 +1393,28 @@ YAML
 - {item: plugins.s, digest: s1, outcome: held, at: "2026-11-02T01:00:00Z"}
 - {outcome: alive, at: "2026-11-02T05:00:00Z"}
 YAML
-    # Replay plain rows through the queued writer and extra-key rows through
-    # the direct writer. Compaction can reconstruct this history because the
-    # fixture's held items have a constant reason.
-    replay="$held/replay/store"
-    fleet_journal_entries "$old" oldhost >"$held/replay-input"
-    while IFS= read -r retention_row; do
-      if printf '%s\n' "$retention_row" |
-        jq -e 'keys == ["at", "digest", "item", "outcome"]' >/dev/null; then
-        IFS=$'\t' read -r retention_item retention_digest retention_result retention_at <<<"$(
-          printf '%s\n' "$retention_row" | jq -r '[.item, .digest, .outcome, .at] | @tsv'
-        )"
-        fleet_run_batch_open "$held/batch"
-        fleet_run_journal_queue "$replay" oldhost "$retention_item" "$retention_digest" \
-          "$retention_result" "$retention_at"
-        fleet_run_batch_close "$replay" oldhost
-      else
-        fleet_journal_append "$replay" oldhost "$retention_row"
-      fi
-    done <"$held/replay-input"
-    cp "$old/journal/oldhost/2026-11-01.yaml" "$old/journal/peer/2026-11-01.yaml"
-    old_now=2026-11-03T00:00:00Z
+    cat >"$old/journal/peer/2026-11-01.yaml" <<'YAML'
+- {item: plugins.e, digest: b, outcome: applied, at: "2026-11-01T09:00:00Z"}
+YAML
+    old_peer_sum=$(shasum <"$old/journal/peer/2026-11-01.yaml")
+    printf '%s\n' oldhost peer >"$old/hosts"
+    fleet_journal_entries "$old" oldhost | jq -Sc '
+      select(.at != "2026-11-01T02:45:00Z" and .at != "2026-11-01T08:30:00Z" and
+        .at != "2026-11-01T09:30:00Z" and .at != "2026-11-02T00:10:00Z")' >"$held/compact-expected"
+    old_rule5_side() {
+      jq -cn --arg value "$1" --arg at "$(fleet_run_journal_at "$old" plugins.e "$1" "$old/hosts")" \
+        '{grounded:{value:$value,journal_at:$at},asserted:{session:"scheduled/agent"}}'
+    }
+    old_rule5() {
+      fleet_run_evidence plugins.e 1500 "$(old_rule5_side a)" "$(old_rule5_side b)" |
+        fleet_resolve_decide | jq -r '"\(.verdict) \(.rule)"'
+    }
+    [ "$(old_rule5)" = 'mine 5' ] || fail "the later observation did not win Rule 5 before compaction"
+    # A 10:00 application appended after the 11:00 withdrawal must still hold.
     old_gates() {
       for old_probe in "plugins.p d1" "plugins.q q1"; do
         # shellcheck disable=SC2086 # item and digest
-        if fleet_canary_gate "$old" $old_probe 24 "$old_now" oldhost; then printf 'pass '; else printf 'hold '; fi
+        if fleet_canary_gate "$old" $old_probe 1 2026-11-01T13:00:00Z oldhost; then printf 'pass '; else printf 'hold '; fi
       done
     }
     old_gate_before=$(old_gates)
@@ -1423,7 +1427,7 @@ YAML
     [ "$(cat "$held/store.run/journal-state")" = 'cached outcome' ] ||
       fail "the compaction dry run changed the journal cache"
     case $old_dry in
-      *'dry run, nothing changed'*'journal/oldhost: 7 of 21 records are repeats of an unchanged outcome (held 5, applied 1, satisfied 1); 2 day files rewritten'*) ;;
+      *'dry run, nothing changed'*'journal/oldhost: 4 of 28 records are repeats of an unchanged outcome (held 2, applied 1, satisfied 1); 2 day files rewritten'*) ;;
       *) fail "the compaction dry run did not report what it would drop: $old_dry" ;;
     esac
     case $old_dry in *' saved'*) ;; *) fail "the compaction dry run did not report the bytes saved" ;; esac
@@ -1437,17 +1441,15 @@ YAML
       fail "an unreadable day file changed the journal"
     fleet_journal_compact "$old" oldhost --apply >/dev/null || fail "compaction failed"
     [ ! -e "$held/store.run/journal-state" ] || fail "compaction kept a stale journal cache"
-    [ "$(fleet_journal_entries "$old" oldhost | jq -Sc .)" = \
-      "$(fleet_journal_entries "$replay" oldhost | jq -Sc .)" ] ||
-      fail "compaction and the queued writer kept different records"
+    fleet_journal_entries "$old" oldhost | jq -Sc . >"$held/compact-actual"
+    cmp -s "$held/compact-expected" "$held/compact-actual" ||
+      fail "compaction changed append order or dropped more than the interior records"
+    [ "$(old_rule5)" = 'mine 5' ] || fail "compaction changed the winner of Rule 5"
     [ "$(old_gates)" = "$old_gate_before" ] || fail "compaction changed the canary gate's answer"
-    grep -q 'outcome: alive' "$old/journal/oldhost/2026-11-02.yaml" || fail "compaction dropped the heartbeat"
-    cmp -s "$old/journal/peer/2026-11-01.yaml" "$old/journal/oldhost/2026-11-01.yaml" &&
-      fail "the peer fixture is not the original"
-    [ "$(yq -r 'length' "$old/journal/peer/2026-11-01.yaml")" -eq 14 ] ||
+    [ "$(shasum <"$old/journal/peer/2026-11-01.yaml")" = "$old_peer_sum" ] ||
       fail "compaction touched another host's journal"
     case $(fleet_journal_compact "$old" oldhost) in
-      *'journal/oldhost: 0 of 14 records'*) ;;
+      *'journal/oldhost: 0 of 24 records'*) ;;
       *) fail "a second compaction found more to drop" ;;
     esac
   ) || exit 1
