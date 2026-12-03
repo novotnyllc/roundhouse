@@ -74,6 +74,9 @@ Usage:
   roundhouse fleet-compact-journal [--apply]
     Drop repeats of an unchanged held, applied or satisfied outcome. Dry run by default.
   roundhouse fleet-disown [--dry-run] [--host-only] [ITEM...]
+  roundhouse fleet-prune-seeded [--apply] [--list]
+    One-time cleanup of this host's seeded dependencies. Dry run by default.
+    Never uninstalls. Forgets applied records with the edit to bypass the removal cap.
   roundhouse fleet-journal ENTRY.json|-
   roundhouse fleet-finding SLUG SUMMARY [QUOTE]
   roundhouse fleet-lock
@@ -188,6 +191,14 @@ case $command in
   fleet-run | fleet-age-evidence | fleet-compact-alerts | fleet-compact-journal | fleet-disown | fleet-schedule)
     fleet_lock_lead_group "$0" "$command" "$@"
     ;;
+  fleet-prune-seeded)
+    for prune_option; do
+      if [ "$prune_option" = --apply ]; then
+        fleet_lock_lead_group "$0" "$command" "$@"
+        break
+      fi
+    done
+    ;;
 esac
 case $command in
   validate-config) [ $# -eq 0 ] || usage; validate_config_file ;;
@@ -274,6 +285,7 @@ case $command in
   fleet-age-evidence) [ $# -le 1 ] || usage; fleet_age_evidence_command "$@" ;;
   fleet-compact-journal) [ $# -le 1 ] || usage; fleet_compact_journal_command "$@" ;;
   fleet-disown) [ $# -ge 1 ] || usage; fleet_disown_command "$@" ;;
+  fleet-prune-seeded) fleet_prune_seeded_command "$@" ;;
   fleet-journal) [ $# -eq 1 ] || usage; fleet_journal_command "$1" ;;
   fleet-finding)
     { [ $# -ge 2 ] && [ $# -le 3 ]; } || usage
