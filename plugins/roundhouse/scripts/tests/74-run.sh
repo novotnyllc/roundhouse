@@ -69,6 +69,54 @@ if [ -n "$fleet_fixture_yq" ]; then
 
     printf 'run: journal batch fixture passed\n'
 
+    # Rule 5 sees the latest confirmation even with one journal row per day.
+    (
+      run_rule_store="$run_root/rule-5/store"
+      printf '%s\n' vireo wren >"$run_root/rule-5-hosts"
+      fleet_journal_append "$run_rule_store" vireo \
+        '{"item":"packages.example","digest":"a","outcome":"applied","at":"2026-08-07T08:00:00Z"}'
+      fleet_journal_append "$run_rule_store" wren \
+        '{"item":"packages.example","digest":"b","outcome":"applied","at":"2026-08-07T09:00:00Z"}'
+      fleet_applied_record "$run_rule_store" vireo packages.example a 2026-08-07T10:00:00Z
+      run_rule_evidence() {
+        jq -cn --arg value "$1" \
+          --arg at "$(fleet_run_journal_at "$run_rule_store" packages.example "$1" "$run_root/rule-5-hosts")" \
+          '{grounded:{value:$value,journal_at:$at},asserted:{session:"scheduled/agent"}}'
+      }
+      run_rule_decision=$(fleet_run_evidence packages.example 1500 \
+        "$(run_rule_evidence a)" "$(run_rule_evidence b)" | fleet_resolve_decide)
+      printf '%s\n' "$run_rule_decision" | jq -e '.rule == 5 and .verdict == "mine"' >/dev/null ||
+        fail "Rule 5 missed the later applied confirmation: $run_rule_decision"
+    )
+    printf 'run: latest applied confirmation fixture passed\n'
+
+    # A direct journal write must not race the run's batched append.
+    (
+      ROUNDHOUSE_FLEET_STORE="$run_root/journal-writer/store"
+      mkdir -p "$ROUNDHOUSE_FLEET_STORE"
+      fleet_record_write "$(fleet_identity_path)" '{"name":"vireo"}'
+      run_writer_entry="$run_root/journal-entry.json"
+      printf '%s\n' '{"item":"packages.git","digest":"d1","outcome":"held","at":"2026-08-08T01:00:00Z"}' \
+        >"$run_writer_entry"
+      run_writer_lock=$(fleet_lock_path)
+      fleet_lock_acquire "$run_writer_lock"
+      run_writer_nonce=$fleet_lock_nonce_held
+      run_writer_status=0
+      run_writer_error=$(fleet_journal_command "$run_writer_entry" 2>&1) ||
+        run_writer_status=$?
+      [ "$run_writer_status" -eq 75 ] &&
+        [[ $run_writer_error == *'retry fleet-journal when the run finishes'* ]] &&
+        [ ! -e "$ROUNDHOUSE_FLEET_STORE/journal" ] &&
+        [ "$(fleet_lock_identity "$run_writer_lock")" = "$run_writer_nonce" ] ||
+        fail "fleet-journal did not refuse the held run lock (exit $run_writer_status): $run_writer_error"
+      fleet_lock_release "$run_writer_lock" "$run_writer_nonce"
+      fleet_journal_command "$run_writer_entry" >/dev/null
+      [ ! -e "$run_writer_lock" ] &&
+        fleet_journal_entries "$ROUNDHOUSE_FLEET_STORE" vireo | cmp - "$run_writer_entry" ||
+        fail "fleet-journal did not append the entry and release its run lock"
+    )
+    printf 'run: direct journal lock fixture passed\n'
+
     # Failed cask installs leave empty directories, but a fresh directory or
     # one still holding files belongs to its installer. The pass's EXIT trap
     # must reap them even when the fast poll floor skips convergence.

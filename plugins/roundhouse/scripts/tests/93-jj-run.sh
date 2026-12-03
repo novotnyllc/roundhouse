@@ -1008,6 +1008,10 @@ YAML
     "$(jq -cn --arg at "$prune_at" '
       {item:"packages.mixed-manual",digest:"digest-mixed-manual",outcome:"applied",at:$at}
     ')"
+  prune_state=$(fleet_journal_state_path "$vireo")
+  mkdir -p "$(dirname "$prune_state")"
+  printf 'packages.%s\037digest-%s\037applied\037%s\037\n' \
+    dependency-1 dependency-1 "$prune_at" mixed-manual mixed-manual "$prune_at" >"$prune_state"
   jq -cn '
     def package($name;$manual): {kind:"package",status:"present",data:{name:$name,manual:$manual}};
     (range(1;102) | package("dependency-\(.)";false)),
@@ -1144,6 +1148,8 @@ YAML
       ([.[].item] | sort) == ([range(1;102) | "packages.dependency-\(.)"] | sort) and
       all(.[]; .digest == ("digest-" + (.item | ltrimstr("packages.")))))
   ' >/dev/null || fail "the host write failed before the journal recorded the forgotten items"
+  [ "$(cut -d "$fleet_run_sep" -f1 "$prune_state")" = packages.mixed-manual ] ||
+    fail "seeded prune did not forget only the disowned journal state"
   prune_checksums >"$rjj/after-failed-prune"
 
   prune_out=$(prune_cli fleet-prune-seeded --apply) || fail "fleet-prune-seeded retry failed: $prune_out"
@@ -1279,7 +1285,7 @@ YAML
   runjj_out=$(runjj vireo "$cli" fleet-compact-journal) ||
     fail "fleet-compact-journal failed: $runjj_out"
   case $runjj_out in
-    *'dry run, nothing changed'*'4 of '*' records are repeats of an unchanged outcome'*'held 2, applied 1, satisfied 1'*) ;;
+    *'dry run, nothing changed'*'1 of '*' records are repeats of an unchanged outcome'*'held 1, applied 0, satisfied 0'*) ;;
     *) fail "the compaction did not default to a dry run that reports the repeats: $runjj_out" ;;
   esac
   [ "$(shasum <"$vireo/journal/vireo/2001-02-01.yaml")" = "$runjj_sum" ] ||
@@ -1290,8 +1296,8 @@ YAML
     *'published the journal compaction'*) ;;
     *) fail "the journal compaction did not publish: $runjj_out" ;;
   esac
-  [ "$(yq -r 'length' "$vireo/journal/vireo/2001-02-01.yaml")" -eq 3 ] ||
-    fail "fleet-compact-journal --apply kept the repeats"
+  [ "$(yq -r 'length' "$vireo/journal/vireo/2001-02-01.yaml")" -eq 6 ] ||
+    fail "fleet-compact-journal --apply did not drop only the interior repeat"
 }
 
 p0jj_verb_refusals() {

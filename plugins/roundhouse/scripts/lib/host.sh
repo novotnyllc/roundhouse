@@ -913,12 +913,12 @@ safe_output() {
     printf 'roundhouse: output directory does not exist: %s\n' "$directory" >&2
     exit 64
   }
-  temporary=$(mktemp "$directory/.roundhouse.XXXXXX")
+  temporary=$(mktemp "$directory/.roundhouse.XXXXXX") || return
   (
     trap 'rm -f "$temporary"' EXIT HUP INT TERM
-    chmod 600 "$temporary"
-    cp "$source_file" "$temporary"
-    mv -f "$temporary" "$destination"
+    chmod 600 "$temporary" || exit $?
+    cp "$source_file" "$temporary" || exit $?
+    mv -f "$temporary" "$destination" || exit $?
     trap - EXIT HUP INT TERM
   )
 }

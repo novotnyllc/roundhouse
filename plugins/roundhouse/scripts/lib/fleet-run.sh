@@ -1537,15 +1537,18 @@ fleet_run_journal_at() {
   # fleet_run_journal_at STORE ITEM DIGEST HOSTS_FILE -> the newest `at` any
   # host recorded applying this value, ISO8601 Z, or nothing.
   #
-  # The journal `at`, NEVER `committer.timestamp()`: JJ_TIMESTAMP produces
-  # exactly that committer timestamp, so one host with a deliberate future
-  # stamp would win every rule-5 contest forever. Journal `at` is what §10.7's
-  # 5-minute skew check already covers.
+  # Use the journal's host-clock `at` instead of `committer.timestamp()`,
+  # which JJ_TIMESTAMP can set arbitrarily. For a still-applied digest, the
+  # already-published applied record uses the same host clock and can confirm
+  # the value more recently than the day's journal row.
   while IFS= read -r fleet_run_peer; do
     [ -n "$fleet_run_peer" ] || continue
     fleet_journal_entries "$1" "$fleet_run_peer" |
       jq -r --arg item "$2" --arg digest "$3" \
         'select(.item == $item and .digest == $digest and .outcome == "applied") | .at'
+    fleet_record_read "$(fleet_applied_path "$1" "$fleet_run_peer")" '{}' |
+      jq -r --arg item "$2" --arg digest "$3" \
+        '.items[$item] | select(.digest == $digest) | .at | strings'
   done <"$4" | LC_ALL=C sort | tail -1
 }
 
@@ -3233,6 +3236,18 @@ fleet_run_lock_take() {
       ;;
     *) return "$fleet_run_lock_take_rc" ;;
   esac
+}
+
+fleet_run_writer_lock_take() {
+  # Direct record writers wait for the run; lock takeover belongs to the run.
+  fleet_lock_acquire "$1" && return 0
+  if [ -d "$1" ]; then
+    printf 'roundhouse: the run lock at %s is held; retry %s when the run finishes\n' \
+      "$1" "$2" >&2
+  else
+    printf 'roundhouse: could not acquire the run lock at %s for %s\n' "$1" "$2" >&2
+  fi
+  return 75
 }
 
 fleet_run_pass_ceiling() {
@@ -5345,6 +5360,12 @@ fleet_rollback_command() (
   }
   rollback_store=$(fleet_store_path)
   rollback_host=$(fleet_host_name)
+  rollback_lock=$(fleet_lock_path)
+  rollback_tmp=
+  fleet_run_writer_lock_take "$rollback_lock" fleet-rollback || exit $?
+  trap 'fleet_lock_release "$rollback_lock" "$fleet_lock_nonce_held" || :
+        [ -z "$rollback_tmp" ] || rm -rf "$rollback_tmp"' EXIT
+  fleet_lock_signals_exit
   fleet_vcs_store_ready "$rollback_store" || exit $?
   [ "$(fleet_vcs_heads_local "$rollback_store" | grep -c .)" -eq 1 ] || {
     printf 'roundhouse: main is diverged; reconcile before rolling back (§8.2)\n' >&2
@@ -5352,7 +5373,6 @@ fleet_rollback_command() (
   }
   rollback_ref=$(fleet_vcs_heads_local "$rollback_store" | head -1)
   rollback_tmp=$(mktemp -d "${TMPDIR:-/tmp}/roundhouse-rollback.XXXXXX")
-  trap 'rm -rf "$rollback_tmp"' EXIT HUP INT TERM
   fleet_run_export "$rollback_store" "$rollback_ref" "$rollback_tmp/now"
   rollback_path=$(fleet_run_item_layer "$rollback_tmp/now" "$rollback_host" \
     "$rollback_item") || {
@@ -5570,6 +5590,10 @@ fleet_apply_command() (
   apply_item=$1
   apply_store=$(fleet_store_path)
   apply_host=$(fleet_host_name)
+  apply_lock=$(fleet_lock_path)
+  fleet_run_writer_lock_take "$apply_lock" fleet-apply || exit $?
+  trap 'fleet_lock_release "$apply_lock" "$fleet_lock_nonce_held" || :' EXIT
+  fleet_lock_signals_exit
   apply_fold=$(fleet_run_desired "$apply_store" "$apply_host")
   apply_digest=$(fleet_item_digest "$apply_fold" "$apply_item") || {
     printf 'roundhouse: no layer carries %s for %s\n' "$apply_item" "$apply_host" >&2
@@ -5806,7 +5830,8 @@ fleet_journal_command() (
   require_yq
   journal_source=$1
   journal_tmp=$(mktemp -d "${TMPDIR:-/tmp}/roundhouse-journal.XXXXXX")
-  trap 'rm -rf "$journal_tmp"' EXIT HUP INT TERM
+  trap 'rm -rf "$journal_tmp"' EXIT
+  fleet_lock_signals_exit
   if [ "$journal_source" = - ]; then
     cat >"$journal_tmp/entry.json"
   else
@@ -5817,6 +5842,10 @@ fleet_journal_command() (
     printf 'roundhouse: fleet-journal input is not JSON\n' >&2
     exit 65
   }
+  journal_lock=$(fleet_lock_path)
+  fleet_run_writer_lock_take "$journal_lock" fleet-journal || exit $?
+  trap 'fleet_lock_release "$journal_lock" "$fleet_lock_nonce_held" || :
+        rm -rf "$journal_tmp"' EXIT
   fleet_journal_append "$(fleet_store_path)" "$(fleet_host_name)" \
     "$journal_entry" || exit 65
   printf '%s\n' "$journal_entry"
