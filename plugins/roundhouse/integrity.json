@@ -142,11 +142,11 @@
     },
     {
       "path": "scripts/lib/fleet-publish-verbs.sh",
-      "sha256": "4e86e37b3aa941a032456a26447eb98abdd08207031e7d0824f7be42f4f13c5f"
+      "sha256": "243847e3c7fc0d9519fb49434548b02222d5840d1283dcf200015439c27dff28"
     },
     {
       "path": "scripts/lib/fleet-records.sh",
-      "sha256": "188db7b82a03fe93ba7b71810427199c9f37bef4e47392d50c05a70abc7fa4ae"
+      "sha256": "ec5d0c0a8d22efd37cd59e469a1865cafb02713d68f07a9a0e4f74fd5506e081"
     },
     {
       "path": "scripts/lib/fleet-resolve.sh",
@@ -154,7 +154,7 @@
     },
     {
       "path": "scripts/lib/fleet-run.sh",
-      "sha256": "9276ef4483aaad9e2d084139386cee51a553d719c7f900cf35c6fc0ce02f5aad"
+      "sha256": "4fb6d99540ad95b21a011fb4fbc2bd3a21bb1ab1c767530f7c0d7d90fe98fcbf"
     },
     {
       "path": "scripts/lib/fleet-schedule-plan.sh",
@@ -290,7 +290,7 @@
     },
     {
       "path": "scripts/roundhouse",
-      "sha256": "b7e8d5724401cefea7e234c8da2920699eb58e6a947883bc21fd3655c317bb87"
+      "sha256": "69005657825133eb7afa310cb001c3368b91bb8dab2c0ffd5f65abb0ee36fec7"
     },
     {
       "path": "scripts/roundhouse-trustd",
@@ -310,7 +310,7 @@
     },
     {
       "path": "skills/fleet-agents/SKILL.md",
-      "sha256": "93ef8567dcf7bea1c7495e7aae35c87cdb97eab8c70b4abecb4d60f83503ee25"
+      "sha256": "c002168d58d222026b88f3c6769a355fa8b5043b14752d1287702c39a6f9fcfb"
     },
     {
       "path": "skills/fleet-agents/agents/openai.yaml",

@@ -724,7 +724,8 @@ PROBE
     # EVERY LOCK-OWNING VERB ENDS ON A SIGNAL, as the pass does: past the
     # ceiling a publishing verb is stoppable too, and a TERM trap that only
     # released the lock let it carry on, lockless, through the grace period.
-    for verb_fn in fleet_age_evidence_command fleet_compact_alerts_command fleet_disown_command; do
+    for verb_fn in fleet_age_evidence_command fleet_compact_alerts_command \
+      fleet_compact_journal_command fleet_disown_command; do
       verb_body=$(cli_function_body "$verb_fn")
       printf '%s\n' "$verb_body" | grep -q 'fleet_lock_signals_exit' &&
         ! printf '%s\n' "$verb_body" | grep -E "trap 'fleet_lock_release" | grep -qE 'HUP|INT|TERM' ||

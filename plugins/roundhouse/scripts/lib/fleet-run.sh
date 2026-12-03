@@ -549,11 +549,13 @@ fleet_run_batch_close() {
 }
 
 fleet_run_journal_queue() {
-  # fleet_run_journal_queue STORE HOST ITEM DIGEST OUTCOME AT — the loop's
-  # `{item, digest, outcome, at}` journal entry; appended now when no batch is
-  # open, exactly as before.
+  # fleet_run_journal_queue STORE HOST ITEM DIGEST OUTCOME AT [REASON] — the
+  # loop's `{item, digest, outcome, at}` journal entry; appended now when no
+  # batch is open, exactly as before. REASON (a short code for why a `held` is
+  # held) is not journaled: it only lets a flush tell an unchanged hold from a
+  # changed one (fleet_journal_held_filter).
   if [ -n "${fleet_run_batch:-}" ]; then
-    printf '%s\n' "$3$fleet_run_sep$4$fleet_run_sep$5$fleet_run_sep$6" \
+    printf '%s\n' "$3$fleet_run_sep$4$fleet_run_sep$5$fleet_run_sep$6${7:+$fleet_run_sep$7}" \
       >>"$fleet_run_batch/journal"
     return 0
   fi
@@ -610,6 +612,21 @@ fleet_run_batch_flush() {
   fi
   [ "${3:-}" != applied-only ] || return 0
   if [ -s "$fleet_run_batch/journal" ]; then
+    # Only the holds that changed (fleet_journal_held_filter). A filter that
+    # fails writes everything and leaves the state alone: more records, never
+    # fewer.
+    fleet_run_flush_state=$(fleet_journal_held_state_path "$1")
+    rm -f "$fleet_run_batch/journal.failed" "$fleet_run_batch/held-state.next"
+    mkdir -p "$(dirname "$fleet_run_flush_state")"
+    [ -f "$fleet_run_flush_state" ] || : >"$fleet_run_flush_state"
+    if fleet_journal_held_filter "$fleet_run_flush_state" "$fleet_run_batch/journal" \
+      "$fleet_run_batch/journal.kept" "$fleet_run_batch/held-state.next"; then
+      cat "$fleet_run_batch/journal.kept" >"$fleet_run_batch/journal"
+    else
+      rm -f "$fleet_run_batch/held-state.next"
+    fi
+  fi
+  if [ -s "$fleet_run_batch/journal" ]; then
     # One file per day of `at` (fleet_journal_path), in queue order.
     jq -c -R --arg us "$fleet_run_sep" 'split($us) |
       {item: .[0], digest: .[1], outcome: .[2], at: .[3]}' \
@@ -635,8 +652,13 @@ fleet_run_batch_flush() {
               --arg day "$fleet_run_flush_day" '
               ($refused | split("\n")) as $refused |
               . + [$new[] | select(.at != "" and (.at | split("T")[0]) == $day and
-                ((.outcome) as $o | $refused | index($o) | not))]')" || :
+                ((.outcome) as $o | $refused | index($o) | not))]')" ||
+          : >"$fleet_run_batch/journal.failed"
       done
+    # The state moves only once every record it stands for is on disk.
+    [ ! -f "$fleet_run_batch/held-state.next" ] ||
+      [ -e "$fleet_run_batch/journal.failed" ] ||
+      cat "$fleet_run_batch/held-state.next" >"$fleet_run_flush_state" || :
     : >"$fleet_run_batch/journal"
   fi
 }
@@ -3794,7 +3816,7 @@ $(fleet_vcs_trailers "$run_host" scheduled/agent \
       }
       run_holds_grew=true
       fleet_run_journal_queue "$run_store" "$run_host" "$run_item" held held \
-        "$run_now" || :
+        "$run_now" verdict || :
       continue
     fi
     # The plan's hold field is the lookup as of the loop's start; once this
@@ -3811,7 +3833,7 @@ $(fleet_vcs_trailers "$run_host" scheduled/agent \
         "integrity-$(printf '%s' "$run_item" | tr './' '--')" \
         "$run_item held:$run_hold" "$run_item" || :
       fleet_run_journal_queue "$run_store" "$run_host" "$run_item" "$run_digest" \
-        held "$run_now" || :
+        held "$run_now" integrity || :
       continue
     fi
     # §7.6's supervised half: a human `fleet-review ITEM hold` refuses THIS
@@ -3827,7 +3849,7 @@ $(fleet_vcs_trailers "$run_host" scheduled/agent \
       }
       run_holds_grew=true
       fleet_run_journal_queue "$run_store" "$run_host" "$run_item" "$run_digest" \
-        held "$run_now" || :
+        held "$run_now" review || :
       continue
     fi
 
@@ -3866,7 +3888,7 @@ $(fleet_vcs_trailers "$run_host" scheduled/agent \
         }
         run_holds_grew=true
         fleet_run_journal_queue "$run_store" "$run_host" "$run_item" "$run_digest" \
-          held "$run_now" || :
+          held "$run_now" removal-cap || :
         continue
       fi
     fi
@@ -3900,7 +3922,7 @@ $(fleet_vcs_trailers "$run_host" scheduled/agent \
             "$(printf '%s' "installed marketplace identity unavailable: ${fleet_run_identity_reason:-unproven}" | head -c 380)" \
             "$run_item" || :
           fleet_run_journal_queue "$run_store" "$run_host" "$run_item" \
-            "$run_digest" held "$run_now" || :
+            "$run_digest" held "$run_now" identity || :
           continue
           ;;
       esac
@@ -3958,7 +3980,7 @@ $(fleet_vcs_trailers "$run_host" scheduled/agent \
         }
         run_holds_grew=true
         fleet_run_journal_queue "$run_store" "$run_host" "$run_item" \
-          "$run_digest" held "$run_now" || :
+          "$run_digest" held "$run_now" canary || :
         continue
       }
     fi
@@ -4556,7 +4578,7 @@ fleet_run_apply_held() {
       "enabled-but-untrusted-$(printf '%s' "$4" | tr './' '--')" \
       "$(fleet_hook_trust "$1" "$2" "$3" "${4#hooks.}" || :)" "$4" ||
     :
-  fleet_run_journal_queue "$1" "$2" "$4" "$6" held "$9" || :
+  fleet_run_journal_queue "$1" "$2" "$4" "$6" held "$9" "apply-$7" || :
   # The Codex guard already printed the specific reason for this hold.
   if [ "$7" -eq 74 ] && [ "$5" = plugins ] &&
     [ "${fleet_run_codex_sync_skipped:-false}" = true ]; then

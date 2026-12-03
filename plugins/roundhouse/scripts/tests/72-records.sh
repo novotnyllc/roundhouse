@@ -1238,3 +1238,143 @@ SH
     done
   ) || exit 1
 fi
+
+if [ -n "$fleet_fixture_yq" ]; then
+  printf 'records: a hold is journaled when it changes, and the journal compacts\n'
+  (
+    set -eu
+    PATH=$fleet_fixture_path
+    export PATH
+    # shellcheck source=/dev/null
+    ROUNDHOUSE_LIB_ONLY=1 . "$cli"
+    held="$tmp/held-retention"
+    rm -rf "$held"
+    mkdir -p "$held/store"
+    ROUNDHOUSE_FLEET_STORE="$held/store"
+    export ROUNDHOUSE_FLEET_STORE
+    held_day1="$held/store/journal/vireo/2026-12-01.yaml"
+    held_day2="$held/store/journal/vireo/2026-12-02.yaml"
+    held_pass() {
+      # held_pass AT ITEM DIGEST OUTCOME [REASON]... — one pass queues each
+      # group of four-or-five fields given as separate words "item,digest,outcome,reason".
+      held_at=$1
+      shift
+      fleet_run_batch_open "$held/batch"
+      for held_entry in "$@"; do
+        IFS=, read -r held_item held_digest held_outcome held_reason <<EOT
+$held_entry
+EOT
+        fleet_run_journal_queue "$held/store" vireo "$held_item" "$held_digest" \
+          "$held_outcome" "$held_at" ${held_reason:+"$held_reason"}
+      done
+      fleet_run_batch_close "$held/store" vireo
+    }
+    held_count() { yq -r "[.[] | select(.item == \"$2\" and .outcome == \"$3\")] | length" "$1"; }
+
+    # --- an unchanged hold writes nothing, a changed one writes one ---
+    held_pass 2026-12-01T10:00:00Z a,d1,held,canary b,d1,held,verdict
+    [ "$(yq -r 'length' "$held_day1")" -eq 2 ] || fail "the first pass did not journal both holds"
+    held_sum=$(shasum <"$held_day1")
+    held_pass 2026-12-01T10:20:00Z a,d1,held,canary b,d1,held,verdict
+    held_pass 2026-12-01T10:40:00Z a,d1,held,canary b,d1,held,verdict
+    [ "$(shasum <"$held_day1")" = "$held_sum" ] ||
+      fail "an unchanged hold wrote a record on a later pass"
+    held_pass 2026-12-01T11:00:00Z a,d2,held,canary b,d1,held,verdict
+    [ "$(held_count "$held_day1" a held)" -eq 2 ] && [ "$(held_count "$held_day1" b held)" -eq 1 ] ||
+      fail "a changed digest did not write exactly its own record"
+    held_pass 2026-12-01T11:20:00Z a,d2,held,canary b,d1,held,integrity
+    [ "$(held_count "$held_day1" b held)" -eq 2 ] || fail "a changed reason did not write a record"
+    # The record is what it always was: nothing but item, digest, outcome, at.
+    [ "$(yq -r '[.[] | keys | sort | join(",")] | unique | join(";")' "$held_day1")" = "at,digest,item,outcome" ] ||
+      fail "a held record carries a field it never had"
+
+    # --- any other outcome ends the hold: the next held is a change again ---
+    held_pass 2026-12-01T12:00:00Z a,d2,applied b,d1,held,integrity
+    held_pass 2026-12-01T12:20:00Z a,d2,held,canary b,d1,held,integrity
+    [ "$(held_count "$held_day1" a held)" -eq 3 ] && [ "$(held_count "$held_day1" b held)" -eq 2 ] ||
+      fail "a hold after an applied was dropped as a repeat, or an unchanged one was written"
+    fleet_journal_append "$held/store" vireo \
+      '{"item":"b","digest":"d1","outcome":"applied","at":"2026-12-01T12:40:00Z"}'
+    held_pass 2026-12-01T13:00:00Z b,d1,held,integrity
+    [ "$(held_count "$held_day1" b held)" -eq 3 ] ||
+      fail "a hold after a directly appended applied was dropped as a repeat"
+
+    # --- the heartbeat: the first hold of each day is written ---
+    held_pass 2026-12-02T00:10:00Z a,d2,held,canary b,d1,held,integrity
+    held_pass 2026-12-02T00:30:00Z a,d2,held,canary b,d1,held,integrity
+    [ "$(yq -r 'length' "$held_day2")" -eq 2 ] ||
+      fail "the daily heartbeat did not write one record per held item, once"
+    held_pass 2026-12-02T23:50:00Z a,d2,held,canary b,d1,held,integrity
+    [ "$(yq -r 'length' "$held_day2")" -eq 2 ] || fail "a third pass the same day wrote again"
+
+    # --- losing the state costs one record per held item, never a missing one ---
+    rm -f "$held/store.run/held-journaled"
+    held_pass 2026-12-02T23:55:00Z a,d2,held,canary b,d1,held,integrity
+    [ "$(yq -r 'length' "$held_day2")" -eq 4 ] || fail "a lost hold state did not rewrite the holds once"
+    held_pass 2026-12-02T23:58:00Z a,d2,held,canary b,d1,held,integrity
+    [ "$(yq -r 'length' "$held_day2")" -eq 4 ] || fail "the hold state was not rebuilt"
+
+    # --- compaction: dry run by default, and the journal reads the same ---
+    old="$held/old"
+    mkdir -p "$old/journal/oldhost" "$old/journal/peer"
+    cat >"$old/journal/oldhost/2026-11-01.yaml" <<'YAML'
+- {item: plugins.p, digest: d1, outcome: held, at: "2026-11-01T00:00:00Z"}
+- {item: plugins.p, digest: d1, outcome: held, at: "2026-11-01T00:20:00Z"}
+- {item: plugins.p, digest: d1, outcome: applied, at: "2026-11-01T02:00:00Z"}
+- {item: plugins.q, digest: q1, outcome: applied, at: "2026-11-01T02:00:00Z"}
+- {item: plugins.q, digest: q1, outcome: held, at: "2026-11-01T03:00:00Z"}
+- {item: plugins.q, digest: q1, outcome: held, at: "2026-11-01T03:20:00Z"}
+- {item: plugins.q, digest: q1, outcome: held, at: "2026-11-01T03:40:00Z"}
+- {item: plugins.r, digest: r1, outcome: held, at: "2026-11-01T03:00:00Z"}
+- {item: plugins.r, digest: r2, outcome: held, at: "2026-11-01T03:20:00Z"}
+YAML
+    cat >"$old/journal/oldhost/2026-11-02.yaml" <<'YAML'
+- {item: plugins.r, digest: r2, outcome: held, at: "2026-11-02T00:00:00Z"}
+- {item: plugins.r, digest: r2, outcome: held, at: "2026-11-02T00:20:00Z"}
+- {item: plugins.s, digest: s1, outcome: held, identity: x, at: "2026-11-02T00:20:00Z"}
+- {item: plugins.s, digest: s1, outcome: held, identity: x, at: "2026-11-02T00:40:00Z"}
+- {outcome: alive, at: "2026-11-02T05:00:00Z"}
+YAML
+    cp "$old/journal/oldhost/2026-11-01.yaml" "$old/journal/peer/2026-11-01.yaml"
+    old_now=2026-11-03T00:00:00Z
+    old_gates() {
+      for old_probe in "plugins.p d1" "plugins.q q1"; do
+        # shellcheck disable=SC2086 # item and digest
+        if fleet_canary_gate "$old" $old_probe 24 "$old_now" oldhost; then printf 'pass '; else printf 'hold '; fi
+      done
+    }
+    old_gate_before=$(old_gates)
+    [ "$old_gate_before" = 'pass hold ' ] || fail "the compaction fixture does not exercise the canary gate: $old_gate_before"
+    old_sum=$(cat "$old"/journal/*/*.yaml | shasum)
+    old_dry=$(fleet_journal_compact "$old" oldhost) || fail "the compaction dry run failed"
+    [ "$(cat "$old"/journal/*/*.yaml | shasum)" = "$old_sum" ] ||
+      fail "the compaction dry run changed the journal"
+    case $old_dry in
+      *'dry run, nothing changed'*'journal/oldhost: 4 of 14 records are repeats of an unchanged hold (2 day files rewritten)'*) ;;
+      *) fail "the compaction dry run did not report what it would drop: $old_dry" ;;
+    esac
+    case $old_dry in *' saved'*) ;; *) fail "the compaction dry run did not report the bytes saved" ;; esac
+    # A day file that does not parse stops it before anything is written.
+    printf -- '- {item: plugins.t, outcome: held, at: "2026-11-03T00:00:00Z"\n' \
+      >"$old/journal/oldhost/2026-11-03.yaml"
+    ! fleet_journal_compact "$old" oldhost --apply >/dev/null 2>&1 ||
+      fail "compaction proceeded over an unreadable day file"
+    rm -f "$old/journal/oldhost/2026-11-03.yaml"
+    [ "$(cat "$old"/journal/*/*.yaml | shasum)" = "$old_sum" ] ||
+      fail "an unreadable day file changed the journal"
+    fleet_journal_compact "$old" oldhost --apply >/dev/null || fail "compaction failed"
+    [ "$(yq -r 'length' "$old/journal/oldhost/2026-11-01.yaml")" -eq 6 ] &&
+      [ "$(yq -r 'length' "$old/journal/oldhost/2026-11-02.yaml")" -eq 4 ] ||
+      fail "compaction kept the wrong records"
+    [ "$(old_gates)" = "$old_gate_before" ] || fail "compaction changed the canary gate's answer"
+    grep -q 'outcome: alive' "$old/journal/oldhost/2026-11-02.yaml" || fail "compaction dropped the heartbeat"
+    cmp -s "$old/journal/peer/2026-11-01.yaml" "$old/journal/oldhost/2026-11-01.yaml" &&
+      fail "the peer fixture is not the original"
+    [ "$(yq -r 'length' "$old/journal/peer/2026-11-01.yaml")" -eq 9 ] ||
+      fail "compaction touched another host's journal"
+    case $(fleet_journal_compact "$old" oldhost) in
+      *'journal/oldhost: 0 of 10 records'*) ;;
+      *) fail "a second compaction found more to drop" ;;
+    esac
+  ) || exit 1
+fi
