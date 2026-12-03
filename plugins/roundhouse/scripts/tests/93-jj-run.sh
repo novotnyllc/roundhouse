@@ -989,6 +989,35 @@ YAML
     fail "aging removed the newest heartbeat"
 }
 
+p0jj_compact_journal() {
+  # --- fleet-compact-journal: a dry run unless told otherwise ---
+  mkdir -p "$vireo/journal/vireo"
+  cat >"$vireo/journal/vireo/2001-02-01.yaml" <<'YAML'
+- {item: plugins.q, digest: q1, outcome: held, at: "2001-02-01T01:00:00Z"}
+- {item: plugins.q, digest: q1, outcome: held, at: "2001-02-01T01:20:00Z"}
+- {item: plugins.q, digest: q1, outcome: held, at: "2001-02-01T01:40:00Z"}
+YAML
+  runjj vireo "$cli" fleet-run --fast >/dev/null ||
+    fail "vireo could not publish the repeated-hold fixture"
+  runjj_sum=$(shasum <"$vireo/journal/vireo/2001-02-01.yaml")
+  runjj_out=$(runjj vireo "$cli" fleet-compact-journal) ||
+    fail "fleet-compact-journal failed: $runjj_out"
+  case $runjj_out in
+    *'dry run, nothing changed'*'2 of '*' records are repeats of an unchanged hold'*) ;;
+    *) fail "the compaction did not default to a dry run that reports the repeats: $runjj_out" ;;
+  esac
+  [ "$(shasum <"$vireo/journal/vireo/2001-02-01.yaml")" = "$runjj_sum" ] ||
+    fail "fleet-compact-journal changed the journal without --apply"
+  runjj_out=$(runjj vireo "$cli" fleet-compact-journal --apply) ||
+    fail "fleet-compact-journal --apply failed: $runjj_out"
+  case $runjj_out in
+    *'published the journal compaction'*) ;;
+    *) fail "the journal compaction did not publish: $runjj_out" ;;
+  esac
+  [ "$(yq -r 'length' "$vireo/journal/vireo/2001-02-01.yaml")" -eq 1 ] ||
+    fail "fleet-compact-journal --apply kept the repeats"
+}
+
 p0jj_verb_refusals() {
   # fleet_run_verb_begin's refusals, against a real store: a diverged main
   # (two bookmark heads), a run holding the lock, and an unpublished layer
@@ -1501,6 +1530,8 @@ if [ "$real_jj_ok" = true ] && section_part 2; then
 fi
 if [ "$real_jj_ok" = true ] && section_part 3; then
   p0jj_block aging p0jj_aging 'evidence aging previewed by --dry-run, then published'
+  p0jj_block compact-journal p0jj_compact_journal \
+    'journal compaction: dry run by default, --apply publishes'
   p0jj_block abort p0jj_abort 'a pass aborted mid-apply still lands its queued applied/ and journal records'
   p0jj_block verbs p0jj_verb_refusals \
     'publishing verbs refuse a diverged main, a live lock and a foreign edit'

@@ -108,6 +108,49 @@ fleet_age_evidence_command() (
   printf 'roundhouse: published the evidence aging\n'
 )
 
+fleet_compact_journal_command() (
+  # `roundhouse fleet-compact-journal [--apply]` — drop the repeated `held`
+  # records an older build wrote every pass (fleet_journal_compact). DRY RUN BY
+  # DEFAULT: with no option it prints what it would drop and the bytes it
+  # would save, and changes nothing. `--apply` rewrites THIS host's day files
+  # and publishes like the other verbs here. Never scheduled.
+  fleet_run_env
+  require_jq
+  require_yq
+  compact_verb_apply=false
+  case ${1:-} in
+    '') ;;
+    --apply) compact_verb_apply=true ;;
+    *)
+      printf 'roundhouse: unknown fleet-compact-journal option: %s\n' "$1" >&2
+      exit 64
+      ;;
+  esac
+  compact_verb_store=$(fleet_store_path)
+  compact_verb_host=$(fleet_host_name)
+  if [ "$compact_verb_apply" != true ]; then
+    fleet_vcs_store_ready "$compact_verb_store" || exit $?
+    fleet_journal_compact "$compact_verb_store" "$compact_verb_host" || exit 65
+    exit 0
+  fi
+  fleet_run_verb_begin "$compact_verb_store" "$compact_verb_host" fleet-compact-journal ||
+    exit $?
+  compact_verb_lock=$(fleet_lock_path)
+  # A signal ends the verb (fleet_lock_signals_exit), as it does for the other
+  # lock-owning verbs.
+  trap 'fleet_lock_release "$compact_verb_lock" "$fleet_run_verb_nonce" || :' EXIT
+  fleet_lock_signals_exit
+  fleet_journal_compact "$compact_verb_store" "$compact_verb_host" --apply || exit 65
+  if [ "$(jj -R "$compact_verb_store" log -r @ --no-graph -T 'if(empty,"y","n")')" = y ]; then
+    printf 'roundhouse: nothing to publish\n'
+    exit 0
+  fi
+  fleet_run_publish "$compact_verb_store" "$compact_verb_host" interactive/human \
+    "compact repeated held records in the journal on $compact_verb_host" - \
+    "compact journal on $compact_verb_host" || exit $?
+  printf 'roundhouse: published the journal compaction\n'
+)
+
 fleet_compact_alerts_command() (
   # `roundhouse fleet-compact-alerts` — §6.4's one-time collapse of THIS host's
   # stamped alert files (alerts/<this host>/ only) to one keyed file per
