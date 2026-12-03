@@ -70,6 +70,120 @@ if section_requested 90; then
   )
 fi
 
+# --- journal readers over per-pass and change-only histories ---
+if section_requested 90 && [ -n "$fleet_fixture_yq" ]; then
+  printf 'records: journal readers over per-pass and change-only histories\n'
+  (
+    set -eu
+    PATH=$fleet_fixture_path
+    export PATH
+    # shellcheck source=/dev/null
+    ROUNDHOUSE_LIB_ONLY=1 . "$cli"
+    reader_root="$bootstrap_root/journal-readers"
+    reader_full="$reader_root/full/store"
+    reader_change="$reader_root/change/store"
+    mkdir -p "$reader_full" "$reader_change"
+    reader_row() {
+      fleet_run_journal_queue "$reader_full" canary "$1" "$2" "$3" "$4"
+      fleet_run_batch_open "$reader_root/batch"
+      fleet_run_journal_queue "$reader_change" canary "$1" "$2" "$3" "$4"
+      fleet_run_batch_close "$reader_change" canary
+    }
+    reader_alive() {
+      for reader_store in "$reader_full" "$reader_change"; do
+        fleet_journal_append "$reader_store" canary \
+          "$(jq -cn --arg at "$1" '{outcome:"alive",at:$at}')"
+      done
+    }
+    reader_gate() {
+      if fleet_canary_gate "$1" mcp_servers.sample d1 1 "$2" canary; then
+        printf 'pass\n'
+      else
+        printf 'hold\n'
+      fi
+    }
+    reader_signature() {
+      if fleet_vcs_journal_outcomes "$1/journal/canary" config_files.sample |
+        fleet_vcs_revert_signature "$2"; then
+        printf 'revert\n'
+      else
+        printf 'clear\n'
+      fi
+    }
+    reader_age() (
+      reader_copy="$reader_root/aged"
+      rm -rf "$reader_copy"
+      mkdir -p "$reader_copy"
+      cp -R "$1/journal" "$reader_copy/journal"
+      fleet_records_age "$reader_copy" canary 30 >/dev/null || return 1
+      fleet_journal_entries "$reader_copy" canary
+    )
+
+    reader_row config_files.sample X applied 2001-01-01T01:00:00Z
+    reader_row mcp_servers.sample d1 satisfied 2001-01-01T01:00:00Z
+    reader_row config_files.sample X applied 2001-01-01T02:00:00Z
+    reader_row mcp_servers.sample d1 satisfied 2001-01-01T02:00:00Z
+
+    # Without an alive row, the repeat can itself satisfy the liveness term.
+    [ "$(reader_gate "$reader_full" 2001-01-01T02:00:00Z)" = pass ] &&
+      [ "$(reader_gate "$reader_change" 2001-01-01T02:00:00Z)" = hold ] ||
+      fail "canary condition 3 did not distinguish a repeat from a missing liveness record"
+    # The newest observation is load-bearing, including a repeat if it exists.
+    [ "$(reader_age "$reader_full" | jq -s 'length')" -eq 4 ] &&
+      [ "$(reader_age "$reader_change" | jq -s 'length')" -eq 2 ] ||
+      fail "aging did not retain the oldest and newest observations available in each history"
+    printf 'canary\n' >"$reader_root/hosts"
+    [ "$(fleet_run_journal_at "$reader_full" config_files.sample X "$reader_root/hosts")" = 2001-01-01T02:00:00Z ] &&
+      [ "$(fleet_run_journal_at "$reader_change" config_files.sample X "$reader_root/hosts")" = 2001-01-01T01:00:00Z ] ||
+      fail "rule 5 did not read the newest applied timestamp available in each history"
+
+    reader_alive 2001-01-01T02:00:00Z
+    [ "$(reader_gate "$reader_full" 2001-01-01T02:00:00Z)" = pass ] &&
+      [ "$(reader_gate "$reader_change" 2001-01-01T02:00:00Z)" = pass ] ||
+      fail "the deadline heartbeat did not make both canary histories pass"
+
+    reader_row config_files.sample Y applied 2001-01-01T03:00:00Z
+    [ "$(reader_signature "$reader_full" X)" = revert ] &&
+      [ "$(reader_signature "$reader_change" X)" = revert ] ||
+      fail "the X to Y flip did not flag a revert to X in both histories"
+    reader_row config_files.sample X applied 2001-01-01T04:00:00Z
+    reader_row mcp_servers.sample d1 held 2001-01-01T05:00:00Z
+    for reader_store in "$reader_full" "$reader_change"; do
+      [ "$(reader_gate "$reader_store" 2001-01-01T05:00:00Z)" = hold ] ||
+        fail "a held row failed to withdraw the earlier canary evidence in $reader_store"
+    done
+    reader_row mcp_servers.sample d1 satisfied 2001-01-01T06:00:00Z
+    reader_row mcp_servers.sample d1 satisfied 2001-01-01T06:30:00Z
+    reader_alive 2001-01-01T07:00:00Z
+    reader_row config_files.sample X applied 2001-01-02T01:00:00Z
+    reader_row mcp_servers.sample d1 satisfied 2001-01-02T01:00:00Z
+    reader_alive 2001-01-02T01:00:00Z
+
+    for reader_store in "$reader_full" "$reader_change"; do
+      [ "$(reader_gate "$reader_store" 2001-01-01T06:59:59Z)" = hold ] &&
+        [ "$(reader_gate "$reader_store" 2001-01-01T07:00:00Z)" = pass ] &&
+        [ "$(reader_gate "$reader_store" 2001-01-02T01:00:00Z)" = pass ] ||
+        fail "the canary soak did not restart at the first clean row in $reader_store"
+      [ "$(reader_signature "$reader_store" X)" = clear ] &&
+        [ "$(reader_signature "$reader_store" Y)" = revert ] &&
+        [ "$(reader_signature "$reader_store" Z)" = clear ] ||
+        fail "the X to Y to X history gave a wrong revert signature in $reader_store"
+    done
+    reader_aged_full=$(reader_age "$reader_full")
+    reader_aged_change=$(reader_age "$reader_change")
+    [ "$reader_aged_full" = "$reader_aged_change" ] ||
+      fail "aging selected different load-bearing rows after both histories reached the daily heartbeat"
+
+    reader_row config_files.sample X reverted 2001-01-02T02:00:00Z
+    for reader_store in "$reader_full" "$reader_change"; do
+      [ "$(reader_signature "$reader_store" X)" = revert ] &&
+        [ "$(reader_signature "$reader_store" Y)" = revert ] &&
+        [ "$(reader_signature "$reader_store" Z)" = clear ] ||
+        fail "a reverted row failed to clear the current applied digest in $reader_store"
+    done
+  ) || exit 1
+fi
+
 # --- §6.3 the run lock: holder, nonce, takeover, release ---
 # No jj: pure file and process logic, so it runs wherever the fold does (the
 # stale threshold reads the store's policy through yq).

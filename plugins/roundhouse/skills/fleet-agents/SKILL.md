@@ -330,7 +330,7 @@ roundhouse fleet-compact-alerts          # one-time: this host's stamped alerts 
 roundhouse fleet-age-evidence [--dry-run]
                                          # trim this host's evidence past retention, now
 roundhouse fleet-compact-journal [--apply]
-                                         # drop repeated held records; a dry run unless --apply
+                                         # drop repeated held, applied and satisfied rows (dry run by default)
 roundhouse fleet-disown [--dry-run] [--host-only] [ITEM...]
                                          # stop managing items without uninstalling them
 roundhouse fleet-prune-seeded [--apply] [--list]
@@ -361,17 +361,13 @@ does. A record something still reads is **never** aged:
 Run `fleet-age-evidence --dry-run` before the first full pass on a new build:
 that pass trims every record past retention that nothing reads.
 
-A run journals `held` for an item when its hold **changes** (a new digest or
-reason, or the first hold after any other outcome for it) and once a day as a
-heartbeat, not on every pass: one record per held item per pass was ~21 MB a day
-on a host holding ~1,500 items. The last `held` written per item is host-local
-(`store.run/held-journaled`); losing it costs one extra record per held item.
-`fleet-compact-journal` drops the repeats an older build already wrote: a
-`held` whose previous record for the item is a `held` at the same digest on the
-same day. It prints what it would drop and the bytes it would save, and changes
-nothing unless run with `--apply`; nothing calls it on a schedule. It rewrites
-only this host's working copy, so what was already published stays in the
-store's history.
+A run journals queued `held`, `applied` and `satisfied` outcomes when the
+item's outcome, digest or hold reason changes, and on the first pass that
+records the item each UTC day. Current applied state lives in
+`applied/<host>.yaml`. The repeat filter uses host-local `store.run/journal-state`.
+`fleet-compact-journal` reports same-day repeats of these outcomes and bytes
+saved, preserving rows with extra fields. With `--apply` it rewrites this
+host's working copy. Previously published records stay in the store's history.
 
 `fleet-disown` removes items from `applied/<this host>.yaml` **without
 uninstalling them** and journals each one `disowned` — not `reverted`, because
@@ -445,8 +441,8 @@ A real conflict is two hosts changing the same value, and the posture is:
   change. Do not hand-resolve by picking a side in the file and pushing; edit
   the value you actually want and let it flow through the gates.
 
-Held items are journaled as held (when the hold changes, and once a day). Nothing is ever applied because it was
-confusing. An item this design has **no state-alignment verb** for — an
+Held items record `held` under the same change and daily heartbeat rule as
+`applied` and `satisfied`. An item this design has **no state-alignment verb** for — an
 `agents`, `mcp_servers` or `projects` entry, a package desired `disabled` —
 journals `satisfied` instead: it resolved, it was reviewed, and there was
 nothing to do here or on any other host. That is a distinct record from `held`

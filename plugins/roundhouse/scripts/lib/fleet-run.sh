@@ -552,8 +552,7 @@ fleet_run_journal_queue() {
   # fleet_run_journal_queue STORE HOST ITEM DIGEST OUTCOME AT [REASON] — the
   # loop's `{item, digest, outcome, at}` journal entry; appended now when no
   # batch is open, exactly as before. REASON (a short code for why a `held` is
-  # held) is not journaled: it only lets a flush tell an unchanged hold from a
-  # changed one (fleet_journal_held_filter).
+  # held) is used only by the local repeat filter (fleet_journal_state_filter).
   if [ -n "${fleet_run_batch:-}" ]; then
     printf '%s\n' "$3$fleet_run_sep$4$fleet_run_sep$5$fleet_run_sep$6${7:+$fleet_run_sep$7}" \
       >>"$fleet_run_batch/journal"
@@ -576,9 +575,8 @@ fleet_run_applied_queue() {
 fleet_run_batch_flush() {
   # fleet_run_batch_flush STORE HOST [applied-only] — land every queued
   # write: verdicts, then applied/, then the journal (the per-item order), each
-  # file read and written ONCE. The results are the files the per-item writers
-  # would have produced in sequence. `applied-only` lands just applied/, for a
-  # reader of it mid-loop.
+  # file read and written ONCE. Repeated journal outcomes are suppressed within
+  # a UTC day. `applied-only` lands just applied/, for a reader of it mid-loop.
   [ -n "${fleet_run_batch:-}" ] || return 0
   [ "${3:-}" = applied-only ] || [ ! -s "$fleet_run_batch/verdicts" ] ||
     fleet_run_flush_verdicts
@@ -611,26 +609,25 @@ fleet_run_batch_flush() {
     : >"$fleet_run_batch/applied"
   fi
   [ "${3:-}" != applied-only ] || return 0
-  if [ -s "$fleet_run_batch/journal" ]; then
-    # Only the holds that changed (fleet_journal_held_filter). A filter that
-    # fails writes everything and leaves the state alone: more records, never
-    # fewer.
-    fleet_run_flush_state=$(fleet_journal_held_state_path "$1")
-    rm -f "$fleet_run_batch/journal.failed" "$fleet_run_batch/held-state.next"
-    mkdir -p "$(dirname "$fleet_run_flush_state")"
-    [ -f "$fleet_run_flush_state" ] || : >"$fleet_run_flush_state"
-    if fleet_journal_held_filter "$fleet_run_flush_state" "$fleet_run_batch/journal" \
-      "$fleet_run_batch/journal.kept" "$fleet_run_batch/held-state.next"; then
-      cat "$fleet_run_batch/journal.kept" >"$fleet_run_batch/journal"
-    else
-      rm -f "$fleet_run_batch/held-state.next"
-    fi
+  [ -s "$fleet_run_batch/journal" ] || return 0
+  fleet_run_flush_state=$(fleet_journal_state_path "$1")
+  rm -f "$fleet_run_batch/journal.failed" "$fleet_run_batch/journal-state.next"
+  if ! fleet_journal_state_filter "$fleet_run_flush_state" "$fleet_run_batch/journal" \
+      "$fleet_run_batch/journal.kept" "$fleet_run_batch/journal-state.next" ||
+    ! mv -f "$fleet_run_batch/journal.kept" "$fleet_run_batch/journal"; then
+    rm -f "$fleet_run_batch/journal-state.next"
   fi
   if [ -s "$fleet_run_batch/journal" ]; then
+    # Invalidate before writing so a failed filter or interrupted write cannot
+    # make the next pass suppress an item against older journal state.
+    if [ -f "$fleet_run_flush_state" ] || [ -L "$fleet_run_flush_state" ]; then
+      rm -f "$fleet_run_flush_state" || return 1
+    fi
     # One file per day of `at` (fleet_journal_path), in queue order.
     jq -c -R --arg us "$fleet_run_sep" 'split($us) |
       {item: .[0], digest: .[1], outcome: .[2], at: .[3]}' \
-      <"$fleet_run_batch/journal" >"$fleet_run_batch/journal.json" 2>/dev/null || :
+      <"$fleet_run_batch/journal" >"$fleet_run_batch/journal.json" 2>/dev/null ||
+      : >"$fleet_run_batch/journal.failed"
     # fleet_journal_entry_ok's verdict depends on an entry's keys, types and
     # outcome, never on its string contents, and every queued entry has the
     # same keys and string types — so one entry per outcome stands for all.
@@ -655,10 +652,17 @@ fleet_run_batch_flush() {
                 ((.outcome) as $o | $refused | index($o) | not))]')" ||
           : >"$fleet_run_batch/journal.failed"
       done
-    # The state moves only once every record it stands for is on disk.
-    [ ! -f "$fleet_run_batch/held-state.next" ] ||
-      [ -e "$fleet_run_batch/journal.failed" ] ||
-      cat "$fleet_run_batch/held-state.next" >"$fleet_run_flush_state" || :
+    # Rebuild the cache only after its journal rows are on disk.
+    if [ -f "$fleet_run_batch/journal-state.next" ] &&
+      [ ! -e "$fleet_run_batch/journal.failed" ] &&
+      [ ! -s "$fleet_run_batch/journal.refused" ] &&
+      [ ! -d "$fleet_run_flush_state" ]; then
+      fleet_run_flush_state_dir=$(dirname "$fleet_run_flush_state")
+      if mkdir -p "$fleet_run_flush_state_dir" &&
+        (safe_output "$fleet_run_batch/journal-state.next" "$fleet_run_flush_state"); then
+        rm -f "$fleet_run_flush_state_dir/held-journaled" || :
+      fi
+    fi
     : >"$fleet_run_batch/journal"
   fi
 }
