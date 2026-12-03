@@ -25,6 +25,7 @@ observed_at=${ROUNDHOUSE_OBSERVED_AT:-$(date -u +%Y-%m-%dT%H:%M:%SZ)}
 # manager's inventory is reported UNAVAILABLE with `manager_query_timeout`
 # (the run raises a keyed `inventory-timeout` alert from it), and collection
 # carries on: a hung `jsm` once held a run, and its lock, for ~37 hours.
+# Manual-list failures only leave the package's manual status unknown.
 # The npm and fnm calls are bounded inside lib/npm.sh and lib/node-runtime.sh;
 # run_bounded_log is how a timeout down there reaches the record here.
 run_bounded_log=$(mktemp "${TMPDIR:-/tmp}/roundhouse-bounded.XXXXXX")
@@ -81,8 +82,7 @@ emit() {
 }
 
 emit_package_lines() {
-  manager=$1
-  method=$2
+  local manager=$1 method=$2 manual_file=${3:-} native_arch=${4:-}
   jq -Rcn \
     --arg schema roundhouse.inventory \
     --argjson schema_version 1 \
@@ -90,7 +90,15 @@ emit_package_lines() {
     --arg host_id "$host_id" \
     --arg observed_at "$observed_at" \
     --arg manager "$manager" \
-    --arg method "$method" '
+    --arg method "$method" \
+    --arg manual_file "$manual_file" \
+    --rawfile manual_list "${manual_file:-/dev/null}" \
+    --arg native_arch "$native_arch" '
+      def manual_name:
+        if $manager == "apt" then
+          if $native_arch == "" then . else rtrimstr(":" + $native_arch) end
+        else split("/") | last end;
+      INDEX($manual_list | split("\n")[]; manual_name) as $manual_names |
       inputs | split("\t") as $fields |
       select(($fields | length) >= 2 and $fields[0] != "") |
       ($fields[0][0:8192]) as $name |
@@ -103,7 +111,10 @@ emit_package_lines() {
         data:{
           manager:$manager,name:$name,installed_version:$version,
           candidate_version:(if $candidate == "" then null else $candidate end),
-          update_available:($candidate != "" and $candidate != $version)
+          update_available:($candidate != "" and $candidate != $version),
+          manual:(if $manager | endswith("-cask") then true
+            elif $manual_file == "" then null
+            else $manual_names | has($fields[0] | manual_name) end)
         },
         evidence:[{source:"package-manager",method:$method}],errors:[]
       }'
@@ -2065,8 +2076,11 @@ if has_section packages; then
                   else error("installed current keg is not authoritative") end
                 ) | .[] | @tsv
               ' >"$installed_formulae" 2>/dev/null; then
+            manual_formulae="$package_tmp/formulae-manual"
+            query_reset
+            bounded_query brew leaves >"$manual_formulae" 2>/dev/null || manual_formulae=
             join_package_candidates "$installed_formulae" "$candidate_formulae" |
-              emit_package_lines "$manager" info-installed-formulae
+              emit_package_lines "$manager" info-installed-formulae "$manual_formulae"
           else
             emit error "packages:$manager" unavailable high '{}' '[]' \
               "$(query_errors manager_query_failed 'brew package inventory failed')"
@@ -2109,8 +2123,11 @@ if has_section packages; then
             if command -v dpkg >/dev/null 2>&1; then
               native_apt_arch=$(dpkg --print-architecture 2>/dev/null) || native_apt_arch=
             fi
+            manual_apt="$package_tmp/apt-manual"
+            query_reset
+            bounded_query apt-mark showmanual >"$manual_apt" 2>/dev/null || manual_apt=
             join_package_candidates "$installed_apt" "$candidate_apt" "$native_apt_arch" |
-              emit_package_lines apt dpkg-query+apt-upgradable
+              emit_package_lines apt dpkg-query+apt-upgradable "$manual_apt" "$native_apt_arch"
           else
             emit error packages:apt unavailable high '{}' '[]' \
               "$(query_errors manager_query_failed 'dpkg-query package inventory failed')"

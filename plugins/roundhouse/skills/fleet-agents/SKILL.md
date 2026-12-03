@@ -333,6 +333,8 @@ roundhouse fleet-compact-journal [--apply]
                                          # drop repeated held records; a dry run unless --apply
 roundhouse fleet-disown [--dry-run] [--host-only] [ITEM...]
                                          # stop managing items without uninstalling them
+roundhouse fleet-prune-seeded [--apply] [--list]
+                                         # one-time cleanup of this host's seeded dependencies
 ```
 
 `fleet-compact-alerts` collapses the stamped alert files an older build wrote
@@ -400,12 +402,25 @@ construction**, so no host re-reviews anything. Promotion moves *where* a value
 is written, never *what* it is.
 
 Neither re-seeding nor promotion writes the agent keys. Seeding skips `plugins`
-and `skills` (packages, `platform` and `groups` seed as before, and
+and `skills` (`platform` and `groups` come from config.json, and
 `package_managers` refreshes from the host's own config.json), and promotion
 never proposes a `plugins.*` or `skills.*` item: a machine snapshot in the
 narrowest layer re-added every retired plugin and overrode every change made
 anywhere else. Agent items are edited in the layer
 that declares them.
+
+Package seeding defaults to manual installs. Set `machines.<host>.seed_scope`
+to `all` in config.json to include dependencies. Records without a `manual`
+field remain eligible. A failed classification query marks packages as
+unknown, which the default scope skips. Re-seeding keeps existing host entries.
+
+Run `fleet-prune-seeded` as a dry run first (add `--list` for names), then
+use `--apply` once to drop confirmed dependencies from this host's flat
+package layer. It never uninstalls anything. It bypasses the removal cap
+only because it forgets applied records for items the host no longer wants
+with the same edit. The next run publishes the working-copy changes through
+the ordinary gates. Run it with this host configured for local collection
+and use the manual seed scope so re-seeding keeps the dependencies out.
 
 ### Conflicts, and who resolves them
 

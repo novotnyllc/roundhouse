@@ -28,6 +28,11 @@ if [ "${1:-}" = upgrade ] && [ "${2:-}" = git ]; then
   printf '%s\n' "${BREW_UPGRADE_VERSION:-2.51.0}" >"$BREW_STATE_FILE"
   exit 0
 fi
+if [ "${1:-}" = leaves ]; then
+  [ "${BREW_LEAVES_FAIL:-0}" != 1 ] || exit 1
+  printf '%s\n' fixture/tools/git
+  exit 0
+fi
 if [ "${1:-}" = info ] && [ "${2:-}" = --json=v2 ] &&
   [ "${3:-}" = --installed ] && [ "${4:-}" = --formula ]; then
   case ${BREW_KEG_MODE:-valid} in
@@ -106,6 +111,14 @@ printf '%s\n' \
   'foreign-explicit:i386/stable 3.0.0 i386 [upgradable from: 1.0.0]'
 SH
 chmod +x "$tmp/bin/apt"
+
+cat >"$tmp/bin/apt-mark" <<'SH'
+#!/usr/bin/env bash
+[ "${1:-}" = showmanual ] || exit 64
+[ "${APT_MARK_FAIL:-0}" != 1 ] || exit 1
+printf '%s\n' example:amd64 native-qualified foreign-unqualified foreign-explicit:i386
+SH
+chmod +x "$tmp/bin/apt-mark"
 
 cat >"$tmp/bin/dpkg" <<'SH'
 #!/usr/bin/env bash

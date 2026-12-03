@@ -306,6 +306,7 @@ validate_config_file() {
       (has("scheduler") == false or .scheduler == null or
         (.scheduler | IN("native","external")) and
         (if .scheduler == "external" then .transport == "local" else true end)) and
+      (.seed_scope | IN(null,"manual","all")) and
       (if .platform == "windows" then .transport == "codex-remote-control" else true end) and
       (if .transport == "codex-remote-control" then
         .platform == "windows" and (.codex_host | type == "string" and length > 0)

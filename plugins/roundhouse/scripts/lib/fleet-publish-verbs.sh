@@ -8,6 +8,8 @@
 # records (fleet_run_verb_begin), and commits through the same publish path the
 # run uses.
 #
+# fleet-prune-seeded is the one verb here that leaves its write for the next run to publish.
+#
 # Sourced by scripts/roundhouse; carries definitions only.
 # shellcheck shell=bash
 
@@ -359,4 +361,174 @@ EOF
     "$(printf '%s\n' "$disown_selection" | tr '\n' ' ')" \
     "disown on $disown_host" || exit $?
   printf 'roundhouse: published the disown\n'
+)
+
+fleet_prune_seeded_write() {
+  # The shared writer can miss a failed rename. Verify before advancing.
+  if [ ! -L "$1" ] && [ ! -L "${1%/*}" ] && { [ ! -e "$1" ] || [ -f "$1" ]; } &&
+    fleet_record_write "$1" "$2" &&
+    { printf '%s\n' "$2"; fleet_record_read "$1"; } | jq -se 'length == 2 and .[0] == .[1]' >/dev/null; then
+    return 0
+  fi
+  printf 'roundhouse: could not write seeded prune records to %s\n' "$1" >&2
+  return 65
+}
+
+fleet_prune_seeded_command() (
+  prune_apply=false prune_list=false prune_tmp= prune_nonce=
+  for prune_arg; do
+    case $prune_arg in
+      --apply) prune_apply=true ;;
+      --list) prune_list=true ;;
+      *) printf 'roundhouse: unknown fleet-prune-seeded option: %s\n' "$prune_arg" >&2; exit 64 ;;
+    esac
+  done
+  fleet_run_env
+  require_jq
+  require_yq
+  prune_store=$(fleet_store_path)
+  prune_host=$(fleet_host_name)
+  fleet_host_name_ok "$prune_host" || exit 65
+  prune_machine=$(jq -c --arg host "$prune_host" '.machines[$host] // {}' "$(config_path)") || exit 65
+  if printf '%s\n' "$prune_machine" | jq -e '.seed_scope == "all"' >/dev/null; then
+    printf 'roundhouse: fleet-prune-seeded refuses seed_scope all; re-seeding would restore the dependencies\n' >&2
+    exit 64
+  fi
+  fleet_vcs_store_ready "$prune_store" || exit $?
+  trap '[ -z "$prune_tmp" ] || rm -rf "$prune_tmp"
+        [ -z "$prune_nonce" ] || fleet_lock_release "$prune_lock" "$prune_nonce" || :' EXIT
+  fleet_lock_signals_exit
+  if [ "$prune_apply" = true ]; then
+    prune_lock=$(fleet_lock_path)
+    prune_lock_rc=0
+    fleet_lock_take "$prune_lock" "$(fleet_run_stale_after "$prune_store" "$prune_host")" ||
+      prune_lock_rc=$?
+    case $prune_lock_rc in
+      0|11) prune_nonce=$fleet_lock_nonce_held ;;
+      10) printf 'roundhouse: a run holds %s; retry fleet-prune-seeded when it finishes\n' "$prune_lock" >&2; exit 75 ;;
+      *) exit "$prune_lock_rc" ;;
+    esac
+    prune_heads=$(fleet_vcs_heads_local "$prune_store") || exit 65
+    [ "$(printf '%s\n' "$prune_heads" | grep -c .)" -eq 1 ] || {
+      printf 'roundhouse: fleet-prune-seeded requires a single main head\n' >&2
+      exit 65
+    }
+  fi
+
+  prune_host_file="$prune_store/hosts/$prune_host.yaml"
+  prune_host_doc=$(fleet_record_read "$prune_host_file" '{}') || exit 65
+  prune_tmp=$(mktemp -d "${TMPDIR:-/tmp}/roundhouse-prune-seeded.XXXXXX") || exit 65
+  prune_snapshot="$prune_tmp/snapshot.jsonl"
+  if fleet_test_hook "${ROUNDHOUSE_SEED_SNAPSHOT:-}"; then
+    cp "$ROUNDHOUSE_SEED_SNAPSHOT" "$prune_snapshot" || exit 65
+  else
+    printf '%s\n' "$prune_machine" | jq -e '.transport == "local"' >/dev/null || {
+      printf 'roundhouse: fleet-prune-seeded requires a local collector for this host\n' >&2
+      exit 65
+    }
+    prune_collect_rc=0
+    (collect_command --target "$prune_host" --section packages --output "$prune_snapshot" >/dev/null) ||
+      prune_collect_rc=$?
+    [ "$prune_collect_rc" -eq 0 ] || [ "$prune_collect_rc" -eq 2 ] || exit 65
+  fi
+  [ -f "$prune_snapshot" ] || exit 65
+
+  prune_classified=$(jq -cse --slurpfile records "$prune_snapshot" "
+      def present_packages: $fleet_seed_package_records;
+    "'
+      if length == 1 and (.[0] | type == "object" and
+        (.packages == null or (.packages | type == "object"))) then .[0]
+      else error("expected one host mapping with a packages map") end |
+      reduce ($records | present_packages) as $r ({};
+        .[$r.data.name] |= (
+          if . == "manual" or $r.data.manual == true then "manual"
+          elif . == "unknown" or $r.data.manual != false then "unknown"
+          else "candidate" end)) as $live |
+      (.packages // {}) | to_entries |
+      reduce .[] as $entry ({};
+        (if $entry.value == "enabled" then $live[$entry.key] // "unknown"
+         else "other" end) as $class | .[$class] += [$entry.key])
+    ' <<<"$prune_host_doc") || exit 65
+  prune_candidates=$(jq -c '.candidate // []' <<<"$prune_classified")
+  prune_count=$(jq 'length' <<<"$prune_candidates")
+  prune_shared_count=0 prune_forget='[]'
+  if [ "$prune_count" -gt 0 ]; then
+    prune_edit=$(jq -ce --argjson names "$prune_candidates" \
+      'delpaths($names | map(["packages", .]))' <<<"$prune_host_doc") || exit 65
+    prune_layers=$(fleet_layer_files "$prune_store" "$prune_host") || exit 65
+    prune_after_layers=() prune_shared_layers=()
+    while IFS= read -r prune_layer; do
+      case $prune_layer in
+        "$prune_host_file") prune_after_layers+=(-) ;;
+        "$prune_store/hosts/$prune_host/"*) prune_after_layers+=("$prune_layer") ;;
+        *) prune_after_layers+=("$prune_layer"); prune_shared_layers+=("$prune_layer") ;;
+      esac
+    done <<<"$prune_layers"
+    prune_after_fold=$(fleet_fold_files "${prune_after_layers[@]}" <<<"$prune_edit") || exit 65
+    prune_shared_fold=$(fleet_fold_files ${prune_shared_layers[@]+"${prune_shared_layers[@]}"}) || exit 65
+    prune_after=$(fleet_fold_item_values "$prune_after_fold") || exit 65
+    prune_shared=$(fleet_fold_item_values "$prune_shared_fold") || exit 65
+    prune_applied=$(fleet_applied_path "$prune_store" "$prune_host")
+    prune_applied_doc=$(fleet_record_read "$prune_applied" '{}') || exit 65
+    prune_selection=$(jq -cse --argjson names "$prune_candidates" --arg after "$prune_after" \
+      --arg shared "$prune_shared" '
+      def items: split("\n") | map(split("\t")[0]);
+      if length == 1 and (.[0] | type == "object" and
+        (.items == null or (.items | type == "object"))) then .[0]
+      else error("expected one applied mapping with an items map") end |
+      (.items // {}) as $owned |
+      ($after | items) as $wanted |
+      ($shared | items) as $shared_wanted |
+      ($names | map("packages." + .)) as $candidates |
+      {shared: [$candidates[] | select(. as $id |
+          ($shared_wanted | index($id)) and ($wanted | index($id)))] | length,
+       forget: [($candidates - $wanted)[] | select(. as $id | $owned | has($id))]}
+      ' <<<"$prune_applied_doc") || exit 65
+    prune_shared_count=$(jq '.shared' <<<"$prune_selection")
+    prune_forget=$(jq -c '.forget' <<<"$prune_selection")
+  fi
+  prune_forget_count=$(jq 'length' <<<"$prune_forget")
+  jq -r --argjson shared "$prune_shared_count" --argjson forget "$prune_forget_count" '
+    "roundhouse: host entries: \([.[][]] | length)\n" +
+    "  candidates: \((.candidate // []) | length)\n" +
+    "  kept as manual: \((.manual // []) | length)\n" +
+    "  kept as unknown: \((.unknown // []) | length)\n" +
+    "  kept as not-the-seeded-form: \((.other // []) | length)\n" +
+    "  wanted by shared layers: \($shared)\n" +
+    "  applied records to forget: \($forget)"
+    ' <<<"$prune_classified"
+  [ "$prune_list" = false ] || jq -r 'sort[] | "  prune packages." + .' <<<"$prune_candidates"
+  if [ "$prune_count" -eq 0 ]; then
+    printf 'roundhouse: nothing to prune\n'
+    exit 0
+  fi
+  [ "$prune_apply" = true ] || exit 0
+
+  # Journal first so a failure forgetting ownership can still be retried.
+  # Edit the host last so an interrupted prune cannot schedule removals.
+  if [ "$prune_forget_count" -gt 0 ]; then
+    prune_now=$(fleet_now) || exit 65
+    prune_journal=$(fleet_journal_path "$prune_store" "$prune_host" "$prune_now")
+    [ ! -L "$prune_store/journal" ] || exit 65
+    prune_journal_doc=$(fleet_record_read "$prune_journal" '[]') || exit 65
+    prune_journal_edit=$(jq -cse --arg at "$prune_now" --argjson names "$prune_forget" \
+      --slurpfile applied <(printf '%s\n' "$prune_applied_doc") '
+      def disowned($id):
+        {item:$id, digest:$applied[0].items[$id].digest, outcome:"disowned", at:$at} |
+        if (.digest | type) == "string" then . else error("missing applied digest") end;
+      if length == 1 and (.[0] | type == "array") then .[0]
+      else error("expected one journal array") end |
+      reduce $names[] as $id (.;
+        disowned($id) as $row | ([.[] | select(.item == $id)] | last) as $last |
+        if $last.outcome == "disowned" and $last.digest == $row.digest
+        then . else . + [$row] end)
+      ' <<<"$prune_journal_doc") || exit 65
+    prune_applied_edit=$(jq -ce --argjson names "$prune_forget" \
+      'delpaths($names | map(["items", .]))' <<<"$prune_applied_doc") || exit 65
+    fleet_prune_seeded_write "$prune_journal" "$prune_journal_edit" || exit $?
+    fleet_prune_seeded_write "$prune_applied" "$prune_applied_edit" || exit $?
+  fi
+  fleet_prune_seeded_write "$prune_host_file" "$prune_edit" || exit $?
+  printf 'roundhouse: removed %s host entries, forgot %s applied records (working copy only — the next run publishes them)\n' \
+    "$prune_count" "$prune_forget_count"
 )

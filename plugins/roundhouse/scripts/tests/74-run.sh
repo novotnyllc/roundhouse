@@ -1389,6 +1389,13 @@ YAML
 {"kind":"plugin","status":"present","data":{"name":"unknown-harness","marketplace":"unknown","enabled":true}}
 {"kind":"skill","status":"present","data":{"name":"grilling"}}
 {"kind":"package","status":"present","data":{"name":"jq"}}
+{"kind":"package","status":"present","data":{"name":"manual-tool","manual":true}}
+{"kind":"package","status":"present","data":{"name":"manual-tool","manual":false}}
+{"kind":"package","status":"present","data":{"name":"dependency","manual":false}}
+{"kind":"package","status":"present","data":{"name":"dependency","manual":null}}
+{"kind":"package","status":"present","data":{"name":"unknown","manual":null}}
+{"kind":"package","status":"present","data":{"name":"kept-dependency","manual":false}}
+{"kind":"package","status":"absent","data":{"name":"dependency","manual":true}}
 {"kind":"package","id":"npm:@example/cli","status":"present","data":{"manager":"npm","name":"@example/cli","installed_version":"1.0.0"}}
 {"kind":"package","id":"fnm:node","status":"present","data":{"manager":"fnm","name":"node","installed_version":"v26.7.0","candidate_version":null,"update_available":false}}
 {"kind":"plugin","status":"absent","data":{"agent":"claude","name":"never-installed","marketplace":"x","enabled":true}}
@@ -1399,6 +1406,8 @@ platform: macos
 groups: [development]
 plugins:
   hand-authored: enabled
+packages:
+  kept-dependency: disabled
 YAML
     run_seed_out=$(ROUNDHOUSE_SELFTEST=1 \
       ROUNDHOUSE_SEED_SNAPSHOT="$run_root/snapshot.jsonl" \
@@ -1409,11 +1418,14 @@ YAML
       *) fail "fleet-seed did not say it stopped at the working copy: $run_seed_out" ;;
     esac
     run_seeded="$run_store/hosts/$run_seed_host.yaml"
+    assert_contains "$run_seed_out" 'roundhouse: seed scope manual: 2 package(s) seeded, 3 dependency/unknown package(s) not seeded'
     # §8.2 P0: the AGENT KEYS are not seeded. A machine snapshot in the host
     # layer re-added every retired plugin and overrode every change made
     # anywhere else; packages and the host facts still seed.
-    yq -e '.packages.jq == "enabled"' "$run_seeded" >/dev/null ||
-      fail "seeding stopped describing an installed package"
+    yq -e '.packages.jq == "enabled" and .packages."manual-tool" == "enabled" and
+      .packages.dependency == null and .packages.unknown == null and
+      .packages."kept-dependency" == "disabled"' "$run_seeded" >/dev/null ||
+      fail "manual seeding did not filter packages or preserve an existing dependency entry"
     yq -e '.plugins.ponytail == null and .plugins.legal == null and
       .plugins."codex-only" == null and .plugins."unknown-harness" == null' \
       "$run_seeded" >/dev/null ||
@@ -1443,6 +1455,8 @@ YAML
       fail "seeding wrote no applied/<host>.yaml, so the first run would adopt everything"
     [ -n "$(fleet_applied_digest "$run_store" "$run_seed_host" packages.jq)" ] ||
       fail "seeding wrote no applied evidence for the package it seeded"
+    [ -z "$(fleet_applied_digest "$run_store" "$run_seed_host" packages.kept-dependency)" ] ||
+      fail "manual seeding asserted applied evidence for a skipped dependency"
     [ -z "$(fleet_applied_digest "$run_store" "$run_seed_host" plugins.ponytail)" ] &&
       [ -z "$(fleet_applied_digest "$run_store" "$run_seed_host" plugins.codex-only)" ] &&
       [ -z "$(fleet_applied_digest "$run_store" "$run_seed_host" skills.grilling)" ] ||
@@ -1480,6 +1494,23 @@ YAML
 {"version":1,"machines":{"$run_seed_host":{"platform":"linux","transport":"local",
   "groups":["development","canary"],"package_managers":["apt"]}}}
 JSONC
+    for run_seed_scope in null '"all"'; do
+      jq -c --arg h "$run_seed_host" --argjson scope "$run_seed_scope" \
+        '.machines[$h].seed_scope = $scope' "$run_root/seed-config.json" \
+        >"$run_root/seed-scope.json"
+      ROUNDHOUSE_SELFTEST=1 ROUNDHOUSE_CONFIG="$run_root/seed-scope.json" \
+        ROUNDHOUSE_SEED_SNAPSHOT="$run_root/snapshot.jsonl" \
+        fleet_seed_command >/dev/null 2>&1 ||
+        fail "fleet-seed failed with seed_scope $run_seed_scope"
+      if [ "$run_seed_scope" = null ]; then
+        yq -e '.packages.dependency == null and .packages.unknown == null' "$run_seeded" >/dev/null ||
+          fail "a null seed_scope did not default to manual"
+      else
+        yq -e '.packages.dependency == "enabled" and .packages.unknown == "enabled" and
+          .packages."kept-dependency" == "enabled"' "$run_seeded" >/dev/null ||
+          fail "seed_scope all did not seed dependencies and unknown packages"
+      fi
+    done
     rm -f "$run_seeded"
     ROUNDHOUSE_SELFTEST=1 ROUNDHOUSE_CONFIG="$run_root/seed-config.json" \
       ROUNDHOUSE_SEED_SNAPSHOT="$run_root/snapshot.jsonl" \
@@ -1682,8 +1713,8 @@ printf 'verbs: the supervised item-level surface\n'
   set -eu
   for verb_name in fleet-review fleet-apply fleet-accept fleet-hold \
     fleet-pending fleet-journal fleet-finding fleet-lock fleet-unlock \
-    fleet-set-remote fleet-compact-alerts fleet-disown fleet-age-evidence \
-    fleet-compact-journal; do
+    fleet-set-remote fleet-compact-alerts fleet-disown fleet-prune-seeded \
+    fleet-age-evidence fleet-compact-journal; do
     grep -Fq "  roundhouse $verb_name" "$cli" ||
       fail "$verb_name is missing from the usage heredoc"
     grep -Eq "^  $verb_name\)" "$cli" ||
@@ -1695,6 +1726,7 @@ printf 'verbs: the supervised item-level surface\n'
     'fleet-accept' 'fleet-hold only' 'fleet-pending extra' 'fleet-lock extra' \
     'fleet-set-remote' 'fleet-finding one' 'fleet-compact-alerts extra' \
     'fleet-disown' 'fleet-disown --dry-run' 'fleet-disown --bogus x' \
+    'fleet-prune-seeded --bogus' 'fleet-prune-seeded --apply extra' \
     'fleet-unlock --force extra' 'fleet-age-evidence --dry-run extra' \
     'fleet-compact-journal --apply extra'; do
     verb_status=0
