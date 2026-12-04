@@ -50,7 +50,7 @@
     },
     {
       "path": "scripts/codex-plugin-hooks.mjs",
-      "sha256": "d179d89dc96ebff0b9af7d287db7c06fcc04a7b4874e75510f5f69e643e21609"
+      "sha256": "b22e992a4ee918feed0a67628eba9a4063051825b9201edef264e39270eec4b4"
     },
     {
       "path": "scripts/codex-plugin-hooks.ps1",
@@ -122,7 +122,7 @@
     },
     {
       "path": "scripts/lib/fleet-doctor.sh",
-      "sha256": "42bcb36179367bb4d6bcff21349ebd475bfabab8d6ef0c76a2795f6a8b38f60e"
+      "sha256": "0066023d03d92457c9721e25f304514e0029b4612824729579b72708cd22c220"
     },
     {
       "path": "scripts/lib/fleet-fold.sh",
@@ -154,7 +154,7 @@
     },
     {
       "path": "scripts/lib/fleet-run.sh",
-      "sha256": "64c03caa026ed7708377aba00ee9873c4cfd82f49638e6a2b138e12cf332cc02"
+      "sha256": "764afd32d35524162fe0f5bf6a6cd4d50709130494c235ef817eae6322f26999"
     },
     {
       "path": "scripts/lib/fleet-schedule-plan.sh",
@@ -258,7 +258,7 @@
     },
     {
       "path": "scripts/plugins-windows.ps1",
-      "sha256": "d1784d9aad62ed3f6d8f844b5390f9427166e0a57cbbc41d0f562b0e8dc05462"
+      "sha256": "31e2825f371f1ffa34a99eaaed8c0a1b7c0dfd6726fe2cf866791a30075ed301"
     },
     {
       "path": "scripts/preflight",
