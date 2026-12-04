@@ -3207,8 +3207,13 @@ fleet_run_nudge() {
   fi
   mkdir -p "$(dirname "$fleet_run_memo")"
   : >"$fleet_run_memo.next"
+  local fleet_run_operated
+  fleet_run_operated=$(jq -r '.machines | to_entries[] |
+    select(.value.platform == "windows" and (.value.wsl_interop_via // "") != "") | .key' \
+    "$(config_path)" 2>/dev/null) || fleet_run_operated=
   for fleet_run_peer in $(fleet_ssh_render_hosts "$3"); do
     [ "$fleet_run_peer" != "$2" ] || continue
+    ! grep -Fqx -- "$fleet_run_peer" <<<"$fleet_run_operated" || continue
     ! grep -Fqx "$fleet_run_peer" "$fleet_run_skip" 2>/dev/null || continue
     fleet_run_nudge_peer "$fleet_run_peer" ||
       printf '%s\n' "$fleet_run_peer" >>"$fleet_run_memo.next"

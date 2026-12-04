@@ -57,6 +57,18 @@ ROUNDHOUSE_CONFIG="$tmp/interop-local-config.json" "$cli" validate-config ||
   [ "$run_status" -eq 65 ] && grep -Fq 'instance test-windows is not enrolled here' "$tmp/interop-child.err" ||
     fail "the local WSL route silently skipped an unavailable Windows instance"
 )
+(
+  # shellcheck source=/dev/null
+  ROUNDHOUSE_LIB_ONLY=1 . "$cli"
+  export ROUNDHOUSE_CONFIG="$interop_config"
+  fleet_run_state_dir() { printf '%s\n' "$tmp/interop-nudge-state"; }
+  fleet_run_nudge_peer() { printf '%s\n' "$1" >>"$tmp/interop-nudged"; }
+  mkdir -p "$tmp/interop-nudge/hosts"
+  touch "$tmp/interop-nudge/hosts/"{test-windows,test-wsl}.yaml
+  fleet_run_nudge "$tmp/interop-nudge" test-local "$tmp/interop-nudge" 60
+  [ "$(cat "$tmp/interop-nudged")" = test-wsl ] ||
+    fail "a fleet publish nudged the operated Windows instance over SSH"
+)
 # The bounded worker config carries only its own target, so its dangling
 # sibling reference is expected there and must still validate.
 ROUNDHOUSE_CONFIG="$interop_config" "$cli" worker-config test-windows inventory \
