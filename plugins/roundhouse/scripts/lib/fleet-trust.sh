@@ -27,10 +27,6 @@ fleet_trust_root() {
   #
   # Test-gated like every other trust-root relocation: a stray environment
   # variable must never be able to move the file that decides who may sign.
-  if [ "${fleet_instance_platform:-}" = windows ]; then
-    fleet_instance_root
-    return
-  fi
   fleet_trust_dir=/usr/local/etc/roundhouse
   ! fleet_test_hook "${ROUNDHOUSE_TRUST_ROOT:-}" || fleet_trust_dir=$ROUNDHOUSE_TRUST_ROOT
   if [ -d "$fleet_trust_dir" ]; then
@@ -54,7 +50,6 @@ fleet_trust_privileged() {
   # binary, the `roundhouse` library it sources, its `lib/` tree, and the
   # `toolchain` manifest — so trustd runs its OWN code and its OWN jj/yq/jq as
   # root, never a same-user copy. The binary lives inside that prefix.
-  [ "${fleet_instance_platform:-}" != windows ] || return 1
   fleet_trust_helper=$fleet_trust_prefix/roundhouse-trustd
   ! fleet_test_hook "${ROUNDHOUSE_TRUSTD:-}" || fleet_trust_helper=$ROUNDHOUSE_TRUSTD
   [ -x "$fleet_trust_helper" ] || return 1

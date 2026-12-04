@@ -93,6 +93,16 @@ SH
 JSON
     printf 'name: hub\ndomain: fleet.example.invalid\n' \
       >"$hub_home/.config/roundhouse/identity.yaml"
+    (
+      export ROUNDHOUSE_TRUSTD="${cli%/*}/roundhouse-trustd"
+      printf 'platform: windows\n' >>"$(fleet_identity_path)"
+      fleet_run_env
+      [ "$(fleet_trust_root)" = "$ROUNDHOUSE_TRUST_ROOT" ] &&
+        [ "$(fleet_trust_privileged)" = "$ROUNDHOUSE_TRUSTD" ] ||
+        fail "identity platform changed the ordinary trust root or disabled trustd"
+    )
+    printf 'name: hub\ndomain: fleet.example.invalid\n' \
+      >"$hub_home/.config/roundhouse/identity.yaml"
 
     # Hub genesis and a published checkpoint-shaped baseline.
     "$cli" fleet-init >/dev/null
@@ -289,9 +299,9 @@ JSON
     printf '%s\n' "$operated_add" | grep -Fq 'enrolled native-win as native-win@fleet.example.invalid over wsl-station' ||
       fail "operated enrollment did not retain the Windows principal over the sibling alias"
     [ -d "$operated_root/store/.jj" ] && [ -f "$operated_key" ] &&
-      [ -f "$operated_root/krl" ] &&
+      [ -f "$node_home/.config/roundhouse/krl" ] &&
       ! cmp -s "$operated_key.pub" "$sibling_key.pub" ||
-      fail "operated enrollment did not create a separate store, key, and trust root"
+      fail "operated enrollment did not create a separate store and key with ordinary trust resolution"
     yq -e '.platform == "windows" and .name == "native-win" and .principal == "native-win@fleet.example.invalid"' \
       "$operated_root/identity.yaml" >/dev/null ||
       fail "operated identity did not persist its host name and principal"
@@ -320,6 +330,7 @@ JSON
       export HOME="$node_home" XDG_CONFIG_HOME="$node_home/.config"
       export ROUNDHOUSE_CONFIG="$reenroll_root/operated-run.json"
       export ROUNDHOUSE_FLEET_STORE="$operated_root/store" ROUNDHOUSE_FLEET_SIGNING_KEY="$operated_key"
+      export ROUNDHOUSE_TRUST_ROOT="$node_home/.config/roundhouse"
       export ROUNDHOUSE_INTEROP_ROOT="$reenroll_root/missing-drive"
       "$cli" fleet-verify-remote >/dev/null
       "$cli" fleet-run --fast
