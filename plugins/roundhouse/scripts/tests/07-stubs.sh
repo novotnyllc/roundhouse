@@ -1180,9 +1180,19 @@ fleet_fixture_tool() {
   fi
   printf '%s\n' "$fixture_found"
 }
-fleet_fixture_yq=$(fleet_fixture_tool yq)
-fleet_fixture_path=$PATH
-[ -z "$fleet_fixture_yq" ] || fleet_fixture_path="$(dirname "$fleet_fixture_yq"):$PATH"
+# Bring only the two tools onto the fixture PATH, preserving the manager stubs.
+mkdir -p "$tmp/fleet-tools"
+fleet_fixture_yq=${fixture_input_yq:-$(fleet_fixture_tool yq)}
+if [ -n "$fleet_fixture_yq" ]; then
+  ln -s "$fleet_fixture_yq" "$tmp/fleet-tools/yq"
+  fleet_fixture_yq=$tmp/fleet-tools/yq
+fi
+fleet_fixture_jj=${fixture_input_jj:-$(fleet_fixture_tool jj)}
+if [ -n "$fleet_fixture_jj" ]; then
+  ln -s "$fleet_fixture_jj" "$tmp/fleet-tools/jj"
+  fleet_fixture_jj=$tmp/fleet-tools/jj
+fi
+fleet_fixture_path="$tmp/fleet-tools:$PATH"
 
 # Longer than the 8192-byte setting ceiling 65 and 67 both probe.
 oversized_setting=$(awk 'BEGIN { for (i = 0; i < 8193; i++) printf "x" }')

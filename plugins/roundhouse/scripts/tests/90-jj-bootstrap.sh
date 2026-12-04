@@ -897,21 +897,8 @@ fi
 # claim about what jj 0.44 does when signing config precedes the certificate,
 # and a comment cannot verify it. The suite sanitizes PATH early, so probe the
 # standard install locations in addition to whatever survives on PATH.
-bootstrap_tool_path() {
-  bootstrap_found=$(command -v "$1" 2>/dev/null || true)
-  if [ -z "$bootstrap_found" ]; then
-    for candidate in "/opt/homebrew/bin/$1" "/usr/local/bin/$1" \
-      "$HOME/.local/bin/$1" "$HOME/.cargo/bin/$1"; do
-      [ ! -x "$candidate" ] || {
-        bootstrap_found=$candidate
-        break
-      }
-    done
-  fi
-  printf '%s\n' "$bootstrap_found"
-}
-real_jj=$(bootstrap_tool_path jj)
-real_yq=$(bootstrap_tool_path yq)
+real_jj=$fleet_fixture_jj
+real_yq=$fleet_fixture_yq
 real_jj_version=
 real_jj_ok=false
 if [ -n "$real_jj" ] && [ -n "$real_yq" ]; then

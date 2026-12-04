@@ -19,7 +19,7 @@ script_dir=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 for rh_inherited in $(compgen -e); do
   case $rh_inherited in
     ROUNDHOUSE_TEST_*|ROUNDHOUSE_REQUIRE_REAL_JJ|ROUNDHOUSE_REQUIRE_PWSH) ;;
-    XDG_*|JJ_*|GIT_*|FNM_*|ROUNDHOUSE_*) unset "$rh_inherited" ;;
+    XDG_*|JJ_*|GIT_*|FNM_*|ROUNDHOUSE_*|CODEX_HOME|CLAUDE_CONFIG_DIR) unset "$rh_inherited" ;;
   esac
 done
 unset rh_inherited
@@ -545,6 +545,8 @@ pwsh_command=$(command -v pwsh 2>/dev/null || true)
 real_git=$(command -v git)
 real_stat=$(command -v stat)
 real_node=$(command -v node)
+fixture_input_yq=$(command -v yq 2>/dev/null || true)
+fixture_input_jj=$(command -v jj 2>/dev/null || true)
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/roundhouse-test.XXXXXX")
 cleanup_test_tmp() {
   if [ "${ROUNDHOUSE_TEST_KEEP_TMP:-false}" = true ]; then
