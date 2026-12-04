@@ -111,6 +111,12 @@ fleet_signing_key_path() {
   printf '%s/.ssh/roundhouse_node_ed25519\n' "$HOME"
 }
 
+fleet_operated_instance_env() {
+  # NAME is already validated. Keep this POSIX sh for the SSH bootstrap.
+  export ROUNDHOUSE_FLEET_STORE="$HOME/.config/roundhouse-$1/store"
+  export ROUNDHOUSE_FLEET_SIGNING_KEY="$HOME/.ssh/roundhouse_node_${1}_ed25519"
+}
+
 fleet_fleet_domain() {
   # §7.1's identity namespace, DERIVED rather than configured, in order:
   # the owner's own domain when it is not freemail, then
@@ -179,6 +185,7 @@ fleet_run_env() {
   GIT_TERMINAL_PROMPT=0
   GIT_SSH_COMMAND='ssh -o BatchMode=yes'
   export JJ_EDITOR GIT_EDITOR PAGER GIT_TERMINAL_PROMPT GIT_SSH_COMMAND
+  fleet_instance_platform=$(fleet_identity_get platform)
   exec </dev/null
 }
 

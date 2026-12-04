@@ -3329,6 +3329,10 @@ fleet_run_command() {
   # process. In a `( … )` child the CLI process died on SIGTERM while the run
   # went on without anyone able to stop it.
   fleet_run_env
+  [ "$fleet_instance_platform" != windows ] || {
+    printf 'roundhouse: operated Windows fleet-run requires local Windows interop\n' >&2
+    exit 69
+  }
   require_jq
   require_yq
   run_mode=fast
@@ -5174,6 +5178,10 @@ fleet_seed_command() (
   # is a convergence decision for the run to report by name, not something
   # seeding silently drops.
   fleet_run_env
+  [ "$fleet_instance_platform" != windows ] || {
+    printf 'roundhouse: operated Windows fleet-seed requires local Windows interop\n' >&2
+    exit 69
+  }
   require_jq
   require_yq
   seed_store=$(fleet_store_path)
@@ -5627,6 +5635,10 @@ fleet_apply_command() (
   # never become an unreviewed write path that happens to be shorter to type
   # than the reviewed one. A stale pass fails the same way an absent one does.
   fleet_run_env
+  [ "$fleet_instance_platform" != windows ] || {
+    printf 'roundhouse: fleet-apply is unavailable for operated Windows instances\n' >&2
+    exit 69
+  }
   require_jq
   require_yq
   apply_item=$1

@@ -602,9 +602,7 @@ fleet_remote_cli_prologue() {
   #
   # PATH first, so a host that DOES ship a launcher keeps using it; then the
   # plugin cache of each harness. POSIX sh with no bashisms and no `local`, and
-  # the harness roots are a list rather than a hard-coded pair — the Windows
-  # arm the iris-windows native-membership plan adds is another entry here, not
-  # a rewrite of the call sites.
+  # the harness roots are a list rather than a hard-coded pair.
   #
   # Every cached copy participates in one numeric comparison, so 0.10.0 beats
   # 0.9.0 regardless of which harness owns it. The maintained launcher and
@@ -747,6 +745,36 @@ fleet_add_command() (
     printf 'roundhouse: --ttl takes whole hours: %s\n' "${add_ttl:-<empty>}" >&2
     exit 64
   }
+  add_config=$(config_path)
+  add_platform=$(jq -r --arg host "$add_target" '.machines[$host].platform // empty' \
+    "$add_config" 2>/dev/null) || add_platform=
+  add_operated=false
+  add_ssh_prologue=$(fleet_remote_cli_prologue)
+  if [ "$add_platform" = windows ]; then
+    [ "$add_class" = durable ] && add_ssh=$(wsl_interop_alias "$add_config" "$add_target") || {
+      printf 'roundhouse: %s needs a configured WSL SSH sibling and durable enrollment\n' "$add_target" >&2
+      exit 64
+    }
+    add_operated=true
+    add_ssh_prologue="$add_ssh_prologue
+$(declare -f fleet_operated_instance_env)
+sibling_store=\$(fleet_store_path)
+sibling_key=\$(fleet_signing_key_path)
+fleet_operated_instance_env '$add_target' || exit 65
+if [ \"\$sibling_store\" = \"\$ROUNDHOUSE_FLEET_STORE\" ] ||
+   [ \"\$sibling_store\" -ef \"\$ROUNDHOUSE_FLEET_STORE\" ] ||
+   [ \"\$sibling_key\" = \"\$ROUNDHOUSE_FLEET_SIGNING_KEY\" ] ||
+   [ \"\$sibling_key\" -ef \"\$ROUNDHOUSE_FLEET_SIGNING_KEY\" ]; then
+  printf '%s\\n' 'roundhouse: operated store and key must be separate from the WSL sibling' >&2
+  exit 65
+fi"
+  else
+    add_ssh=$(fleet_ssh_destination "$add_target") || {
+      printf 'roundhouse: %s resolves to an unusable ssh destination in config.json\n' \
+        "$add_target" >&2
+      exit 64
+    }
+  fi
   fleet_enroll_require_enrolled || exit $?
   add_store=$(fleet_store_path)
   fleet_vcs_store_ready "$add_store" || exit $?
@@ -769,15 +797,6 @@ fleet_add_command() (
   # The bootstrap is a remote shell string. printf percent-q keeps a validated
   # URL as one argv value even when its URL syntax contains a shell metacharacter.
   add_remote_q=$(printf '%q' "$add_remote")
-  # The ROSTER identity stays `$add_target` — the config machine name, which is
-  # what every host-keyed path and every signature is checked against. Only the
-  # TRANSPORT follows the machine's configured ssh alias.
-  add_ssh=$(fleet_ssh_destination "$add_target") || {
-    printf 'roundhouse: %s resolves to an unusable ssh destination in config.json\n' \
-      "$add_target" >&2
-    exit 64
-  }
-
   # §10.6 AT ENROLLMENT, not one manual step per host afterwards. The sponsor
   # is about to push the newcomer's roster line to this remote and then tell
   # the newcomer to publish to it, so the question "does this remote answer
@@ -815,7 +834,7 @@ fleet_add_command() (
     # Mint only the key before the roster edit. The store bootstrap happens
     # after the sponsor has the possession proof, so a failed CLI resolution
     # cannot leave a rival genesis behind.
-    ssh_run "$add_ssh" "$(fleet_remote_cli_prologue)
+    ssh_run "$add_ssh" "$add_ssh_prologue
 set -e
 remote_signing_key=\$(fleet_signing_key_path)
 remote_ssh_keygen=\$(fleet_remote_ssh_keygen_path)
@@ -824,7 +843,7 @@ mkdir -p \"\$(dirname \"\$remote_signing_key\")\"
   \"\$remote_ssh_keygen\" -q -t ed25519 -f \"\$remote_signing_key\" \\
     -N \"\" -C \"\" </dev/null
 " >/dev/null 2>&1 || :
-    ssh_run "$add_ssh" "$(fleet_remote_cli_prologue)
+    ssh_run "$add_ssh" "$add_ssh_prologue
 remote_signing_key=\$(fleet_signing_key_path)
 cat \"\$remote_signing_key.pub\"" \
       >"$add_tmp/leaf.pub" 2>/dev/null || :
@@ -835,7 +854,7 @@ cat \"\$remote_signing_key.pub\"" \
       exit 69
     }
     ssh_run "$add_ssh" \
-      "$(fleet_remote_cli_prologue)
+      "$add_ssh_prologue
 remote_signing_key=\$(fleet_signing_key_path)
 remote_ssh_keygen=\$(fleet_remote_ssh_keygen_path)
 printf '%s' '$add_principal' | \"\$remote_ssh_keygen\" -Y sign -n $fleet_trust_enroll_namespace -f \"\$remote_signing_key\" 2>/dev/null" \
@@ -859,7 +878,7 @@ printf '%s' '$add_principal' | \"\$remote_ssh_keygen\" -Y sign -n $fleet_trust_e
       exit 64
     }
     add_bootstrap_rc=0
-    add_bootstrap=$(ssh_run "$add_ssh" "$(fleet_remote_cli_prologue)
+    add_bootstrap=$(ssh_run "$add_ssh" "$add_ssh_prologue
 set -e
 remote_store=\$(fleet_store_path)
 remote_identity=\$(fleet_identity_path)
@@ -881,6 +900,9 @@ else
     '$add_genesis' '$add_principal' '$add_target' '$add_domain' \
     >\"\$remote_identity\"
 fi
+if [ '$add_operated' = true ]; then
+  yq -i '.platform = \"windows\"' \"\$remote_identity\"
+fi
 if [ ! -d \"\$remote_store/.jj\" ]; then
   [ -n $add_remote_q ] || {
     printf '%s\n' 'roundhouse: no fleet store remote was supplied for bootstrap' >&2
@@ -900,7 +922,7 @@ fi
         "$add_target" "$add_ssh" "$add_bootstrap" >&2
       exit 69
     }
-    add_posture=$(ssh_run "$add_ssh" "$(fleet_remote_cli_prologue)
+    add_posture=$(ssh_run "$add_ssh" "$add_ssh_prologue
 \"\$rh\" fleet-verify-remote 2>&1" 2>&1) || add_posture=
   fi
 
@@ -975,7 +997,7 @@ fi
     # or the first fleet-run holds every seeded item as unknown.
     add_commit_q=$(printf '%q' "$add_commit")
     add_seed_rc=0
-    add_seed=$(ssh_run "$add_ssh" "$(fleet_remote_cli_prologue)
+    add_seed=$(ssh_run "$add_ssh" "$add_ssh_prologue
 set -e
 remote_store=\$(fleet_store_path)
 jj -R \"\$remote_store\" git fetch --remote origin >/dev/null
@@ -987,7 +1009,10 @@ if ! jj -R \"\$remote_store\" log -r \"\$expected_enrollment & ::main@origin\" -
 fi
 jj -R \"\$remote_store\" bookmark set main -r main@origin >/dev/null
 jj -R \"\$remote_store\" new main >/dev/null
-\"\$rh\" fleet-seed 2>&1
+# Windows seeds only in the interactive session through local interop.
+if [ '$add_operated' = false ]; then
+  \"\$rh\" fleet-seed 2>&1
+fi
 " 2>&1) || add_seed_rc=$?
     [ "$add_seed_rc" -eq 0 ] || {
       fleet_alert_write "$add_store" "$add_host" bootstrap-seed \

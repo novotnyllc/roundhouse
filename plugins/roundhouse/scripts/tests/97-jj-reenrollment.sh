@@ -37,13 +37,17 @@ else
 #!/usr/bin/env bash
 set -eu
 reenroll_remote_command=
+reenroll_destination=
 for reenroll_arg; do
+  reenroll_destination=$reenroll_remote_command
   reenroll_remote_command=$reenroll_arg
 done
+[ -z "${ROUNDHOUSE_REENROLL_EXPECT_DEST:-}" ] ||
+  [ "$reenroll_destination" = "$ROUNDHOUSE_REENROLL_EXPECT_DEST" ] || exit 1
 export HOME="$ROUNDHOUSE_REENROLL_NODE_HOME"
 export XDG_CONFIG_HOME="$HOME/.config"
 export ROUNDHOUSE_CONFIG="$HOME/.config/roundhouse/config.json"
-     export ROUNDHOUSE_FLEET_STORE="$HOME/.config/roundhouse-custom/store"
+export ROUNDHOUSE_FLEET_STORE="$HOME/.config/roundhouse-custom/store"
 export ROUNDHOUSE_FLEET_SIGNING_KEY="$HOME/.ssh/roundhouse_node_ed25519"
 export ROUNDHOUSE_TRUST_ROOT="$HOME/.config/roundhouse"
 export PATH="$ROUNDHOUSE_REENROLL_NODE_BIN:$PATH"
@@ -251,5 +255,55 @@ JSON
       printf '%s\n' "$node_run_out" >&2
       fail "re-enrolled host could not complete fleet-run after the hub re-add"
     }
+
+    # Reuse the enrolled newcomer as the WSL sibling for a second identity.
+    # Its SSH alias differs from both config names, and the stub refuses any
+    # other destination for the rest of the test.
+    jq '.machines["mac-studio"] |= (.platform = "wsl" | .ssh_alias = "wsl-station") |
+        .machines["native-win"] = {platform:"windows", wsl_interop_via:"mac-studio", groups:["durable"]} |
+        .machines["invalid-win"] = {platform:"windows", wsl_interop_via:"hub"}' \
+      "$ROUNDHOUSE_CONFIG" >"$reenroll_root/operated.json"
+    export ROUNDHOUSE_CONFIG="$reenroll_root/operated.json"
+    export ROUNDHOUSE_REENROLL_EXPECT_DEST=wsl-station
+    operated_root="$node_home/.config/roundhouse-native-win"
+    operated_key="$node_home/.ssh/roundhouse_node_native-win_ed25519"
+    sibling_key="$node_home/.ssh/roundhouse_node_ed25519"
+    sibling_tip=$(jj -R "$node_store" log -r @ --no-graph -T 'commit_id')
+    cp "$node_identity" "$reenroll_root/sibling-identity"
+    cp "$sibling_key.pub" "$reenroll_root/sibling-key.pub"
+    cp "$node_home/.config/roundhouse/krl" "$reenroll_root/sibling-krl"
+
+    refused_tip=$(jj -R "$hub_store" log -r main --no-graph -T 'commit_id')
+    refused_status=0
+    "$cli" fleet-add invalid-win >/dev/null 2>&1 || refused_status=$?
+    [ "$refused_status" -eq 64 ] &&
+      [ "$(jj -R "$hub_store" log -r main --no-graph -T 'commit_id')" = "$refused_tip" ] &&
+      [ ! -e "$node_home/.ssh/roundhouse_node_invalid-win_ed25519" ] ||
+      fail "invalid Windows interop sibling did not refuse before enrollment"
+
+    operated_add=$("$cli" fleet-add native-win 2>&1) || {
+      printf '%s\n' "$operated_add" >&2
+      fail "operated enrollment failed"
+    }
+    printf '%s\n' "$operated_add" | grep -Fq 'enrolled native-win as native-win@fleet.example.invalid over wsl-station' ||
+      fail "operated enrollment did not retain the Windows principal over the sibling alias"
+    [ -d "$operated_root/store/.jj" ] && [ -f "$operated_key" ] &&
+      [ -f "$operated_root/krl" ] &&
+      ! cmp -s "$operated_key.pub" "$sibling_key.pub" ||
+      fail "operated enrollment did not create a separate store, key, and trust root"
+    yq -e '.platform == "windows" and .name == "native-win" and .principal == "native-win@fleet.example.invalid"' \
+      "$operated_root/identity.yaml" >/dev/null ||
+      fail "operated identity did not persist its host name and principal"
+    yq -e '.durable["native-win"].principal == "native-win@fleet.example.invalid"' \
+      "$hub_store/trust/signers.yaml" >/dev/null &&
+      yq -e '.platform == "windows"' "$hub_store/hosts/native-win.yaml" >/dev/null ||
+      fail "sponsor did not publish the operated durable member and host facts"
+    cmp -s "$reenroll_root/sibling-identity" "$node_identity" &&
+      cmp -s "$reenroll_root/sibling-key.pub" "$sibling_key.pub" &&
+      cmp -s "$reenroll_root/sibling-krl" "$node_home/.config/roundhouse/krl" &&
+      [ "$(jj -R "$node_store" log -r @ --no-graph -T 'commit_id')" = "$sibling_tip" ] ||
+      fail "operated enrollment changed the sibling's identity, key, trust root, or store"
+    [ ! -e "$operated_root/store/applied/native-win.yaml" ] ||
+      fail "operated enrollment collected evidence through the sibling's SSH session"
   )
 fi
