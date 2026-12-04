@@ -50,7 +50,7 @@
     },
     {
       "path": "scripts/codex-plugin-hooks.mjs",
-      "sha256": "b22e992a4ee918feed0a67628eba9a4063051825b9201edef264e39270eec4b4"
+      "sha256": "901bc943cf15bf9eac41d10a895b5a044688c223ab1ad828badc877f0ddd117a"
     },
     {
       "path": "scripts/codex-plugin-hooks.ps1",
@@ -162,7 +162,7 @@
     },
     {
       "path": "scripts/lib/fleet-schedule-windows.sh",
-      "sha256": "fc5ec75015722421fb72381d9e7732643347ec982562ea8e68876d2f194c7cf8"
+      "sha256": "51ac47e80249ac718661cdc303d1680624e31406d5a4d12b806d7a038f16ab9e"
     },
     {
       "path": "scripts/lib/fleet-schedule.sh",
@@ -258,7 +258,7 @@
     },
     {
       "path": "scripts/plugins-windows.ps1",
-      "sha256": "31e2825f371f1ffa34a99eaaed8c0a1b7c0dfd6726fe2cf866791a30075ed301"
+      "sha256": "3939373201e1e82c3f475e5ee42b8b3ae2306864be31ad8df5f4eaaea2701f01"
     },
     {
       "path": "scripts/preflight",
