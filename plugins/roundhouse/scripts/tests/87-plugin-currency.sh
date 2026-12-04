@@ -1037,15 +1037,19 @@ SH
       : >"$pc/settled-calls"
       # Never for an item now desired disabled, nor one Claude has disabled:
       # the debt is dropped and Codex is not asked.
-      fleet_run_codex_hooks_retry plugins.widget '{"state":"disabled","marketplace":"m"}' >/dev/null
+      fleet_run_codex_hooks_retry plugins.widget disabled widget@m >/dev/null
       [ ! -s "$pc/settled-calls" ] && [ ! -e "$pc_owed" ] ||
         fail "a Codex debt was retried or kept for an item desired disabled"
       printf '%s\n' "widget@m $pc_sha_b" >"$pc_owed"
-      PC_CLAUDE_ENABLED=false fleet_run_codex_hooks_retry plugins.widget '"enabled"' >/dev/null
+      PC_CLAUDE_ENABLED=false fleet_run_codex_hooks_retry plugins.widget enabled widget@m >/dev/null
       [ ! -s "$pc/settled-calls" ] && [ ! -e "$pc_owed" ] ||
         fail "a Codex debt was retried or kept for a plugin Claude has disabled"
       printf '%s\n' "widget@m $pc_sha_b" >"$pc_owed"
-      pc_out=$(fleet_run_codex_hooks_retry plugins.widget '"enabled"') || fail "the Codex retry failed the item"
+      fleet_run_codex_hooks_retry plugins.widget enabled widget@replacement >/dev/null
+      [ ! -s "$pc/settled-calls" ] && [ ! -e "$pc_owed" ] ||
+        fail "a Codex debt was retried or kept for a marketplace no longer in the plan"
+      printf '%s\n' "widget@m $pc_sha_b" >"$pc_owed"
+      pc_out=$(fleet_run_codex_hooks_retry plugins.widget enabled widget@m) || fail "the Codex retry failed the item"
       [ "$(cat "$pc/settled-calls")" = "widget@m $pc_sha_b" ] && [ -f "$pc_owed" ] &&
         printf '%s\n' "$pc_out" | grep -q '^  hold  Codex hooks for widget@m (codex)' ||
         fail "a still-refused Codex retry was not asked, kept and logged: $pc_out"
@@ -1053,18 +1057,18 @@ SH
       # (exit 1: the caller keeps the poll floor open); a standing refusal
       # (75, above) owes none, so fast passes stay fast.
       fleet_run_codex_hooks_settled() { return 74; }
-      ! fleet_run_codex_hooks_retry plugins.widget '"enabled"' >/dev/null && [ -f "$pc_owed" ] ||
+      ! fleet_run_codex_hooks_retry plugins.widget enabled widget@m >/dev/null && [ -f "$pc_owed" ] ||
         fail "a Codex retry that could not run did not keep its debt and owe a retry"
       PC_CLAUDE_ENABLED=unknown
       fleet_run_plugin_enabled() { return 74; }
-      ! fleet_run_codex_hooks_retry plugins.widget '"enabled"' >/dev/null && [ -f "$pc_owed" ] ||
+      ! fleet_run_codex_hooks_retry plugins.widget enabled widget@m >/dev/null && [ -f "$pc_owed" ] ||
         fail "an unreadable Claude state dropped the Codex debt or owed no retry"
       fleet_run_plugin_enabled() { printf '%s\n' true; }
       fleet_run_codex_hooks_settled() { printf '%s\n' settled >>"$pc/settled-calls"; return 0; }
-      fleet_run_codex_hooks_retry plugins.widget '"enabled"' >/dev/null
+      fleet_run_codex_hooks_retry plugins.widget enabled widget@m >/dev/null
       [ ! -e "$pc_owed" ] || fail "a settled Codex retry kept its debt"
       : >"$pc/settled-calls"
-      fleet_run_codex_hooks_retry plugins.widget '"enabled"' >/dev/null
+      fleet_run_codex_hooks_retry plugins.widget enabled widget@m >/dev/null
       [ ! -s "$pc/settled-calls" ] || fail "a plugin that owes Codex nothing was asked again"
     ) || exit 1
     # Codex already at the expected bytes, hooks unchanged upstream: the copy
@@ -1438,7 +1442,7 @@ SH
     pc_hooks_retry() {
       CODEX_HOME="$pc/codex-home" PATH="$pc/hooks-bin:$PATH" \
         PC_HOOKS_STATE="$pc/hooks-state" CLAUDE_PLUGIN_ENABLED_FILE="$pc/hooks-enabled.json" \
-        fleet_run_codex_hooks_retry plugins.widget '{"state":"enabled","marketplace":"m"}'
+        fleet_run_codex_hooks_retry plugins.widget enabled widget@m
     }
     for pc_hook_state in trusted nohooks; do
       pc_git_no_sha
@@ -1455,6 +1459,31 @@ SH
         [ "$(cat "$pc/hooks-state/lists")" -eq 1 ] ||
         fail "a settled ($pc_hook_state) SHA-less Git copy was written or kept its debt: $pc_out"
     done
+    pc_git_no_sha
+    printf '%s\n' false >"$pc/hooks-state/enabled"
+    printf '%s\n' "widget@m $pc_sha_b" >"$pc_owed"
+    pc_out=$(pc_hooks_retry) || fail "retrying a Codex-disabled copy returned a hold"
+    [ -z "$pc_out" ] && [ ! -e "$pc_owed" ] && [ ! -e "$pc/hooks-state/lists" ] &&
+      [ ! -s "$pc/hooks-state/log" ] ||
+      fail "a Codex-disabled copy was queried for hooks, written or kept its debt: $pc_out"
+
+    # The plan sweep also drops debt for items that will never reach retry.
+    for pc_item in widget off absent unmanaged; do
+      : >"$(fleet_run_codex_hooks_owed_path "plugins.$pc_item")"
+    done
+    awk -v OFS="$fleet_run_sep" 'BEGIN {
+      print "pass", "plugins.widget", "", "", "", "", "", "enabled"
+      print "pass", "plugins.off", "", "", "", "", "", "disabled"
+      print "pass", "plugins.absent", "", "", "", "", "", "absent"
+    }' >"$pc/hooks-plan"
+    fleet_run_codex_hooks_prune "$pc/hooks-plan"
+    [ -f "$pc_owed" ] ||
+      fail "the plan sweep dropped an enabled plugin's owed approval"
+    for pc_item in off absent unmanaged; do
+      [ ! -e "$(fleet_run_codex_hooks_owed_path "plugins.$pc_item")" ] ||
+        fail "the plan sweep kept an owed approval for $pc_item"
+    done
+    rm -f "$pc_owed"
     # The helper's update NEVER reports trust it did not carry: when Codex's
     # startup sync advances the copy under its snapshot (trusted hooks then
     # read modified), it says so and fails, and writes nothing.

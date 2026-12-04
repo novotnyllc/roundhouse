@@ -1811,8 +1811,23 @@ fleet_run_codex_hooks_owed_path() {
   printf '%s/codex-hooks-owed/%s\n' "$(fleet_run_state_dir)" "$(printf '%s' "$1" | tr '/' '_')"
 }
 
+fleet_run_codex_hooks_prune() {
+  # Only enabled plugins in the current plan can owe hook approval.
+  local owed_dir owed
+  owed_dir=$(fleet_run_state_dir)/codex-hooks-owed
+  [ -d "$owed_dir" ] || return 0
+  printf '%s\n' "$owed_dir"/plugins.* |
+    awk -F "$fleet_run_sep" '
+      FILENAME != "-" { if ($2 ~ /^plugins[.]/ && $8 == "enabled") enabled[$2] = 1; next }
+      { item = $0; sub(/^.*\//, "", item); if (!(item in enabled)) print }
+    ' "$1" - |
+    while IFS= read -r owed; do
+      [ ! -f "$owed" ] || rm -f "$owed"
+    done
+}
+
 fleet_run_codex_hooks_retry() {
-  # fleet_run_codex_hooks_retry ITEM VALUE — ITEM's Claude plugin is applied and
+  # fleet_run_codex_hooks_retry ITEM STATE ID — ITEM's Claude plugin is applied and
   # unchanged, so the run skips it; if its Codex hooks are still owed (a
   # refusal fleet_run_codex_hooks_scoped recorded), ask Codex again,
   # read-only until it finds work, exactly as a steady-state apply does.
@@ -1824,19 +1839,19 @@ fleet_run_codex_hooks_retry() {
   # Codex copy that never settles does not turn every fast pass into a full one.
   fleet_run_cxr=$(fleet_run_codex_hooks_owed_path "$1")
   [ -f "$fleet_run_cxr" ] || return 0
-  read -r fleet_run_cxr_id fleet_run_cxr_sha <"$fleet_run_cxr" || return 0
-  case $fleet_run_cxr_id in *@*) ;; *) rm -f "$fleet_run_cxr"; return 0 ;; esac
-  # Only for an item that is still desired enabled (VALUE, as the plan has
-  # it now) and is enabled in Claude: approval follows the enabled item,
-  # never a disabled or removed one, whatever Codex's own copy says.
-  fleet_run_cxr_want=$(fleet_run_state_of "${2:-}" 2>/dev/null) || fleet_run_cxr_want=
+  if ! read -r fleet_run_cxr_id fleet_run_cxr_sha <"$fleet_run_cxr" ||
+    [ "$2" != enabled ] || [ "$fleet_run_cxr_id" != "$3" ]; then
+    rm -f "$fleet_run_cxr"
+    return 0
+  fi
+  case $fleet_run_cxr_id in *@?*) ;; *) rm -f "$fleet_run_cxr"; return 0 ;; esac
   fleet_run_cxr_enabled=$(fleet_run_plugin_enabled "$fleet_run_cxr_id" 2>/dev/null) ||
     fleet_run_cxr_enabled=unknown
-  if [ "$fleet_run_cxr_want" != enabled ] || [ "$fleet_run_cxr_enabled" != true ]; then
-    [ "$fleet_run_cxr_enabled" = unknown ] || { rm -f "$fleet_run_cxr"; return 0; }
-    [ "$fleet_run_cxr_want" = enabled ] || { rm -f "$fleet_run_cxr"; return 0; }
-    return 1
-  fi
+  case $fleet_run_cxr_enabled in
+    true) ;;
+    unknown) return 1 ;;
+    *) rm -f "$fleet_run_cxr"; return 0 ;;
+  esac
   fleet_run_cxr_status=0
   fleet_run_codex_hooks_settled "$fleet_run_cxr_id" "${fleet_run_cxr_sha:-}" "$1" ||
     fleet_run_cxr_status=$?
@@ -2712,6 +2727,8 @@ EOF
           "$fleet_run_install_cask" "$fleet_run_install_version"
       ;;
     plugins)
+      [ "$fleet_run_item_state" = enabled ] ||
+        rm -f "$(fleet_run_codex_hooks_owed_path "$4")"
       # A TOMBSTONE converges by uninstalling, and is SATISFIED where the
       # plugin is not installed — asked before the harness check, because a
       # host with no `claude` has no plugin to remove either.
@@ -2871,9 +2888,6 @@ EOF
         fi
       else
         fleet_run_want_enabled=false
-        # A disabled item owes Codex no hook approval: drop any debt an
-        # enabled one left (fleet_run_codex_hooks_scoped).
-        rm -f "$(fleet_run_codex_hooks_owed_path "$4")"
         if [ "$fleet_run_plugin_mutated" = true ] ||
           [ "$fleet_run_before_enabled" != false ]; then
           fleet_run_cli_invalidate
@@ -3810,8 +3824,10 @@ $(fleet_vcs_trailers "$run_host" scheduled/agent \
   # applied/ digest, review hold, revert signature, signature hold — answered
   # once for the whole verdict list (fleet_run_item_plan), and every write
   # queued and landed once per file after the loop (fleet_run_batch_*).
-  fleet_run_item_plan "$run_store" "$run_host" "$run_desired" "$run_tmp/verdicts" \
-    "$run_tmp/sigholds" >"$run_tmp/plan"
+  if fleet_run_item_plan "$run_store" "$run_host" "$run_desired" "$run_tmp/verdicts" \
+    "$run_tmp/sigholds" >"$run_tmp/plan" && [ "$run_state" != conflicted ]; then
+    fleet_run_codex_hooks_prune "$run_tmp/plan"
+  fi
   # The host's managers, the canary verdicts and the package snapshot do not
   # change while the loop runs, so they are asked once rather than per item.
   run_managers=$(fleet_run_package_managers "$run_fold" "$run_host")
@@ -3970,7 +3986,8 @@ $(fleet_vcs_trailers "$run_host" scheduled/agent \
       # Applied and unchanged; a Codex hook approval it still owes is asked
       # for again here (fleet_run_codex_hooks_scoped).
       [ "$run_category" != plugins ] ||
-        fleet_run_codex_hooks_retry "$run_item" "$run_value" || run_retry_owed=true
+        fleet_run_codex_hooks_retry "$run_item" "$run_state" \
+          "${run_item#plugins.}@${fleet_run_identity_market:-}" || run_retry_owed=true
       continue
     fi
 
