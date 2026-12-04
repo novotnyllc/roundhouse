@@ -175,7 +175,8 @@ YAML
       fail "U22 Codex readiness fell through to unsupported transport: $u22_codex"
 
     u20_doctor_status=0
-    u20_doctor=$(u20_run "$cli" fleet-doctor 2>&1) || u20_doctor_status=$?
+    u20_doctor=$(CODEX_HOME="$HOME/.codex" CODEX_HOOK_SCENARIO=not-installed \
+      u20_run "$cli" fleet-doctor 2>&1) || u20_doctor_status=$?
     [ "$u20_doctor_status" -eq 0 ] || {
       printf '%s\n' "$u20_doctor" >&2
       fail "U20 fleet-doctor did not complete cleanly (exit $u20_doctor_status)"

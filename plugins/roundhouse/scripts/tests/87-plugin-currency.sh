@@ -910,7 +910,11 @@ if [ "${1:-}" = app-server ] && [ "${2:-}" = --stdio ]; then
         # PC advance-after: Codex reinstalls the copy right AFTER answering
         # the Nth listing — between that listing and the trust write.
         if [ "$lists" = "$(cat "$st/advance-after" 2>/dev/null)" ]; then
-          printf '%s\n' newer >"$st/version"
+          if [ -f "$st/source-after" ]; then
+            cp "$st/source-after" "$st/source"
+          else
+            printf '%s\n' newer >"$st/version"
+          fi
           printf 'codex-advance\n' >>"$st/log"
         fi
         ;;
@@ -938,11 +942,12 @@ case "$*" in
       printf '%s\n' 'Error: failed to load configured marketplace snapshot(s)' >&2
       exit 1
     fi
-    jq -cn --arg v "$ver" --arg sha "$(cat "$st/sha-$ver")" \
+    jq -cn --arg v "$(cat "$st/record-version" 2>/dev/null || printf '%s' "$ver")" \
+      --arg sha "$(cat "$st/sha-$ver")" \
       --argjson src "$(cat "$st/source")" --argjson on "$(cat "$st/enabled")" '{installed:[{
       pluginId:"widget@m",name:"widget",marketplaceName:"m",version:$v,
       installed:true,enabled:$on,
-      source:($src + (if $src.source == "local" then {} else {sha:$sha} end))}]}'
+      source:($src + (if $src.source == "local" or $sha == "" then {} else {sha:$sha} end))}]}'
     ;;
   'plugin marketplace list --json') cat "$st/markets" ;;
   'plugin add widget@m --json')
@@ -963,7 +968,8 @@ SH
         >"$pc/hooks-state/source"
       printf '%s\n' '{"marketplaces":[]}' >"$pc/hooks-state/markets"
       rm -f "$pc/hooks-state/pending" "$pc/hooks-state/lists" "$pc/hooks-state/advance-at" \
-        "$pc/hooks-state/advance-after" "$pc/hooks-state/nohooks" "$pc/hooks-state/app-server-fail" \
+        "$pc/hooks-state/advance-after" "$pc/hooks-state/source-after" "$pc/hooks-state/record-version" \
+        "$pc/hooks-state/nohooks" "$pc/hooks-state/app-server-fail" \
         "$pc/hooks-state/broken-list" "$pc/hooks-state/old-cli" "$pc/hooks-state/compound"
       : >"$pc/hooks-state/list-log"
       pc_claude_markets=
@@ -1031,15 +1037,19 @@ SH
       : >"$pc/settled-calls"
       # Never for an item now desired disabled, nor one Claude has disabled:
       # the debt is dropped and Codex is not asked.
-      fleet_run_codex_hooks_retry plugins.widget '{"state":"disabled","marketplace":"m"}' >/dev/null
+      fleet_run_codex_hooks_retry plugins.widget disabled widget@m >/dev/null
       [ ! -s "$pc/settled-calls" ] && [ ! -e "$pc_owed" ] ||
         fail "a Codex debt was retried or kept for an item desired disabled"
       printf '%s\n' "widget@m $pc_sha_b" >"$pc_owed"
-      PC_CLAUDE_ENABLED=false fleet_run_codex_hooks_retry plugins.widget '"enabled"' >/dev/null
+      PC_CLAUDE_ENABLED=false fleet_run_codex_hooks_retry plugins.widget enabled widget@m >/dev/null
       [ ! -s "$pc/settled-calls" ] && [ ! -e "$pc_owed" ] ||
         fail "a Codex debt was retried or kept for a plugin Claude has disabled"
       printf '%s\n' "widget@m $pc_sha_b" >"$pc_owed"
-      pc_out=$(fleet_run_codex_hooks_retry plugins.widget '"enabled"') || fail "the Codex retry failed the item"
+      fleet_run_codex_hooks_retry plugins.widget enabled widget@replacement >/dev/null
+      [ ! -s "$pc/settled-calls" ] && [ ! -e "$pc_owed" ] ||
+        fail "a Codex debt was retried or kept for a marketplace no longer in the plan"
+      printf '%s\n' "widget@m $pc_sha_b" >"$pc_owed"
+      pc_out=$(fleet_run_codex_hooks_retry plugins.widget enabled widget@m) || fail "the Codex retry failed the item"
       [ "$(cat "$pc/settled-calls")" = "widget@m $pc_sha_b" ] && [ -f "$pc_owed" ] &&
         printf '%s\n' "$pc_out" | grep -q '^  hold  Codex hooks for widget@m (codex)' ||
         fail "a still-refused Codex retry was not asked, kept and logged: $pc_out"
@@ -1047,18 +1057,18 @@ SH
       # (exit 1: the caller keeps the poll floor open); a standing refusal
       # (75, above) owes none, so fast passes stay fast.
       fleet_run_codex_hooks_settled() { return 74; }
-      ! fleet_run_codex_hooks_retry plugins.widget '"enabled"' >/dev/null && [ -f "$pc_owed" ] ||
+      ! fleet_run_codex_hooks_retry plugins.widget enabled widget@m >/dev/null && [ -f "$pc_owed" ] ||
         fail "a Codex retry that could not run did not keep its debt and owe a retry"
       PC_CLAUDE_ENABLED=unknown
       fleet_run_plugin_enabled() { return 74; }
-      ! fleet_run_codex_hooks_retry plugins.widget '"enabled"' >/dev/null && [ -f "$pc_owed" ] ||
+      ! fleet_run_codex_hooks_retry plugins.widget enabled widget@m >/dev/null && [ -f "$pc_owed" ] ||
         fail "an unreadable Claude state dropped the Codex debt or owed no retry"
       fleet_run_plugin_enabled() { printf '%s\n' true; }
       fleet_run_codex_hooks_settled() { printf '%s\n' settled >>"$pc/settled-calls"; return 0; }
-      fleet_run_codex_hooks_retry plugins.widget '"enabled"' >/dev/null
+      fleet_run_codex_hooks_retry plugins.widget enabled widget@m >/dev/null
       [ ! -e "$pc_owed" ] || fail "a settled Codex retry kept its debt"
       : >"$pc/settled-calls"
-      fleet_run_codex_hooks_retry plugins.widget '"enabled"' >/dev/null
+      fleet_run_codex_hooks_retry plugins.widget enabled widget@m >/dev/null
       [ ! -s "$pc/settled-calls" ] || fail "a plugin that owes Codex nothing was asked again"
     ) || exit 1
     # Codex already at the expected bytes, hooks unchanged upstream: the copy
@@ -1334,6 +1344,39 @@ SH
     pc_codex_held && [ "$(cat "$pc/hooks-state/trusted")" = sha256:old ] &&
       ! grep -q '^trust' "$pc/hooks-state/log" ||
       fail "a symlink into a nested .git had its modified hook trusted (got $pc_status)"
+    for pc_link_case in contained reentry version-root; do
+      pc_hooks_reset
+      fleet_run_marketplace_repair_reset
+      printf '%s\n' new >"$pc/hooks-state/version"
+      pc_codex_tree="$pc/codex-home/plugins/cache/m/widget/new"
+      pc_claude_tree="$pc/claude-installs/widget@m/1.1.0"
+      if [ "$pc_link_case" = contained ]; then
+        for pc_tree in "$pc_claude_tree" "$pc_codex_tree"; do
+          ln -s hooks "$pc_tree/inside"
+          ln -s inside/hooks.json "$pc_tree/alias"
+        done
+        pc_hooks_apply && [ "$(cat "$pc/hooks-state/trusted")" = sha256:new ] ||
+          fail "a contained symlink chain was refused: $(cat "$pc/hooks-err")"
+        continue
+      fi
+      if [ "$pc_link_case" = reentry ]; then
+        for pc_tree in "$pc_claude_tree" "$pc_codex_tree"; do
+          mkdir -p "$pc_tree/alternative"
+          printf 'different target\n' >"$pc_tree/alternative/README.md"
+          ln -s ../bridge/README.md "$pc_tree/alias"
+        done
+        ln -s 1.1.0 "${pc_claude_tree%/*}/bridge"
+        ln -s new/alternative "${pc_codex_tree%/*}/bridge"
+      else
+        mv "$pc_codex_tree" "${pc_codex_tree%/*}/saved"
+        ln -s saved "$pc_codex_tree"
+      fi
+      pc_status=0
+      pc_hooks_apply || pc_status=$?
+      pc_codex_held && ! grep -q '^trust' "$pc/hooks-state/log" &&
+        grep -q 'is not byte-identical to the verified tree' "$pc/hooks-err" ||
+        fail "the automatic approval did not reject $pc_link_case: $(cat "$pc/hooks-err")"
+    done
     # ...a hook that was NEVER trusted is not carried over: no new grants.
     pc_hooks_reset
     fleet_run_marketplace_repair_reset
@@ -1395,6 +1438,134 @@ SH
       fail "an edited in-repo Codex copy had its modified hook trusted (got $pc_status)"
     grep -q "differs byte-for-byte" "$pc/hooks-err" ||
       fail "the in-repo refusal did not name the byte mismatch: $(tr '\n' ';' <"$pc/hooks-err")"
+    # Codex can record a Git source and ref without the installed SHA.
+    pc_git_no_sha() {
+      pc_hooks_reset
+      fleet_run_marketplace_repair_reset
+      printf '%s\n' new >"$pc/hooks-state/version"
+      printf '%s\n' '{"source":"git","url":"https://example.invalid/widget.git","ref":"main"}' \
+        >"$pc/hooks-state/source"
+      : >"$pc/hooks-state/sha-new"
+    }
+    pc_git_no_sha
+    pc_hooks_apply && [ "$(cat "$pc/hooks-state/trusted")" = sha256:new ] ||
+      fail "a SHA-less Git copy matching Claude's source and bytes was refused: $(cat "$pc/hooks-err")"
+    printf '%s\n' sha256:old >"$pc/hooks-state/trusted"
+    pc_hooks_apply && [ "$(cat "$pc/hooks-state/trusted")" = sha256:new ] ||
+      fail "steady-state settlement did not carry trust for a verified SHA-less Git copy: $(cat "$pc/hooks-err")"
+
+    for pc_bad_copy in bytes source version source-race; do
+      pc_git_no_sha
+      case $pc_bad_copy in
+        bytes) printf 'local edit\n' >>"$pc/codex-home/plugins/cache/m/widget/new/README.md" ;;
+        source) printf '%s\n' '{"source":"git","url":"https://example.invalid/impostor.git"}' \
+          >"$pc/hooks-state/source" ;;
+        version) printf '%s\n' 'new/../new' >"$pc/hooks-state/record-version" ;;
+        source-race)
+          printf '%s\n' 2 >"$pc/hooks-state/advance-after"
+          printf '%s\n' '{"source":"git","url":"https://example.invalid/impostor.git"}' \
+            >"$pc/hooks-state/source-after"
+          ;;
+      esac
+      pc_status=0
+      pc_hooks_apply || pc_status=$?
+      pc_codex_held && ! grep -q '^trust' "$pc/hooks-state/log" ||
+        fail "an unsafe SHA-less Git copy ($pc_bad_copy) was approved: $(cat "$pc/hooks-err")"
+    done
+    pc_hooks_fixture() {
+      CODEX_HOME="$pc/codex-home" PATH="$pc/hooks-bin:$PATH" \
+        PC_HOOKS_STATE="$pc/hooks-state" CLAUDE_PLUGIN_ENABLED_FILE="$pc/hooks-enabled.json" \
+        CLAUDE_PLUGIN_CATALOG_FILE="$pc/hooks-catalog.json" "$@"
+    }
+    pc_hooks_retry() { pc_hooks_fixture fleet_run_codex_hooks_retry plugins.widget enabled widget@m; }
+    for pc_hook_state in trusted nohooks; do
+      pc_git_no_sha
+      pc_hooks_apply || fail "could not install the verified Claude copy"
+      : >"$pc/hooks-state/log"
+      rm -f "$pc/hooks-state/lists"
+      printf '%s\n' old >"$pc/hooks-state/version"
+      printf '%s\n' sha256:old >"$pc/hooks-state/trusted"
+      [ "$pc_hook_state" != nohooks ] || : >"$pc/hooks-state/nohooks"
+      printf '%s\n' "widget@m $pc_sha_b" >"$pc_owed"
+      pc_out=$(pc_hooks_retry 2>"$pc/hooks-err") || fail "a stale clean copy failed the retry"
+      [ -f "$pc_owed" ] && grep -q 'Codex has not synced' "$pc/hooks-err" ||
+        fail "a stale ($pc_hook_state) copy cleared its debt: $pc_out"
+
+      printf '%s\n' new >"$pc/hooks-state/version"
+      printf '%s\n' sha256:new >"$pc/hooks-state/trusted"
+      pc_readme="$pc/codex-home/plugins/cache/m/widget/new/README.md"
+      printf 'local edit\n' >>"$pc_readme"
+      pc_out=$(pc_hooks_retry 2>"$pc/hooks-err") || fail "an unverified clean copy failed the retry"
+      [ -f "$pc_owed" ] && grep -q 'differs byte-for-byte' "$pc/hooks-err" ||
+        fail "an unverified ($pc_hook_state) SHA-less copy cleared its debt: $pc_out"
+      cp "$pc/claude-installs/widget@m/1.1.0/README.md" "$pc_readme"
+      pc_out=$(pc_hooks_retry) || fail "a settled ($pc_hook_state) SHA-less Git copy returned a hold"
+      [ -z "$pc_out" ] && [ ! -e "$pc_owed" ] && [ ! -s "$pc/hooks-state/log" ] &&
+        [ "$(cat "$pc/hooks-state/lists")" -eq 3 ] ||
+        fail "a settled ($pc_hook_state) SHA-less Git copy was written or kept its debt: $pc_out"
+    done
+    pc_hooks_reset
+    printf '%s\n' new >"$pc/hooks-state/version"
+    printf '%s\n' sha256:new >"$pc/hooks-state/trusted"
+    printf '%s\n' 1 >"$pc/hooks-state/advance-after"
+    printf '%s\n' "widget@m $pc_sha_b" >"$pc_owed"
+    pc_status=0
+    pc_hooks_fixture fleet_run_codex_hooks_settled widget@m "$pc_sha_b" plugins.widget \
+      2>"$pc/hooks-err" || pc_status=$?
+    [ "$pc_status" -eq 75 ] && [ -f "$pc_owed" ] && grep -q 'changed during status' "$pc/hooks-err" ||
+      fail "a clean status during a copy change settled the debt (status $pc_status)"
+
+    : >"$pc/hooks-state/app-server-fail"
+    pc_status=0
+    pc_hooks_fixture fleet_run_codex_hooks_settled widget@m "$pc_sha_b" plugins.widget || pc_status=$?
+    [ "$pc_status" -eq 74 ] && [ -f "$pc_owed" ] || fail "a failed status lost its transient hold or debt"
+    (
+      printf '%s\n' '#!/bin/sh' 'printf "%s\n" '\''{"modified":-1,"untrusted":0}'\''' >"$pc/bad-status"
+      chmod +x "$pc/bad-status"
+      fleet_node_path() { printf '%s\n' "$pc/bad-status"; }
+      pc_status=0
+      pc_hooks_fixture fleet_run_codex_hooks_settled widget@m "$pc_sha_b" plugins.widget || pc_status=$?
+      [ "$pc_status" -eq 75 ] && [ -f "$pc_owed" ] || fail "invalid status counts lost their standing hold or debt"
+    ) || exit 1
+    pc_git_no_sha
+    printf '%s\n' false >"$pc/hooks-state/enabled"
+    printf '%s\n' "widget@m $pc_sha_b" >"$pc_owed"
+    pc_out=$(pc_hooks_retry) || fail "retrying a Codex-disabled copy returned a hold"
+    [ -z "$pc_out" ] && [ ! -e "$pc_owed" ] && [ ! -e "$pc/hooks-state/lists" ] &&
+      [ ! -s "$pc/hooks-state/log" ] ||
+      fail "a Codex-disabled copy was queried for hooks, written or kept its debt: $pc_out"
+
+    # The plan sweep also drops debt for items that will never reach retry.
+    for pc_item in widget off absent unmanaged; do
+      : >"$(fleet_run_codex_hooks_owed_path "plugins.$pc_item")"
+    done
+    awk -v OFS="$fleet_run_sep" 'BEGIN {
+      print "pass", "plugins.widget", "", "", "", "", "", "enabled"
+      print "pass", "plugins.off", "", "", "", "", "", "disabled"
+      print "pass", "plugins.absent", "", "", "", "", "", "absent"
+    }' >"$pc/hooks-plan"
+    pc_owed_dir=${pc_owed%/*}
+    pc_newline_owed=$pc_owed_dir/plugins.stray$'\n'outside-owed
+    : >"$pc_newline_owed"
+    : >"$pc/outside-owed"
+    (cd "$pc" && fleet_run_codex_hooks_prune "$pc/hooks-plan") || exit 1
+    [ ! -e "$pc_newline_owed" ] && [ -f "$pc/outside-owed" ] ||
+      fail "the plan sweep split a newline in an owed path"
+    [ -f "$pc_owed" ] ||
+      fail "the plan sweep dropped an enabled plugin's owed approval"
+    for pc_item in off absent unmanaged; do
+      [ ! -e "$(fleet_run_codex_hooks_owed_path "plugins.$pc_item")" ] ||
+        fail "the plan sweep kept an owed approval for $pc_item"
+    done
+    rm -f "$pc_owed"
+    (
+      fleet_run_state_dir() { printf '%s\n' "$pc/symlink-owed-state"; }
+      mkdir -p "$pc/symlink-owed-state" "$pc/other-owed"
+      ln -s "$pc/other-owed" "$pc/symlink-owed-state/codex-hooks-owed"
+      : >"$pc/other-owed/plugins.unmanaged"
+      fleet_run_codex_hooks_prune "$pc/hooks-plan"
+      [ -f "$pc/other-owed/plugins.unmanaged" ] || fail "the plan sweep followed a symlinked owed directory"
+    ) || exit 1
     # The helper's update NEVER reports trust it did not carry: when Codex's
     # startup sync advances the copy under its snapshot (trusted hooks then
     # read modified), it says so and fails, and writes nothing.

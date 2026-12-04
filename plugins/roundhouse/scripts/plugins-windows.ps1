@@ -21,8 +21,8 @@
 #      runs, without its unverified re-trust of changed hooks. A hook that
 #      changed reads `modified`, untrusted, as Codex itself leaves it.
 #   4. Codex: byte-verified hook approval for the fleet's own plugins
-#      (novotnyllc: roundhouse, railyard, agent-utilities), under the same
-#      verified-identity contract as the POSIX run (lib/fleet-run.sh
+#      (novotnyllc: roundhouse, railyard, agent-utilities, impeccable, ponytail),
+#      under the same verified-identity contract as the POSIX run (lib/fleet-run.sh
 #      fleet_run_approve_plugin_hooks / fleet_run_codex_bytes_verified):
 #      Codex's copy is from the source Claude's catalog names, at its pinned
 #      SHA; Claude's user install is at that SHA; and the helper itself checks
@@ -44,7 +44,7 @@ $ProgressPreference = "SilentlyContinue"
 $Utf8 = [Text.UTF8Encoding]::new($false)
 $DeadlineSeconds = 780
 $FleetMarketplace = "novotnyllc"
-$FleetPlugins = @("roundhouse", "railyard", "agent-utilities")
+$FleetPlugins = @("roundhouse", "railyard", "agent-utilities", "impeccable", "ponytail")
 $PluginIdPattern = '^[A-Za-z0-9._-]+@[A-Za-z0-9._-]+$'
 $PartPattern = '^[A-Za-z0-9._-]+$'
 $ShaPattern = '^[0-9a-f]{40}$'
@@ -459,7 +459,7 @@ function Approve-FleetHooks([string]$Node, [string]$Helper, [string]$Codex) {
         $Approve = Invoke-Tool $Node @($Helper, "approve", $Id, "--codex-executable", $Codex) 120 @{
             ROUNDHOUSE_AUTOMATIC_HOOK_APPROVAL = "1"; ROUNDHOUSE_VERIFIED_SHA = $Sha
             ROUNDHOUSE_VERIFIED_TREE = $VerifiedTree; ROUNDHOUSE_CODEX_TREE = $CodexTree
-            ROUNDHOUSE_CODEX_SOURCE_PATH = ""
+            ROUNDHOUSE_CODEX_SOURCE_PATH = ""; ROUNDHOUSE_CODEX_GIT_SOURCE = ""
         }
         if ($Approve.ExitCode -eq 0) {
             Add-Note "update" "$Id hooks: trust carried to the verified $($Sha.Substring(0, 12))"
@@ -670,13 +670,37 @@ if ($SelfTest) {
         Assert-True ($Approvals.Count -eq 1 -and $Approvals[0].Line -clike "* approve roundhouse@novotnyllc *") "approval ran for other than the verified fleet plugin"
         $Env = $Approvals[0].Environment
         Assert-True ($Env.ROUNDHOUSE_AUTOMATIC_HOOK_APPROVAL -ceq "1" -and $Env.ROUNDHOUSE_VERIFIED_SHA -ceq $New -and
-            $Env.ROUNDHOUSE_VERIFIED_TREE -ceq $RoundhouseClaude -and
+            $Env.ROUNDHOUSE_VERIFIED_TREE -ceq $RoundhouseClaude -and $Env.ROUNDHOUSE_CODEX_GIT_SOURCE -ceq "" -and
             $Env.ROUNDHOUSE_CODEX_TREE -ceq ([IO.Path]::Combine($env:CODEX_HOME, "plugins", "cache", "novotnyllc", "roundhouse", "0.9.66"))) "approval did not carry the verified identity"
         Assert-True ($State -ceq "held") "a run with a held item did not end held ($State)"
         $Status = Get-Content -Raw -LiteralPath (Join-Path (Get-StateRoot) "status.json") | ConvertFrom-Json
         Assert-True ($Status.schema -ceq "roundhouse.plugin-currency-status" -and $Status.state -ceq "held" -and
             $Status.updated -eq 3 -and $Status.held -eq 1 -and -not [string]::IsNullOrEmpty([string]$Status.finished_at)) "the status file does not report the run"
         Assert-True (@($Status.messages | Where-Object { $_ -clike "hold railyard@novotnyllc hooks: Codex's copy is not from the source*" }).Count -eq 1) "the status file does not name the held item"
+
+        # Both newly covered fleet plugins participate in verified approval.
+        $ClaudeCatalogPath = Join-Path $ClaudeMarket ".claude-plugin/marketplace.json"
+        $ClaudeInstalledPath = Join-Path $env:CLAUDE_CONFIG_DIR "plugins/installed_plugins.json"
+        $ClaudeCatalogFixture = Read-JsonFile $ClaudeCatalogPath
+        $ClaudeInstalledFixture = Read-JsonFile $ClaudeInstalledPath
+        Reset-Run
+        foreach ($Name in @("impeccable", "ponytail")) {
+            $Id = "$Name@novotnyllc"
+            $Source = @{ source = "git"; url = "https://example.invalid/$Name.git"; sha = $New }
+            $ClaudeCatalogFixture.plugins += @{ name = $Name; source = $Source }
+            $ClaudeInstalledFixture.plugins | Add-Member -NotePropertyName $Id -NotePropertyValue @(
+                @{ scope = "user"; version = "1.0.0"; gitCommitSha = $New; installPath = $RoundhouseClaude })
+            [void][IO.Directory]::CreateDirectory((Join-Path $env:CODEX_HOME "plugins/cache/novotnyllc/$Name/1.0.0"))
+            $Script:CodexRecords[$Id] = @{ pluginId = $Id; name = $Name; marketplaceName = "novotnyllc"
+                version = "1.0.0"; installed = $true; enabled = $true; source = $Source }
+            $Script:Hooks[$Id] = @{ modified = 1; untrusted = 0 }
+        }
+        Write-Fixture $ClaudeCatalogPath $ClaudeCatalogFixture
+        Write-Fixture $ClaudeInstalledPath $ClaudeInstalledFixture
+        Approve-FleetHooks $FakeNode $Helper "codex"
+        foreach ($Name in @("impeccable", "ponytail")) {
+            Assert-True ($Script:Calls.Line -ccontains "node $Helper approve $Name@novotnyllc --codex-executable codex") "verified approval did not run for $Name"
+        }
 
         # A hook never trusted is the operator's; a copy not yet at the
         # catalog SHA is not approved.

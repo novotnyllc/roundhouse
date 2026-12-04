@@ -283,6 +283,8 @@ if [ "${1:-}" = plugin ] && [ "${2:-}" = list ] && [ "${3:-}" = --json ]; then
   [ -z "${CODEX_PLUGIN_SOURCE_URL:-}" ] || codex_plugin_json=$(printf '%s\n' "$codex_plugin_json" |
     jq -c --arg u "$CODEX_PLUGIN_SOURCE_URL" \
       '.installed[0].source = {source: "git", url: $u, sha: .installed[0].source.sha}')
+  [ "${CODEX_HOOK_SCENARIO:-}" != disabled ] || codex_plugin_json=$(printf '%s\n' "$codex_plugin_json" |
+    jq -c '.installed[0].enabled = false')
   printf '%s\n' "$codex_plugin_json"
   exit 0
 fi
@@ -1166,21 +1168,28 @@ printf '%s\n' '{"portable":"session"}' >"$OP_SECRET_FILE"
 # design (5.1); a host without it gets a loud skip rather than a mystery
 # failure, and CI runners carry it.
 fleet_fixture_tool() {
-  fixture_found=$(command -v "$1" 2>/dev/null || true)
+  local fixture_found=$2 fixture_candidate
+  if [ ! -f "$fixture_found" ] || [ ! -x "$fixture_found" ]; then
+    fixture_found=$(fixture_tool_path "$1" || true)
+  fi
   if [ -z "$fixture_found" ]; then
     for fixture_candidate in "/opt/homebrew/bin/$1" "/usr/local/bin/$1" \
       "$HOME/.local/bin/$1" "$HOME/.cargo/bin/$1"; do
-      [ ! -x "$fixture_candidate" ] || {
-        fixture_found=$fixture_candidate
-        break
-      }
+      [ -f "$fixture_candidate" ] && [ -x "$fixture_candidate" ] || continue
+      fixture_found=$fixture_candidate
+      break
     done
   fi
-  printf '%s\n' "$fixture_found"
+  if [ -f "$fixture_found" ] && [ -x "$fixture_found" ]; then
+    ln -s "$fixture_found" "$tmp/fleet-tools/$1" || return
+    printf '%s\n' "$tmp/fleet-tools/$1"
+  fi
 }
-fleet_fixture_yq=$(fleet_fixture_tool yq)
-fleet_fixture_path=$PATH
-[ -z "$fleet_fixture_yq" ] || fleet_fixture_path="$(dirname "$fleet_fixture_yq"):$PATH"
+# Bring only the two tools onto the fixture PATH, preserving the manager stubs.
+mkdir -p "$tmp/fleet-tools"
+fleet_fixture_yq=$(fleet_fixture_tool yq "$fixture_input_yq")
+fleet_fixture_jj=$(fleet_fixture_tool jj "$fixture_input_jj")
+fleet_fixture_path="$tmp/fleet-tools:$PATH"
 
 # Longer than the 8192-byte setting ceiling 65 and 67 both probe.
 oversized_setting=$(awk 'BEGIN { for (i = 0; i < 8193; i++) printf "x" }')

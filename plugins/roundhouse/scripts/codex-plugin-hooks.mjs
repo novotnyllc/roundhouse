@@ -4,7 +4,7 @@ import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { chmodSync, lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { join, resolve, sep } from "node:path";
+import { join, parse, resolve, sep } from "node:path";
 import { createInterface } from "node:readline";
 
 const TIMEOUT_MS = 15_000;
@@ -19,44 +19,74 @@ function fail(message, exitCode = 1) {
   throw error;
 }
 
+function excludedTreeEntry(name, atRoot) {
+  return name === ".git" || (atRoot && [".in_use", ".orphaned_at",
+    ".codex-marketplace-install.json"].includes(name));
+}
+
+function resolveTreeLink(base, relPath) {
+  // Resolve one component at a time: normalizing `..` or checking only
+  // realpath's result would miss a link that leaves and re-enters the tree.
+  const parts = [];
+  let pending = relPath.split("/");
+  let links = 0;
+  const invalid = () => new Error(`symlink leaves the compared plugin tree or has an invalid target: ${relPath}`);
+  while (pending.length) {
+    const name = pending.shift();
+    if (!name || name === ".") continue;
+    if (name === "..") {
+      if (!parts.length) throw invalid();
+      parts.pop();
+      continue;
+    }
+    if (excludedTreeEntry(name, !parts.length) || (sep === "\\" && /:|[. ]$/.test(name))) {
+      throw invalid();
+    }
+    const path = join(base, ...parts, name);
+    const stat = lstatSync(path);
+    if (stat.isSymbolicLink()) {
+      if (++links > 40) throw invalid();
+      const raw = readlinkSync(path, { encoding: "buffer" });
+      let target = raw.toString();
+      if (!raw.equals(Buffer.from(target))) throw invalid();
+      if (sep === "\\") target = target.replaceAll("/", sep);
+      if (parse(target).root) {
+        if (!target.startsWith(base + sep)) throw invalid();
+        target = target.slice(base.length + 1);
+        parts.length = 0;
+      }
+      pending = target.split(sep).concat(pending);
+    } else {
+      if (!stat.isDirectory() && (pending.length || !stat.isFile())) throw invalid();
+      parts.push(name);
+    }
+  }
+  const to = realpathSync.native(join(base, ...relPath.split("/")));
+  if (!to.startsWith(base + sep) || to !== realpathSync.native(join(base, ...parts))) throw invalid();
+  const resolved = to.slice(base.length + 1).split(sep);
+  if (resolved.some((name, index) => excludedTreeEntry(name, index === 0))) throw invalid();
+  return resolved.join("/");
+}
+
 function treeEntries(root, { rejectEscapingLinks = false } = {}) {
-  // Every regular file (bytes and owner-execute bit) and symlink (target, not
-  // followed) under ROOT, by relative path — the same tree, with the same
+  // Every regular file (bytes and owner-execute bit) and symlink target
+  // under ROOT, by relative path — the same tree, with the same
   // exclusions, that apply-claude.sh's fleet_run_tree_digest hashes: any
   // `.git` is pruned, and the managers' markers at the root are not plugin
   // content: Claude's `.in_use` (file or per-session directory) and
   // `.orphaned_at`, and Codex's `.codex-marketplace-install.json`. Throws when
   // the tree cannot be read.
+  if (!lstatSync(root).isDirectory()) throw new Error(`not a real directory: ${root}`);
+  const base = rejectEscapingLinks ? realpathSync.native(root) : null;
   const entries = new Map();
   const walk = (dir, rel) => {
     for (const name of readdirSync(dir)) {
-      if (name === ".git") continue;
+      if (excludedTreeEntry(name, !rel)) continue;
       const relPath = rel ? `${rel}/${name}` : name;
-      if (!rel && (name === ".in_use" || name === ".orphaned_at" ||
-        name === ".codex-marketplace-install.json")) continue;
       const full = join(dir, name);
       const stat = lstatSync(full);
       if (stat.isSymbolicLink()) {
-        const target = readlinkSync(full);
-        // Two installs can hold the same escaping link text and still resolve
-        // it to different bytes, so carrying trust refuses any link whose
-        // WHOLE chain does not end inside the root, on content the tree
-        // compares (not under an excluded marker such as `.in_use`).
-        if (rejectEscapingLinks) {
-          const base = realpathSync(root);
-          let to;
-          try {
-            to = realpathSync(full);
-          } catch {
-            throw new Error(`symlink does not resolve: ${relPath}`);
-          }
-          const inside = to.startsWith(base + sep) ? to.slice(base.length + 1) : null;
-          const parts = inside === null ? [] : inside.split(sep);
-          if (inside === null || parts.includes(".git") || [".in_use", ".orphaned_at",
-            ".codex-marketplace-install.json"].includes(parts[0])) {
-            throw new Error(`symlink escapes the compared plugin tree: ${relPath}`);
-          }
-        }
+        const target = rejectEscapingLinks ? resolveTreeLink(base, relPath) : readlinkSync(full);
         entries.set(relPath, `link ${target}`);
       }
       else if (stat.isDirectory()) walk(full, relPath);
@@ -332,9 +362,11 @@ async function installedRecord(pluginId, codexExecutable) {
   const record = installed.find((p) => p?.pluginId === pluginId && p?.installed !== false);
   return record
     ? JSON.stringify({
+        enabled: record.enabled ?? null,
         version: record.version ?? null,
         sha: record.source?.sha ?? null,
         kind: record.source?.source ?? null,
+        url: record.source?.url ?? null,
         path: record.source?.path ?? null,
       })
     : null;
@@ -777,26 +809,30 @@ async function main() {
       const sha = process.env.ROUNDHOUSE_VERIFIED_SHA;
       const verifiedTree = process.env.ROUNDHOUSE_VERIFIED_TREE;
       const codexTree = process.env.ROUNDHOUSE_CODEX_TREE;
-      if (carrying && (!sha || !verifiedTree || !codexTree)) {
+      const gitSource = process.env.ROUNDHOUSE_CODEX_GIT_SOURCE;
+      const checkIdentity = carrying || Boolean(gitSource);
+      if (checkIdentity && (!sha || !verifiedTree || !codexTree)) {
         fail(`automatic approval refuses a locally modified hook: ${pluginId}`, 75);
       }
       const verifyIdentity = async () => {
-        // Still the verified copy: the record at the verified SHA, its active
-        // cache path the verified one, and its tree byte-identical.
+        // Re-check the record, active cache path and installed bytes together.
         const record = await installedRecord(pluginId, codexExecutable);
         const parsed = record ? JSON.parse(record) : null;
         const [name, marketplace] = pluginId.split("@");
-        const active = parsed && typeof parsed.version === "string"
+        const active = parsed && typeof parsed.version === "string" &&
+          parsed.version && !/^(?:\.|\.\.)$|[/\\]|\0/.test(parsed.version)
           ? join(process.env.CODEX_HOME || join(homedir(), ".codex"), "plugins", "cache", marketplace, name, parsed.version)
           : null;
-        // A git-sourced record names its SHA. A local (in-marketplace) one
-        // names none: it must still be the source path the caller verified
-        // inside the marketplace root, and the tree check below is its proof.
+        // SHA-less records must still name the source the caller verified.
         const sourcePath = process.env.ROUNDHOUSE_CODEX_SOURCE_PATH;
-        const atVerified = parsed && (parsed.sha === sha ||
-          (parsed.kind === "local" && !parsed.sha && sourcePath && typeof parsed.path === "string" &&
-            resolve(parsed.path) === resolve(sourcePath)));
-        if (!atVerified || !active || resolve(active) !== resolve(codexTree)) {
+        const noSha = parsed && (parsed.sha === null || parsed.sha === "");
+        const atVerified = parsed && (gitSource
+          ? parsed.kind === "git" && (noSha || parsed.sha === sha) &&
+            JSON.stringify([parsed.url, parsed.path]) === gitSource
+          : parsed.sha === sha ||
+            (parsed.kind === "local" && noSha && sourcePath && typeof parsed.path === "string" &&
+              resolve(parsed.path) === resolve(sourcePath)));
+        if (!atVerified || parsed.enabled !== true || !active || resolve(active) !== resolve(codexTree)) {
           fail(`automatic approval refuses: ${pluginId} is no longer at the verified ${sha}`, 75);
         }
         // Sealed first (umask 002 leaves it group-writable): bytes a group
@@ -806,14 +842,14 @@ async function main() {
           fail(`automatic approval refuses: ${pluginId}'s Codex copy is not byte-identical to the verified tree`, 75);
         }
       };
-      if (carrying) await verifyIdentity();
+      if (checkIdentity) await verifyIdentity();
       if (!hooks.length) return { hooks };
       const again = await listNow();
       const snapshot = new Map(hooks.map((hook) => [hook.key, hook.currentHash]));
       if (again.length !== hooks.length || again.some((hook) => snapshot.get(hook.key) !== hook.currentHash)) {
         fail(`automatic approval refuses: ${pluginId}'s hooks changed under the trust check`, 75);
       }
-      if (carrying) await verifyIdentity();
+      if (checkIdentity) await verifyIdentity();
       // A sub-second window remains between this last check and the write;
       // closing it would need a lock on Codex itself, which no Codex API offers.
       await server.request("config/batchWrite", {

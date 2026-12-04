@@ -96,7 +96,7 @@ fleet_run_verdict_held() {
 
 fleet_run_sep=$(printf '\037')
 
-fleet_run_item_plan() {
+fleet_run_item_plan() (
   # fleet_run_item_plan STORE HOST FOLD VERDICTS SIGHOLDS -> one line per
   # verdict line:
   #   VERDICT US ITEM US DIGEST US VALUE US APPLIED-DIGEST US REVIEW-HELD US
@@ -114,11 +114,12 @@ fleet_run_item_plan() {
   #                   exit }'`, as of now (the loop re-reads once it adds one)
   # Any batch read that fails falls back to those very calls for every item.
   plan_tmp=$(mktemp -d "${TMPDIR:-/tmp}/roundhouse-plan.XXXXXX") || return 1
-  awk 'NF { print $2 "\t" (NF > 2 ? $3 : "") "\t" $1 }' "$4" >"$plan_tmp/items"
+  trap 'rm -rf "$plan_tmp"' EXIT
+  awk 'NF { print $2 "\t" (NF > 2 ? $3 : "") "\t" $1 }' "$4" >"$plan_tmp/items" || return $?
   # The hold lookup's own awk, over the whole file at once: the FIRST line
   # naming an item wins, rebuilt by `$1 = ""` exactly as the lookup prints it.
   awk -v us="$fleet_run_sep" '!($1 in seen) { seen[$1] = 1; k = $1; $1 = ""; print k us $0 }' \
-    "$5" >"$plan_tmp/sigholds" 2>/dev/null || : >"$plan_tmp/sigholds"
+    "$5" >"$plan_tmp/sigholds" 2>/dev/null || : >"$plan_tmp/sigholds" || return $?
   plan_ok=true
   # Values: fleet_item_value's split and `// empty`, once over the fold.
   printf '%s\n' "$3" | jq -r --rawfile items "$plan_tmp/items" \
@@ -140,14 +141,14 @@ fleet_run_item_plan() {
   # Every verdict file the plan's items have, read in one yq. A missing file
   # is no record; an unreadable one is not a hold, exactly as the per-item read
   # answered, so a failed batch falls back rather than guessing which file.
-  : >"$plan_tmp/verdict-files"
+  : >"$plan_tmp/verdict-files" || return $?
   # fleet_run_verdict_path's answer, with the state directory resolved once.
   plan_vdir=$(fleet_run_state_dir)/verdicts
   while IFS='	' read -r plan_item plan_digest plan_verdict; do
     [ ! -f "$plan_vdir/$plan_item.yaml" ] ||
-      printf '%s\t%s\n' "$plan_vdir/$plan_item.yaml" "$plan_item" >>"$plan_tmp/verdict-files"
-  done <"$plan_tmp/items"
-  : >"$plan_tmp/holds"
+      printf '%s\t%s\n' "$plan_vdir/$plan_item.yaml" "$plan_item" >>"$plan_tmp/verdict-files" || return $?
+  done <"$plan_tmp/items" || return $?
+  : >"$plan_tmp/holds" || return $?
   if [ "$plan_ok" = true ] && [ -s "$plan_tmp/verdict-files" ]; then
     # xargs execs yq, bypassing the function: see select_mikefarah_yq.
     cut -f1 "$plan_tmp/verdict-files" | tr '\n' '\0' |
@@ -159,7 +160,7 @@ fleet_run_item_plan() {
   fi
   # This host's own journal, every day file in the order the revert check
   # reads it, as `<item>\t<outcome> <digest>` — one yq per day, not per item.
-  : >"$plan_tmp/outcomes"
+  : >"$plan_tmp/outcomes" || return $?
   if [ "$plan_ok" = true ] && [ -d "$1/journal/$2" ]; then
     if [ -z "$(find "$1/journal/$2" -mindepth 2 -type f -name '*.yaml' 2>/dev/null |
       head -1)" ] && [ -z "$(find "$1/journal/$2" -maxdepth 1 -type f -name '.*.yaml' \
@@ -177,7 +178,7 @@ fleet_run_item_plan() {
           yq -r '.[] | select((.item | tag) == "!!str") |
             .item + "\t" + ((.outcome // "-") + " " + (.digest // "-"))' \
             "$plan_day" 2>/dev/null || true
-        done >"$plan_tmp/outcomes"
+        done >"$plan_tmp/outcomes" || return $?
     fi
   fi
   if [ "$plan_ok" = true ]; then
@@ -223,11 +224,10 @@ fleet_run_item_plan() {
         fleet_run_state |
         if type == "string" and (explode | all(. >= 32)) then . else tojson end' 2>/dev/null) ||
         plan_state=
-      printf '%s\n' "$plan_verdict$fleet_run_sep${plan_item:-}$fleet_run_sep${plan_digest:-}$fleet_run_sep$plan_value$fleet_run_sep$(fleet_applied_digest "$1" "$2" "${plan_item:-}")$fleet_run_sep$plan_rh$fleet_run_sep$plan_rv$fleet_run_sep$plan_state$fleet_run_sep$(awk -v item="${plan_item:-}" '$1 == item { $1 = ""; print; exit }' "$5")"
+      printf '%s\n' "$plan_verdict$fleet_run_sep${plan_item:-}$fleet_run_sep${plan_digest:-}$fleet_run_sep$plan_value$fleet_run_sep$(fleet_applied_digest "$1" "$2" "${plan_item:-}")$fleet_run_sep$plan_rh$fleet_run_sep$plan_rv$fleet_run_sep$plan_state$fleet_run_sep$(awk -v item="${plan_item:-}" '$1 == item { $1 = ""; print; exit }' "$5")" || return $?
     done <"$4"
   fi
-  rm -rf "$plan_tmp"
-}
+)
 
 fleet_run_records_batch() {
   # fleet_run_records_batch < `PATH US JSON` lines — the files fleet_record_write
@@ -1811,8 +1811,24 @@ fleet_run_codex_hooks_owed_path() {
   printf '%s/codex-hooks-owed/%s\n' "$(fleet_run_state_dir)" "$(printf '%s' "$1" | tr '/' '_')"
 }
 
+fleet_run_codex_hooks_prune() {
+  # Only enabled plugins in the current plan can owe hook approval.
+  local owed_dir owed enabled item
+  owed_dir=$(fleet_run_state_dir)/codex-hooks-owed || return $?
+  [ ! -L "$owed_dir" ] && [ -d "$owed_dir" ] || return 0
+  enabled=$(awk -F "$fleet_run_sep" '$2 ~ /^plugins[.]/ && $8 == "enabled" { print $2 }' "$1") || return $?
+  for owed in "$owed_dir"/plugins.*; do
+    [ -f "$owed" ] || continue
+    item=${owed##*/}
+    if [[ $item != *$'\n'* && $'\n'$enabled$'\n' == *$'\n'"$item"$'\n'* ]]; then
+      continue
+    fi
+    rm -f -- "$owed" || return $?
+  done
+}
+
 fleet_run_codex_hooks_retry() {
-  # fleet_run_codex_hooks_retry ITEM VALUE — ITEM's Claude plugin is applied and
+  # fleet_run_codex_hooks_retry ITEM STATE ID — ITEM's Claude plugin is applied and
   # unchanged, so the run skips it; if its Codex hooks are still owed (a
   # refusal fleet_run_codex_hooks_scoped recorded), ask Codex again,
   # read-only until it finds work, exactly as a steady-state apply does.
@@ -1824,21 +1840,21 @@ fleet_run_codex_hooks_retry() {
   # Codex copy that never settles does not turn every fast pass into a full one.
   fleet_run_cxr=$(fleet_run_codex_hooks_owed_path "$1")
   [ -f "$fleet_run_cxr" ] || return 0
-  read -r fleet_run_cxr_id fleet_run_cxr_sha <"$fleet_run_cxr" || return 0
-  case $fleet_run_cxr_id in *@*) ;; *) rm -f "$fleet_run_cxr"; return 0 ;; esac
-  # Only for an item that is still desired enabled (VALUE, as the plan has
-  # it now) and is enabled in Claude: approval follows the enabled item,
-  # never a disabled or removed one, whatever Codex's own copy says.
-  fleet_run_cxr_want=$(fleet_run_state_of "${2:-}" 2>/dev/null) || fleet_run_cxr_want=
+  if ! read -r fleet_run_cxr_id fleet_run_cxr_sha <"$fleet_run_cxr" ||
+    [ "$2" != enabled ] || [ "$fleet_run_cxr_id" != "$3" ]; then
+    rm -f "$fleet_run_cxr"
+    return 0
+  fi
+  case $fleet_run_cxr_id in *@?*) ;; *) rm -f "$fleet_run_cxr"; return 0 ;; esac
   fleet_run_cxr_enabled=$(fleet_run_plugin_enabled "$fleet_run_cxr_id" 2>/dev/null) ||
     fleet_run_cxr_enabled=unknown
-  if [ "$fleet_run_cxr_want" != enabled ] || [ "$fleet_run_cxr_enabled" != true ]; then
-    [ "$fleet_run_cxr_enabled" = unknown ] || { rm -f "$fleet_run_cxr"; return 0; }
-    [ "$fleet_run_cxr_want" = enabled ] || { rm -f "$fleet_run_cxr"; return 0; }
-    return 1
-  fi
+  case $fleet_run_cxr_enabled in
+    true) ;;
+    unknown) return 1 ;;
+    *) rm -f "$fleet_run_cxr"; return 0 ;;
+  esac
   fleet_run_cxr_status=0
-  fleet_run_codex_hooks_settled "$fleet_run_cxr_id" "${fleet_run_cxr_sha:-}" ||
+  fleet_run_codex_hooks_settled "$fleet_run_cxr_id" "${fleet_run_cxr_sha:-}" "$1" ||
     fleet_run_cxr_status=$?
   case $fleet_run_cxr_status in
     0) rm -f "$fleet_run_cxr" ;;
@@ -1872,8 +1888,6 @@ fleet_run_approve_plugin_hooks() {
   command -v codex >/dev/null 2>&1 || return 0
   fleet_run_codex_sync_ready "$1" || return $?
   # A failed listing is transient (74): kept, so the next fast pass retries.
-  fleet_run_codex_plugin_state=$(fleet_run_codex_record_state "$1" '') || return $?
-  [ "$fleet_run_codex_plugin_state" != absent ] || return 0
   # Codex's registration is the operator's, not the item's: a Codex copy
   # someone DISABLED runs no hooks, so there is nothing to approve, and it is
   # never reinstalled (`codex plugin add` would re-enable it).
@@ -1894,22 +1908,15 @@ fleet_run_approve_plugin_hooks() {
   # copy from another source sharing the ID, or one Codex has not synced to
   # the expected SHA yet, holds with its reason, and the next pass retries.
   if [ "${3:-}" = refresh ]; then
-    fleet_run_codex_source_ok "$1" || {
+    fleet_run_codex_source_ok "$1" "$fleet_run_codex_rec" || {
       printf "roundhouse: automatic hook approval for %s refused: Codex's copy is not from the source Claude's catalog names\n" "$1" >&2
       return 75
     }
   fi
   fleet_run_codex_plugin_state=$(fleet_run_codex_record_state "$1" \
-    "$fleet_run_expected_sha") || return 75
+    "$fleet_run_expected_sha" "$fleet_run_codex_rec") || return 75
   case $fleet_run_codex_plugin_state in
-    match) ;;
-    local)
-      fleet_run_codex_bytes_verified "$1" "$fleet_run_expected_sha" || {
-        printf 'roundhouse: automatic hook approval for %s refused: %s\n' \
-          "$1" "$fleet_run_bytes_reason" >&2
-        return 75
-      }
-      ;;
+    match | unversioned) ;;
     *)
       printf 'roundhouse: automatic hook approval for %s refused: Codex has not synced to %s yet; the next pass retries\n' \
         "$1" "${fleet_run_expected_sha:-the expected bytes}" >&2
@@ -1928,13 +1935,19 @@ fleet_run_approve_plugin_hooks() {
   fleet_run_hook_tree=
   fleet_run_hook_codex_tree=
   fleet_run_hook_source_path=
+  fleet_run_hook_git_source=
   fleet_run_bytes_reason=
   if [ -n "$fleet_run_expected_sha" ] &&
-    fleet_run_codex_bytes_verified "$1" "$fleet_run_expected_sha"; then
+    fleet_run_codex_bytes_verified "$1" "$fleet_run_expected_sha" "$fleet_run_codex_rec"; then
     fleet_run_hook_sha=$fleet_run_expected_sha
     fleet_run_hook_tree=$fleet_run_bv_claude_path
     fleet_run_hook_codex_tree=$fleet_run_bv_codex_path
     fleet_run_hook_source_path=$fleet_run_bv_local_path
+    fleet_run_hook_git_source=$fleet_run_bv_git_source
+  elif [ "$fleet_run_codex_plugin_state" = unversioned ]; then
+    printf 'roundhouse: automatic hook approval for %s refused: %s\n' \
+      "$1" "$fleet_run_bytes_reason" >&2
+    return 75
   fi
   fleet_run_cli_invalidate
   # The helper exits 75 for a refusal (a never-trusted or locally modified
@@ -1950,6 +1963,7 @@ fleet_run_approve_plugin_hooks() {
     ROUNDHOUSE_VERIFIED_TREE=$fleet_run_hook_tree \
     ROUNDHOUSE_CODEX_TREE=$fleet_run_hook_codex_tree \
     ROUNDHOUSE_CODEX_SOURCE_PATH=$fleet_run_hook_source_path \
+    ROUNDHOUSE_CODEX_GIT_SOURCE=$fleet_run_hook_git_source \
     "$fleet_run_hooks_node" "$script_dir/codex-plugin-hooks.mjs" approve "$1" \
     >/dev/null || fleet_run_hooks_status=$?
   [ "$fleet_run_hooks_status" -ne 0 ] || return 0
@@ -1961,37 +1975,44 @@ fleet_run_approve_plugin_hooks() {
 }
 
 fleet_run_codex_bytes_verified() {
-  # fleet_run_codex_bytes_verified ID SHA — exit 0 when Codex's installed
+  # fleet_run_codex_bytes_verified ID SHA [RECORD] — exit 0 when Codex's installed
   # copy of ID is byte-identical to Claude's verified install at SHA: the
-  # Codex record comes from the intended source (fleet_run_codex_source_ok)
-  # at SHA, Claude's user-scoped install is at SHA, and the two installed
-  # trees hash the same under fleet_run_tree_digest (the same digest and
+  # Codex record names the intended source (fleet_run_codex_source_ok) with
+  # the expected SHA or no SHA, Claude's user-scoped install is at SHA, and
+  # the two trees hash the same under fleet_run_tree_digest (the same digest and
   # exclusions the relative-source identity uses). Otherwise 1, with the
   # cause in `fleet_run_bytes_reason`.
   fleet_run_bytes_reason=
-  fleet_run_codex_source_ok "$1" || {
-    fleet_run_bytes_reason="Codex's copy is not from the source Claude's catalog names"
-    return 1
-  }
-  fleet_run_bv_record=$(fleet_run_codex_record "$1") || {
+  fleet_run_bv_record=${3:-}
+  [ -n "$fleet_run_bv_record" ] || fleet_run_bv_record=$(fleet_run_codex_record "$1") || {
     fleet_run_bytes_reason='the Codex plugin list is unreadable'
     return 1
   }
+  fleet_run_codex_source_ok "$1" "$fleet_run_bv_record" || {
+    fleet_run_bytes_reason="Codex's copy is not from the source Claude's catalog names"
+    return 1
+  }
   fleet_run_bv_fields=$(printf '%s\n' "$fleet_run_bv_record" | jq -r '
-    [(.source.sha // ""), (.marketplaceName // ""), (.name // ""), (.version // ""),
+    [(.source.sha | if . == null then "" else . end), (.marketplaceName // ""), (.name // ""), (.version // ""),
       (.source.source // ""), (.source.path // "")] |
     map(tostring) | join("\u001f")') || fleet_run_bv_fields=
   IFS=$fleet_run_sep read -r fleet_run_bv_sha fleet_run_bv_market fleet_run_bv_name \
     fleet_run_bv_version fleet_run_bv_kind fleet_run_bv_srcpath <<EOF
 $fleet_run_bv_fields
 EOF
-  # A git-sourced record carries the SHA it was installed at. A local
-  # (in-marketplace) one carries none: its path inside the verified
-  # marketplace root was proven above (fleet_run_codex_source_ok), and the
-  # byte comparison below is its identity.
+  # Pass the exact source of a SHA-less record to the helper so it can
+  # re-check the same source alongside the installed bytes.
   fleet_run_bv_local_path=
+  fleet_run_bv_git_source=
   if [ "$fleet_run_bv_kind" = local ] && [ -z "$fleet_run_bv_sha" ]; then
     fleet_run_bv_local_path=$fleet_run_bv_srcpath
+  elif [ "$fleet_run_bv_kind" = git ] && [ -z "$fleet_run_bv_sha" ]; then
+    fleet_run_bv_git_source=$(printf '%s\n' "$fleet_run_bv_record" | jq -ec '
+      .source | select(.path == null or (.path | type == "string" and
+        (test("^/|\\\\|(^|/)\\.\\.(/|$)") | not))) | [.url, .path]') || {
+      fleet_run_bytes_reason="Codex's record has an unsafe git source path"
+      return 1
+    }
   elif [ "$fleet_run_bv_sha" != "$2" ]; then
     fleet_run_bytes_reason="Codex's copy is at ${fleet_run_bv_sha:-no SHA}, not $2"
     return 1
@@ -2005,7 +2026,7 @@ EOF
     return 1
   }
   for fleet_run_bv_part in "$fleet_run_bv_market" "$fleet_run_bv_name" "$fleet_run_bv_version"; do
-    case $fleet_run_bv_part in '' | . | .. | */*) fleet_run_bytes_reason="Codex's record names no installed copy"; return 1 ;; esac
+    case $fleet_run_bv_part in '' | . | .. | */* | *\\*) fleet_run_bytes_reason="Codex's record names no installed copy"; return 1 ;; esac
   done
   fleet_run_bv_codex_path="${CODEX_HOME:-$HOME/.codex}/plugins/cache/$fleet_run_bv_market/$fleet_run_bv_name/$fleet_run_bv_version"
   [ -d "$fleet_run_bv_codex_path" ] || {
@@ -2027,9 +2048,9 @@ EOF
 }
 
 fleet_run_codex_hooks_settled() {
-  # fleet_run_codex_hooks_settled ID SHA — exit 0 when Codex's copy of an
+  # fleet_run_codex_hooks_settled ID SHA [ITEM] — exit 0 when Codex's copy of an
   # enabled fleet plugin needs nothing: Codex does not have it (or has it
-  # disabled), or its copy is at SHA with every hook trusted. Read-only until
+  # disabled), or its hooks are already trusted. Read-only until
   # it finds work: a `modified` hook retries the byte-verified approval; a
   # copy not at SHA, or a hook never trusted (which needs the operator), holds
   # (75) with its reason, so the next pass asks again.
@@ -2038,11 +2059,30 @@ fleet_run_codex_hooks_settled() {
   fleet_run_codex_sync_ready "$1" || return $?
   fleet_run_hs_record=$(fleet_run_codex_record "$1") || return $?
   [ "$(printf '%s\n' "$fleet_run_hs_record" | jq -r '.enabled == true')" = true ] || return 0
+  if [ -n "${2:-}" ] && [ -n "${fleet_run_apply_ctx:-}" ]; then
+    fleet_run_hs_record=$(fleet_run_apply_ctx= fleet_run_codex_record "$1") || return $?
+    [ "$(printf '%s\n' "$fleet_run_hs_record" | jq -r '.enabled == true')" = true ] || return 0
+  fi
+  fleet_run_hs_node=$(fleet_node_path) || return 75
+  fleet_run_hs_status=$(bounded_query "$fleet_run_hs_node" "$script_dir/codex-plugin-hooks.mjs" \
+    status "$1" 2>/dev/null </dev/null) || return 74
+  fleet_run_hs_counts=$(printf '%s\n' "$fleet_run_hs_status" |
+    jq -er 'def count: numbers | select(. >= 0 and . == floor);
+      "\(.modified | count) \(.untrusted | count)"' 2>/dev/null) || return 75
+  if [ "$fleet_run_hs_counts" = '0 0' ] && [ -n "${2:-}" ]; then
+    # Status starts Codex, which can sync and replace the active copy.
+    fleet_run_hs_active=$(fleet_run_apply_ctx= fleet_run_codex_record "$1") || return $?
+    jq -en --argjson before "$fleet_run_hs_record" --argjson after "$fleet_run_hs_active" '
+      def identity: {enabled, name, marketplaceName, source, version};
+      ($before | identity) == ($after | identity)' >/dev/null || {
+      printf 'roundhouse: Codex hooks for %s could not be confirmed: the active copy changed during status\n' "$1" >&2
+      return 75
+    }
+  fi
   if [ -n "${2:-}" ] && [ "$(printf '%s\n' "$fleet_run_hs_record" | jq -r '.source.sha // ""')" != "$2" ]; then
-    # A local (in-marketplace) record has no SHA: it is synced when it is
-    # from the verified source and byte-identical to Claude's install.
-    if [ "$(fleet_run_codex_record_state "$1" "$2")" = local ]; then
-      fleet_run_codex_bytes_verified "$1" "$2" || {
+    # A record without a SHA is synced when the verified source and bytes match.
+    if [ "$(fleet_run_codex_record_state "$1" "$2" "$fleet_run_hs_record")" = unversioned ]; then
+      fleet_run_codex_bytes_verified "$1" "$2" "$fleet_run_hs_record" || {
         printf 'roundhouse: Codex hooks for %s are not approved: %s; the next pass retries\n' \
           "$1" "$fleet_run_bytes_reason" >&2
         return 75
@@ -2052,14 +2092,14 @@ fleet_run_codex_hooks_settled() {
         "$1" "$2" >&2
       return 75
     fi
+  elif [ "$fleet_run_hs_counts" = '0 0' ] && [ -n "${2:-}" ]; then
+    fleet_run_codex_source_ok "$1" "$fleet_run_hs_record" || {
+      printf "roundhouse: Codex hooks for %s could not be confirmed: Codex's copy is not from the source Claude's catalog names\n" "$1" >&2
+      return 75
+    }
   fi
-  fleet_run_hs_node=$(fleet_node_path) || return 75
-  fleet_run_hs_status=$(bounded_query "$fleet_run_hs_node" "$script_dir/codex-plugin-hooks.mjs" \
-    status "$1" 2>/dev/null </dev/null) || return 74
-  fleet_run_hs_counts=$(printf '%s\n' "$fleet_run_hs_status" |
-    jq -er '"\(.modified | numbers) \(.untrusted | numbers)"' 2>/dev/null) || return 75
   case $fleet_run_hs_counts in
-    '0 0') return 0 ;;
+    '0 0') [ -z "${3:-}" ] || rm -f "$(fleet_run_codex_hooks_owed_path "$3")" ;;
     *' 0') fleet_run_approve_plugin_hooks "$1" "${2:-}" refresh ;;
     *)
       printf 'roundhouse: Codex hooks for %s are not approved: a hook was never trusted; approve it explicitly (approve-codex-plugin-hooks)\n' \
@@ -2100,7 +2140,7 @@ fleet_run_codex_record() {
 }
 
 fleet_run_codex_source_ok() {
-  # fleet_run_codex_source_ok ID — exit 0 when Codex's installed copy of ID
+  # fleet_run_codex_source_ok ID [RECORD] — exit 0 when Codex's installed copy of ID
   # comes from the plugin source Claude's catalog names (any revision of it),
   # 75 otherwise or when that cannot be shown. Two catalog shapes:
   #   - a source with a repository (`git`/`git-subdir`/`url`/`github`): the
@@ -2110,7 +2150,9 @@ fleet_run_codex_source_ok() {
   #     belongs to is registered from the same repository Claude's is, and
   #     the record's local path is that relative path under its root.
   fleet_run_cso_catalog=$(fleet_run_plugin_catalog_proven "$1") || return 75
-  fleet_run_cso_record=$(fleet_run_codex_record "$1") || return 75
+  fleet_run_cso_record=${2:-}
+  [ -n "$fleet_run_cso_record" ] ||
+    fleet_run_cso_record=$(fleet_run_codex_record "$1") || return 75
   fleet_run_cso_srcid='
     def repo: sub("/+$"; "") |
       if test("^(https://|ssh://git@|git@)github[.]com[:/]") then
@@ -2174,25 +2216,17 @@ fleet_run_codex_source_ok() {
 }
 
 fleet_run_codex_record_state() {
-  # fleet_run_codex_record_state ID EXPECTED-SHA -> `absent` when Codex has no
-  # installed record for ID, else `match` or `mismatch` against EXPECTED-SHA
-  # (an empty one matches any record). Exit 75 when the list cannot be read.
-  fleet_run_codex_plugins=$(fleet_run_codex_list "$1") || return 74
-  printf '%s\n' "$fleet_run_codex_plugins" | jq -e -r \
-    --arg id "$1" --arg expected_sha "$2" '
-    def records:
-      if type == "array" then .
-      elif type == "object" and (.installed | type == "array") then .installed
-      else error("invalid plugin list")
-      end;
-    [records[] | select((.pluginId // .id) == $id and (.installed != false))] as $matches |
-      if ($matches | length) == 0 then "absent"
-      elif $expected_sha == "" or any($matches[]; .source.sha == $expected_sha)
-      then "match"
-      # An in-marketplace plugin: Codex records `source: local` with no SHA,
-      # so its identity is its path and bytes (fleet_run_codex_bytes_verified).
-      elif any($matches[]; .source.source == "local" and (.source.sha // "") == "")
-      then "local"
+  # fleet_run_codex_record_state ID EXPECTED-SHA [RECORD] -> `absent` when Codex has no
+  # installed record for ID, else `match`, `unversioned` or `mismatch` against
+  # EXPECTED-SHA (an empty one matches any record). Exit 75 on invalid JSON.
+  fleet_run_crs_record=${3:-}
+  [ -n "$fleet_run_crs_record" ] ||
+    fleet_run_crs_record=$(fleet_run_codex_record "$1") || return $?
+  printf '%s\n' "$fleet_run_crs_record" | jq -er --arg expected_sha "$2" '
+      if . == {} then "absent"
+      elif $expected_sha == "" or .source.sha == $expected_sha then "match"
+      elif (.source.source == "local" or .source.source == "git") and
+        (.source.sha == null or .source.sha == "") then "unversioned"
       else "mismatch"
       end
   ' 2>/dev/null || return 75
@@ -2711,6 +2745,8 @@ EOF
           "$fleet_run_install_cask" "$fleet_run_install_version"
       ;;
     plugins)
+      [ "$fleet_run_item_state" = enabled ] ||
+        rm -f "$(fleet_run_codex_hooks_owed_path "$4")"
       # A TOMBSTONE converges by uninstalling, and is SATISFIED where the
       # plugin is not installed — asked before the harness check, because a
       # host with no `claude` has no plugin to remove either.
@@ -2870,9 +2906,6 @@ EOF
         fi
       else
         fleet_run_want_enabled=false
-        # A disabled item owes Codex no hook approval: drop any debt an
-        # enabled one left (fleet_run_codex_hooks_scoped).
-        rm -f "$(fleet_run_codex_hooks_owed_path "$4")"
         if [ "$fleet_run_plugin_mutated" = true ] ||
           [ "$fleet_run_before_enabled" != false ]; then
           fleet_run_cli_invalidate
@@ -2902,7 +2935,7 @@ EOF
       if [ "$fleet_run_want_enabled" = true ] && [ "$fleet_run_actual_enabled" = true ] &&
         [ "$fleet_run_plugin_mutated" != true ] && [ "$fleet_run_enable_attempted" != true ]; then
         fleet_run_cxs=0
-        fleet_run_codex_hooks_settled "$fleet_run_id" "${fleet_run_resolved_sha:-}" ||
+        fleet_run_codex_hooks_settled "$fleet_run_id" "${fleet_run_resolved_sha:-}" "$4" ||
           fleet_run_cxs=$?
         fleet_run_codex_hooks_scoped "$fleet_run_id" "$fleet_run_cxs" \
           "${fleet_run_resolved_sha:-}" || return $?
@@ -3810,7 +3843,10 @@ $(fleet_vcs_trailers "$run_host" scheduled/agent \
   # once for the whole verdict list (fleet_run_item_plan), and every write
   # queued and landed once per file after the loop (fleet_run_batch_*).
   fleet_run_item_plan "$run_store" "$run_host" "$run_desired" "$run_tmp/verdicts" \
-    "$run_tmp/sigholds" >"$run_tmp/plan"
+    "$run_tmp/sigholds" >"$run_tmp/plan" || return $?
+  if [ "$run_state" != conflicted ]; then
+    fleet_run_codex_hooks_prune "$run_tmp/plan"
+  fi
   # The host's managers, the canary verdicts and the package snapshot do not
   # change while the loop runs, so they are asked once rather than per item.
   run_managers=$(fleet_run_package_managers "$run_fold" "$run_host")
@@ -3969,7 +4005,8 @@ $(fleet_vcs_trailers "$run_host" scheduled/agent \
       # Applied and unchanged; a Codex hook approval it still owes is asked
       # for again here (fleet_run_codex_hooks_scoped).
       [ "$run_category" != plugins ] ||
-        fleet_run_codex_hooks_retry "$run_item" "$run_value" || run_retry_owed=true
+        fleet_run_codex_hooks_retry "$run_item" "$run_state" \
+          "${run_item#plugins.}@${fleet_run_identity_market:-}" || run_retry_owed=true
       continue
     fi
 
