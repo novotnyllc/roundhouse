@@ -260,7 +260,8 @@ JSON
     # Its SSH alias differs from both config names, and the stub refuses any
     # other destination for the rest of the test.
     jq '.machines["mac-studio"] |= (.platform = "wsl" | .ssh_alias = "wsl-station") |
-        .machines["native-win"] = {platform:"windows", wsl_interop_via:"mac-studio", groups:["durable"]} |
+        .machines["native-win"] = {platform:"windows", transport:"codex-remote-control",
+          codex_host:"fixture-windows", wsl_interop_via:"mac-studio", groups:["durable"]} |
         .machines["invalid-win"] = {platform:"windows", wsl_interop_via:"hub"}' \
       "$ROUNDHOUSE_CONFIG" >"$reenroll_root/operated.json"
     export ROUNDHOUSE_CONFIG="$reenroll_root/operated.json"
@@ -305,5 +306,41 @@ JSON
       fail "operated enrollment changed the sibling's identity, key, trust root, or store"
     [ ! -e "$operated_root/store/applied/native-win.yaml" ] ||
       fail "operated enrollment collected evidence through the sibling's SSH session"
+
+    # A failed native observation can publish a hold, signed by the Windows
+    # member itself. The fixture drive is missing, so WSL must supply no evidence.
+    jj -R "$hub_store" new main >/dev/null
+    yq -i '.plugins.widget = {"state":"enabled","marketplace":"fixture-market"}' \
+      "$hub_store/hosts/native-win.yaml"
+    operated_desired=$(fleet_enroll_commit "$hub_store" hub 'set Windows fixture item')
+    fleet_vcs_publish "$hub_store" "$operated_desired"
+    jq 'del(.machines["invalid-win"])' "$ROUNDHOUSE_CONFIG" >"$reenroll_root/operated-run.json"
+    chmod 600 "$reenroll_root/operated-run.json"
+    (
+      export HOME="$node_home" XDG_CONFIG_HOME="$node_home/.config"
+      export ROUNDHOUSE_CONFIG="$reenroll_root/operated-run.json"
+      export ROUNDHOUSE_FLEET_STORE="$operated_root/store" ROUNDHOUSE_FLEET_SIGNING_KEY="$operated_key"
+      export ROUNDHOUSE_INTEROP_ROOT="$reenroll_root/missing-drive"
+      "$cli" fleet-verify-remote >/dev/null
+      "$cli" fleet-run --fast
+    ) >"$reenroll_root/operated-run.log" 2>&1 || {
+      cat "$reenroll_root/operated-run.log" >&2
+      fail "operated enrollment could not complete its first fleet-run"
+    }
+    grep -Fq 'WSL interop drive root is unavailable' "$reenroll_root/operated-run.log" &&
+      grep -Fq 'native Windows observation is unknown' "$reenroll_root/operated-run.log" &&
+      [ ! -e "$operated_root/store/applied/native-win.yaml" ] ||
+      fail "failed native interop did not leave all Windows observations unknown"
+    grep -rq 'outcome: held' "$operated_root/store/journal/native-win" ||
+      fail "operated instance recorded no held outcome in its own journal"
+    journal_commit=$("$REAL_GIT" -C "$hub_remote" log -1 --format=%H main -- journal/native-win/)
+    journal_principal=native-win@fleet.example.invalid
+    printf '%s %s\n' "$journal_principal" "$(fleet_signer_entry "$operated_key.pub")" \
+      >"$reenroll_root/operated-allowed-signers"
+    [ -n "$journal_commit" ] &&
+      [ "$("$REAL_GIT" -C "$hub_remote" show -s --format=%ce "$journal_commit")" = "$journal_principal" ] &&
+      "$REAL_GIT" -C "$hub_remote" -c gpg.ssh.allowedSignersFile="$reenroll_root/operated-allowed-signers" \
+        verify-commit "$journal_commit" >/dev/null 2>&1 ||
+      fail "published operated journal was not signed by the Windows principal and second key"
   )
 fi

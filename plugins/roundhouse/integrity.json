@@ -90,7 +90,7 @@
     },
     {
       "path": "scripts/interop-windows.ps1",
-      "sha256": "7049c103a64c5ca9baf944a54a4ed619bae57a1bac78c5b96e022949fe63d0a1"
+      "sha256": "2e5da7b154f1d060e4ecf6a6c37fe606cc8a276aca396e23c974b6e58bb3dbc8"
     },
     {
       "path": "scripts/launcher-install",
@@ -154,7 +154,7 @@
     },
     {
       "path": "scripts/lib/fleet-run.sh",
-      "sha256": "52a4d724aa725b93577592538c54b494be97b909020cca5e5b85d73453d407f0"
+      "sha256": "d21b08385745115ed56ca3b28fb813122a30c3204ed7958a47fd17eab2e1c9dd"
     },
     {
       "path": "scripts/lib/fleet-schedule-plan.sh",
@@ -174,7 +174,7 @@
     },
     {
       "path": "scripts/lib/fleet-trigger.sh",
-      "sha256": "7827daf52509b6c9a5e95fd441de0842ee73526dec602169bcd67bc6d89d9595"
+      "sha256": "5f2934b994621f5a6268761637d7e4e21bc2d328a32cc876d614b74444e1449e"
     },
     {
       "path": "scripts/lib/fleet-trust-migrate.sh",
@@ -198,11 +198,11 @@
     },
     {
       "path": "scripts/lib/interop.sh",
-      "sha256": "9e099e442765fd82284398780429b2fac2be8ead24f90154eb9a41423f20f773"
+      "sha256": "487f359093a33000856f643512fdad581a78e3f913af2582f7c0402fad5d1826"
     },
     {
       "path": "scripts/lib/inventory.sh",
-      "sha256": "b196f20e4263646a495a04afd75c1fb0c799fc9ca2bfbea4d0017770047733de"
+      "sha256": "4b30cff4bcdf6d46d93f80003498a925d9940e4a5aa39ac1e8c8c1466a304227"
     },
     {
       "path": "scripts/lib/lane.sh",
@@ -290,7 +290,7 @@
     },
     {
       "path": "scripts/roundhouse",
-      "sha256": "c64201954ba36ebc149181317d6a43653ae3c461376a5617c022be3427ce713d"
+      "sha256": "d0d35da5f2616f1c88dca75f78963f5740939ac4ef7be4ca7c66b672fbfe4d2a"
     },
     {
       "path": "scripts/roundhouse-trustd",

@@ -3089,7 +3089,7 @@ fleet_run_tombstone_items() {
 # --- §5/§10.4 the alert surface -----------------------------------------------
 
 fleet_run_alerts() {
-  # fleet_run_alerts STORE HOST FOLD LAYERDIR LEDGER — every detection predicate lane
+  # fleet_run_alerts STORE HOST FOLD LAYERDIR LEDGER [OPERATED] — detection lane
   # A landed, wired to the one writer. Each of these is a condition that would
   # otherwise converge something this reader does not understand.
   #
@@ -3125,7 +3125,6 @@ fleet_run_alerts() {
     printf '!hold %s\n' "unrecognised store directories: ${fleet_run_unknown% }"
   # Both collision checks scan the whole fold: every config file is CHECKED.
   fleet_alert_checked "$5" config-key-collision '*'
-  fleet_alert_checked "$5" chezmoi-coownership '*'
   fleet_config_key_collisions "$3" |
     while IFS=$(printf '\t') read -r fleet_run_file fleet_run_key; do
       [ -n "$fleet_run_file" ] || continue
@@ -3136,6 +3135,8 @@ fleet_run_alerts() {
       printf 'config_files.%s managed key %s collides with a never namespace\n' \
         "$fleet_run_file" "$fleet_run_key"
     done
+  [ "${6:-false}" != true ] || return 0
+  fleet_alert_checked "$5" chezmoi-coownership '*'
   fleet_config_coowned "$3" |
     while IFS=$(printf '\t') read -r fleet_run_file fleet_run_key; do
       [ -n "$fleet_run_file" ] || continue
@@ -3318,9 +3319,42 @@ fleet_run_reap_cask_temp() (
     -exec rmdir {} + >/dev/null 2>&1 || :
 )
 
+fleet_run_is_windows() {
+  [ "${fleet_instance_platform:-}" = windows ] ||
+    jq -e --arg host "$1" '.machines[$host].platform == "windows"' \
+      "$(config_path)" >/dev/null 2>&1
+}
+
+fleet_run_windows_children() {
+  local child_config child_names child_name child_status
+  child_config=$(config_path)
+  child_names=$(jq -r --arg operator "$run_host" '
+    .machines | to_entries[] |
+    select(.value.platform == "windows" and .value.wsl_interop_via == $operator) | .key
+    ' "$child_config" 2>/dev/null) || return 0
+  while IFS= read -r child_name; do
+    fleet_host_name_ok "$child_name" || continue
+    wsl_interop_alias "$child_config" "$child_name" >/dev/null || continue
+    child_status=0
+    (
+      fleet_operated_instance_env "$child_name"
+      [ "$(fleet_identity_get name)" = "$child_name" ] &&
+        [ "$(fleet_identity_get platform)" = windows ] &&
+        [ -f "$ROUNDHOUSE_FLEET_SIGNING_KEY" ] || {
+        printf 'roundhouse: operated Windows instance %s is not enrolled here\n' "$child_name" >&2
+        exit 65
+      }
+      exec "$script_dir/roundhouse" fleet-run "$@"
+    ) </dev/null || child_status=$?
+    [ "$child_status" -le "$run_status" ] || run_status=$child_status
+    [ "$child_status" -lt 128 ] || break
+  done <<EOF
+$child_names
+EOF
+}
+
 fleet_run_command() {
-  # `roundhouse fleet-run [--fast|--full]` — §6.1's two cadences. Fast is the
-  # propagation path; full is maintenance. Splitting them is what lets the
+  # Fast is the propagation path; full is maintenance. Splitting them lets the
   # propagation interval be short without running discovery, doctoring and
   # upstream fetches 72 times a day.
   #
@@ -3329,17 +3363,15 @@ fleet_run_command() {
   # process. In a `( … )` child the CLI process died on SIGTERM while the run
   # went on without anyone able to stop it.
   fleet_run_env
-  [ "$fleet_instance_platform" != windows ] || {
-    printf 'roundhouse: operated Windows fleet-run requires local Windows interop\n' >&2
-    exit 69
-  }
   require_jq
   require_yq
   run_mode=fast
+  run_cadence=
+  run_with_windows=false
   while [ $# -gt 0 ]; do
     case $1 in
-      --fast) run_mode=fast ;;
-      --full) run_mode=full ;;
+      --fast|--full) [ -z "$run_cadence" ] || usage; run_cadence=$1; run_mode=${1#--} ;;
+      --with-windows) [ "$run_with_windows" = false ] || usage; run_with_windows=true ;;
       *)
         printf 'roundhouse: unknown fleet-run option: %s\n' "$1" >&2
         exit 64
@@ -3350,6 +3382,12 @@ fleet_run_command() {
 
   run_store=$(fleet_store_path)
   run_host=$(fleet_host_name)
+  run_operated=false
+  if fleet_run_is_windows "$run_host"; then
+    fleet_instance_platform=windows
+    run_operated=true
+    [ "$run_with_windows" = false ] || usage
+  fi
   fleet_vcs_store_ready "$run_store" || exit $?
 
   # §10.6: one run per host. The stale threshold keys on the FULL cadence and
@@ -3379,7 +3417,7 @@ fleet_run_command() {
   trap '[ "$run_lock_held" != true ] || fleet_lock_release "$run_lock" "$run_lock_nonce" || :
     rm -rf "$run_tmp"' EXIT
   fleet_lock_signals_exit
-  fleet_schedule_rotate_logs >/dev/null 2>&1 || :
+  [ "$run_operated" = true ] || fleet_schedule_rotate_logs >/dev/null 2>&1 || :
   # §8.6: the abort button for a bad local apply, captured ONCE per run,
   # before its first pass and deliberately WITHOUT --ignore-working-copy (that
   # flag suppresses the colocated auto-import, so restoring to the newest
@@ -3389,6 +3427,14 @@ fleet_run_command() {
   run_op=$(fleet_vcs_op_id "$run_store")
   mkdir -p "$(fleet_run_state_dir)"
   printf '%s\n' "$run_op" >"$(fleet_run_state_dir)/starting-operation"
+
+  # The operated instance runs one pass without the WSL trigger loop.
+  if [ "$run_operated" = true ]; then
+    mkdir -p "$run_tmp/windows"
+    : >"$run_tmp/windows/alert-ledger"
+    errexit_capture run_status fleet_run_pass "$run_tmp/windows" "$run_mode"
+    exit "$run_status"
+  fi
 
   # §6.1: the pass, and its in-process re-runs while triggers land mid-pass.
   # Called plainly: each pass keeps errexit live (fleet_trigger_converge), and
@@ -3440,6 +3486,9 @@ fleet_run_command() {
     run_mode=fast
     printf 'roundhouse: a trigger arrived as this run released its lock; took it again and converging in-process\n'
   done
+  if [ "$run_with_windows" = true ]; then
+    fleet_run_windows_children ${run_cadence:+"$run_cadence"}
+  fi
   exit "$run_status"
 }
 
@@ -3453,6 +3502,7 @@ fleet_run_pass() {
   # body computes — is the pass's own. A subshell, so every `exit` below ends
   # THIS pass and hands its status back to the loop.
   errexit_require fleet_run_pass
+  local run_native_unknown=false
   run_tmp=$1
   run_mode=$2
   run_ledger="$run_tmp/alert-ledger"
@@ -3464,7 +3514,7 @@ fleet_run_pass() {
   # it. HERE, in the pass's own subshell, because the batch is: a trap in
   # fleet_run_command never saw it open. A signal exits 128+N, which runs it.
   trap '[ -z "${fleet_run_batch:-}" ] || fleet_run_batch_close "$run_store" "$run_host" || :
-    fleet_run_reap_cask_temp >/dev/null 2>&1 || :' EXIT
+    [ "$run_operated" = true ] || fleet_run_reap_cask_temp >/dev/null 2>&1 || :' EXIT
   fleet_lock_signals_exit
   # Captured BEFORE any fetch: what arrives is what §7.7 has to gate, and after
   # the fetch there is no other way to tell new from known. (The poll floor's
@@ -3474,12 +3524,12 @@ fleet_run_pass() {
   # §6.1: this host's own scheduled jobs. A disabled or missing job is ALERTED,
   # never re-enabled — only `fleet-schedule install`, run by a human, enables.
   # Before the floor, so the alert it writes is published by this very pass.
-  fleet_schedule_check "$run_store" "$run_host" || :
+  [ "$run_operated" = true ] || fleet_schedule_check "$run_store" "$run_host" || :
 
   # §6.1(a)/§6.4. One incremental fetch, a tree-id compare, exit — no fold, no
   # reconcile, no commit, no push. The convergence pass runs only when desired
   # state moved or a local condition says there is work.
-  if [ "$run_mode" = fast ] && fleet_run_poll_floor "$run_store"; then
+  if [ "$run_operated" = false ] && [ "$run_mode" = fast ] && fleet_run_poll_floor "$run_store"; then
     fleet_heartbeat_local "$(fleet_now)" || :
     printf 'roundhouse: desired state unchanged (%s); nothing to push, clean working copy — one incremental fetch, no convergence pass (§6.4)\n' \
       "$fleet_run_floor_note"
@@ -3691,7 +3741,7 @@ EOF
   fi
 
   fleet_run_alerts "$run_store" "$run_host" "$run_fold" "$run_layers" \
-    "$run_ledger" >"$run_tmp/detections"
+    "$run_ledger" "$run_operated" >"$run_tmp/detections"
   run_full_hold=$(awk '$1 == "!hold" { $1 = ""; sub(/^ /, ""); print; exit }' \
     "$run_tmp/detections")
   if [ -n "$run_full_hold" ]; then
@@ -3711,17 +3761,19 @@ EOF
   # destination directory is this run's to create: the render is pure and
   # writes through safe_output, which refuses a destination whose directory
   # does not exist.
-  mkdir -p "$HOME/.ssh/config.d"
-  chmod 700 "$HOME/.ssh" 2>/dev/null || :
-  run_ssh_failed=false
-  if fleet_ssh_config_render "$run_layers" "$HOME/.ssh/config.d/roundhouse" \
-    2>/dev/null; then
-    fleet_run_ssh_include || :
-  else
-    run_ssh_failed=true
+  if [ "$run_operated" = false ]; then
+    mkdir -p "$HOME/.ssh/config.d"
+    chmod 700 "$HOME/.ssh" 2>/dev/null || :
+    run_ssh_failed=false
+    if fleet_ssh_config_render "$run_layers" "$HOME/.ssh/config.d/roundhouse" \
+      2>/dev/null; then
+      fleet_run_ssh_include || :
+    else
+      run_ssh_failed=true
+    fi
+    fleet_alert_set "$run_store" "$run_host" ssh-render ssh-render "$run_ssh_failed" \
+      'a host field failed validation; no ssh config was rendered (§5)' || :
   fi
-  fleet_alert_set "$run_store" "$run_host" ssh-render ssh-render "$run_ssh_failed" \
-    'a host field failed validation; no ssh config was rendered (§5)' || :
 
   # --- §8.2b: the run's own agent resolves, in the same run ---
   run_resolved_items=
@@ -3744,11 +3796,6 @@ $(fleet_vcs_trailers "$run_host" scheduled/agent \
     fi
   fi
 
-  # --- §6 step 6: review -> verdict -> apply -> applied/ -> journal ---
-  # PER PASS, not per process: one marketplace repair per marketplace per pass
-  # (fleet_run_marketplace_repair), forgotten here so a later pass in the same
-  # process retries a repair an earlier pass could not make.
-  fleet_run_marketplace_repair_reset
   run_canary_group=$(fleet_policy_get "$run_fold" canary_group)
   run_wait=$(fleet_policy_get "$run_fold" canary_wait_hours)
   fleet_run_canary_hosts "$run_layers" "$run_canary_group" "$run_tmp/hosts" \
@@ -3760,6 +3807,17 @@ $(fleet_vcs_trailers "$run_host" scheduled/agent \
   # Any `applied` or `satisfied` record this pass — the evidence §10.1 reads,
   # and the one thing that always publishes a heartbeat with it (§6.3).
   run_applied_any=false
+  if [ "$run_operated" = true ]; then
+    fleet_run_windows_pass
+    fleet_run_finish
+    return
+  fi
+
+  # --- §6 step 6: review -> verdict -> apply -> applied/ -> journal ---
+  # PER PASS, not per process: one marketplace repair per marketplace per pass
+  # (fleet_run_marketplace_repair), forgotten here so a later pass in the same
+  # process retries a repair an earlier pass could not make.
+  fleet_run_marketplace_repair_reset
   # Set when an item waits on canary evidence; the poll floor will not exit
   # while one does, because that evidence arrives as records (§6.4).
   run_canary_waiting=false
@@ -4187,7 +4245,42 @@ $(fleet_vcs_trailers "$run_host" scheduled/agent \
     fleet_run_full_pass "$run_store" "$run_host" "$run_fold" "$run_defs" \
       "$run_layers" "$run_tmp"
   fi
+  fleet_run_finish
+}
 
+fleet_run_windows_pass() {
+  local native_status native_reason native_desired verdict item digest
+  errexit_capture native_status collect_inventory local --target "$run_host" \
+    --section agents --section packages --output "$run_tmp/windows-snapshot.jsonl" >/dev/null
+  : >"$run_tmp/windows-observed"
+  run_native_unknown=false
+  native_reason='Windows apply is unavailable'
+  if [ "$native_status" -ne 0 ]; then
+    run_native_unknown=true
+    native_reason='native Windows observation is unknown'
+    printf 'roundhouse: %s: %s (status %s)\n' "$run_host" "$native_reason" "$native_status" >&2
+  else
+    native_desired=$(fleet_seed_packages "$run_tmp/windows-snapshot.jsonl" all | fleet_seed_desired)
+    fleet_fold_item_values "$native_desired" | fleet_value_digests >"$run_tmp/windows-observed"
+  fi
+  fleet_run_batch_open "$run_tmp/batch"
+  while read -r verdict item digest; do
+    [ -n "$item" ] || continue
+    case $verdict:$item in
+      converge:policy.* | converge:definitions.*) continue ;;
+    esac
+    if [ "$verdict" = converge ] && [ "$run_native_unknown" = false ] &&
+      grep -Fqx -- "$item $digest" "$run_tmp/windows-observed"; then
+      continue
+    fi
+    printf '  hold  %s — %s\n' "$item" "$native_reason"
+    fleet_run_journal_queue "$run_store" "$run_host" "$item" "${digest:-held}" \
+      held "$run_now" windows || :
+  done <"$run_tmp/verdicts"
+  fleet_run_batch_close "$run_store" "$run_host"
+}
+
+fleet_run_finish() {
   # The end of the pass: every item-scoped CONDITION alert whose item this
   # pass checked and did not raise has ended (fleet_alert_sweep, over the
   # table's item-scoped kinds). An item the pass skipped keeps its alert.
@@ -4201,7 +4294,7 @@ $(fleet_vcs_trailers "$run_host" scheduled/agent \
   # every pass was a record commit per host per pass, which is what defeated
   # every peer's poll floor.
   run_alive_at=$(fleet_now)
-  fleet_heartbeat_local "$run_alive_at" || :
+  [ "${run_native_unknown:-false}" = true ] || fleet_heartbeat_local "$run_alive_at" || :
   # §6.3's other half: a peer with no published heartbeat inside
   # `liveness_alert_hours` is alerted on, from this store's journal alone.
   fleet_liveness_alerts "$run_store" "$run_host" "$run_tmp/hosts" \
@@ -4211,8 +4304,9 @@ $(fleet_vcs_trailers "$run_host" scheduled/agent \
       printf 'roundhouse: %s has published no heartbeat within liveness_alert_hours (stale-host alert)\n' \
         "$run_silent" >&2
     done || :
-  fleet_heartbeat_publish "$run_store" "$run_host" "$run_alive_at" "$run_fold" \
-    "$run_self_canary" "$run_applied_any" "$run_wait" || :
+  [ "${run_native_unknown:-false}" = true ] ||
+    fleet_heartbeat_publish "$run_store" "$run_host" "$run_alive_at" "$run_fold" \
+      "$run_self_canary" "$run_applied_any" "$run_wait" || :
 
   # §8.4: while a conflict is open the host is locally converging and
   # PUBLICATION-SILENT — the same state it is in when offline.
@@ -4250,7 +4344,7 @@ $(fleet_vcs_trailers "$run_host" scheduled/agent \
   #
   # The off-switch is a policy key like any other, and its absence reads as
   # "on" — an accelerator you cannot turn off is a dependency.
-  if fleet_vcs_desired_changed "$run_store" "$run_pre_origin" \
+  if [ "$run_operated" = false ] && fleet_vcs_desired_changed "$run_store" "$run_pre_origin" \
     "$(fleet_vcs_heads_local "$run_store" | head -1)"; then
     [ "$(fleet_policy_get "$run_fold" push_nudge 2>/dev/null || printf true)" = false ] ||
       fleet_run_nudge "$run_store" "$run_host" "$run_layers" \
@@ -5154,6 +5248,18 @@ fleet_seed_package_records='
   select((((.id // "") | startswith("fnm:") or startswith("npm:")) or
     .data.manager == "fnm" or .data.manager == "npm") | not)'
 
+fleet_seed_packages() {
+  jq -sc --arg scope "$2" "
+    reduce ($fleet_seed_package_records)"' as $r ({};
+      .[$r.data.name] |= (. == true or $scope == "all" or
+        $r.data.manual == true or ($r.data | has("manual") | not)))
+    ' "$1"
+}
+
+fleet_seed_desired() {
+  jq -c 'reduce (to_entries[] | select(.value)) as $p ({}; .packages[$p.key] = "enabled")'
+}
+
 fleet_seed_command() (
   # `roundhouse fleet-seed` — §10.2/§12. Discovery writes this host's OWN
   # `hosts/<name>.yaml` and `applied/<host>.yaml` to capture selected installed
@@ -5178,10 +5284,6 @@ fleet_seed_command() (
   # is a convergence decision for the run to report by name, not something
   # seeding silently drops.
   fleet_run_env
-  [ "$fleet_instance_platform" != windows ] || {
-    printf 'roundhouse: operated Windows fleet-seed requires local Windows interop\n' >&2
-    exit 69
-  }
   require_jq
   require_yq
   seed_store=$(fleet_store_path)
@@ -5192,7 +5294,11 @@ fleet_seed_command() (
   # A TEST hook may substitute the snapshot. It decides what gets DESCRIBED,
   # never what is trusted, and a fixture that shells out to the real collector
   # is a fixture that passes for the wrong reason on the next runner image.
-  if fleet_test_hook "${ROUNDHOUSE_SEED_SNAPSHOT:-}"; then
+  if fleet_run_is_windows "$seed_host"; then
+    errexit_capture seed_native_status collect_inventory local --target "$seed_host" \
+      --section agents --section packages --output "$seed_tmp/snapshot.jsonl" >/dev/null
+    [ "$seed_native_status" -eq 0 ] || exit "$seed_native_status"
+  elif fleet_test_hook "${ROUNDHOUSE_SEED_SNAPSHOT:-}"; then
     cat "$ROUNDHOUSE_SEED_SNAPSHOT" >"$seed_tmp/snapshot.jsonl"
   else
     # A partial collection (exit 2: some manager could not be read) still
@@ -5216,13 +5322,8 @@ fleet_seed_command() (
     ' "$(config_path)" 2>/dev/null) || seed_scope=manual
 
   # For each eligible name, any present record can qualify it for seeding.
-  seed_packages=$(jq -sc --arg scope "$seed_scope" "
-    reduce ($fleet_seed_package_records)"' as $r ({};
-      .[$r.data.name] |= (. == true or $scope == "all" or
-        $r.data.manual == true or ($r.data | has("manual") | not)))
-    ' "$seed_tmp/snapshot.jsonl")
-  seed_desired=$(printf '%s\n' "$seed_packages" | jq -c '
-    reduce (to_entries[] | select(.value)) as $p ({}; .packages[$p.key] = "enabled")')
+  seed_packages=$(fleet_seed_packages "$seed_tmp/snapshot.jsonl" "$seed_scope")
+  seed_desired=$(printf '%s\n' "$seed_packages" | fleet_seed_desired)
 
   # MACHINE TRUTH, seeded from the one file that already states it. `platform`
   # and `groups` are host FACTS rather than desired items — the fold reads them
@@ -5635,15 +5736,15 @@ fleet_apply_command() (
   # never become an unreviewed write path that happens to be shorter to type
   # than the reviewed one. A stale pass fails the same way an absent one does.
   fleet_run_env
-  [ "$fleet_instance_platform" != windows ] || {
-    printf 'roundhouse: fleet-apply is unavailable for operated Windows instances\n' >&2
-    exit 69
-  }
   require_jq
   require_yq
   apply_item=$1
   apply_store=$(fleet_store_path)
   apply_host=$(fleet_host_name)
+  if fleet_run_is_windows "$apply_host"; then
+    printf 'roundhouse: fleet-apply is unavailable for operated Windows instances\n' >&2
+    exit 69
+  fi
   apply_lock=$(fleet_lock_path)
   fleet_run_writer_lock_take "$apply_lock" fleet-apply || exit $?
   trap 'fleet_lock_release "$apply_lock" "$fleet_lock_nonce_held" || :' EXIT

@@ -4,7 +4,8 @@
 #
 # A `platform: windows` machine whose `wsl_interop_via` names a configured
 # `platform: wsl` + `transport: ssh` sibling is reachable over this lane. The
-# controller SSHes to the sibling, changes to the Windows drive, and starts
+# controller SSHes to the sibling, or launches locally when operating the
+# Windows instance. The launcher changes to the Windows drive and starts
 # full-path PowerShell 7 with a fixed `-EncodedCommand` bootstrap. Everything
 # else travels on standard input: the integrity-verified
 # `scripts/interop-windows.ps1` launcher and one bounded request. The Windows
@@ -111,17 +112,19 @@ interop_build_input() {
   ' >"$build_output"
 }
 
-# interop_invoke ALIAS INPUT OUTPUT: launch the bootstrap through the WSL
+# interop_invoke ALIAS INPUT OUTPUT [local]: launch the bootstrap through the WSL
 # sibling with INPUT on stdin. OUTPUT receives the CR-stripped stdout. The
-# return status is the transport's; only the envelope decides the outcome.
+# return status is the launcher's; the output still needs validation.
 interop_invoke() {
   invoke_alias=$1
   invoke_input=$2
   invoke_output=$3
   invoke_rc=0
+  local -a launcher=(ssh_run "$invoke_alias" sh)
+  [ "${4:-}" != local ] || launcher=(sh)
   # cd first: without it Windows processes start in C:\Windows.
-  # shellcheck disable=SC2016 # expanded by the remote sh, not here
-  ssh_run "$invoke_alias" sh -c '
+  # shellcheck disable=SC2016 # expanded by the launcher sh
+  "${launcher[@]}" -c '
 cd -- "$1" || { printf "roundhouse: WSL interop drive root is unavailable: %s\n" "$1" >&2; exit 69; }
 [ -x "$2" ] || { printf "roundhouse: PowerShell 7 is not reachable through WSL interop: %s\n" "$2" >&2; exit 69; }
 exec "$2" -NoLogo -NoProfile -NonInteractive -EncodedCommand "$3"
@@ -195,7 +198,7 @@ interop_error_record() {
 }
 
 # interop_collect ALIAS TARGET SNAPSHOT-ID SECTIONS CONTROLLER-DIGEST OBSERVED
-#   WORK RECORDS
+#   WORK RECORDS [local]
 # Collect over the interop lane. On success RECORDS is replaced by the native
 # collector's validated records, which carry their own snapshot and collect
 # records exactly as the Codex task lane returns them. On any failure an
@@ -212,6 +215,7 @@ interop_collect() {
   collect_observed=$6
   collect_work=$7/interop
   collect_records=$8
+  local collect_execution=${9:-}
   interop_collect_ok=false
   mkdir -m 700 "$collect_work"
   worker_config_command "$collect_target" inventory "$collect_work/config.json"
@@ -222,20 +226,26 @@ interop_collect() {
   collect_allow_auth=false
   case ",$collect_sections," in *,auth,*) collect_allow_auth=true ;; esac
   collect_extra=$(jq -cn --arg snapshot_id "$collect_snapshot_id" --arg sections "$collect_sections" \
-    --argjson allow "$collect_allow_auth" \
-    '{snapshot_id:$snapshot_id,sections:($sections | split(",")),allow_auth_verify:$allow}')
+    --argjson allow "$collect_allow_auth" --arg execution "$collect_execution" \
+    '{snapshot_id:$snapshot_id,sections:($sections | split(",")),allow_auth_verify:$allow} +
+      (if $execution == "local" then {require_interactive:true} else {} end)')
   interop_build_input "$collect_work" collect "$collect_target" "$collect_digest" \
     "$collect_extra" "$collect_work/input.json"
   collect_transport_rc=0
-  interop_invoke "$collect_alias" "$collect_work/input.json" "$collect_work/output" ||
+  interop_invoke "$collect_alias" "$collect_work/input.json" "$collect_work/output" "$collect_execution" ||
     collect_transport_rc=$?
-  if ! interop_read_envelope "$collect_work/output" "$collect_work/envelope.json" \
+  if { [ "$collect_execution" = local ] && [ "$collect_transport_rc" -ne 0 ]; } ||
+    ! interop_read_envelope "$collect_work/output" "$collect_work/envelope.json" \
       "$collect_work/worker.jsonl"; then
-    printf 'roundhouse: WSL interop sibling %s returned no native Windows result (status %s); the visible Codex task remains the fallback\n' \
-      "$collect_alias" "$collect_transport_rc" >&2
+    if [ "$collect_execution" = local ]; then
+      printf 'roundhouse: local WSL interop returned no usable native Windows result (status %s)\n' "$collect_transport_rc" >&2
+    else
+      printf 'roundhouse: WSL interop sibling %s returned no native Windows result (status %s); the visible Codex task remains the fallback\n' \
+        "$collect_alias" "$collect_transport_rc" >&2
+    fi
     interop_error_record "$collect_records" "$collect_target" "$collect_snapshot_id" \
       "$collect_observed" transport:wsl-interop wsl_interop_unavailable \
-      "WSL interop sibling did not return a native Windows result envelope"
+      "WSL interop did not return a usable native Windows result"
     return 0
   fi
   interop_report_stage "$collect_work/envelope.json"

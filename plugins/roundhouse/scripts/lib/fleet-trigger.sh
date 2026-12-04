@@ -191,7 +191,7 @@ fleet_trigger_kick() {
   # Returns as soon as the start is requested; never waits for a pass.
   case $2 in
     windows)
-      printf 'roundhouse: fleet-trigger does not run on native Windows; the operated instance is driven from its WSL operator host\n' >&2
+      printf 'roundhouse: operated Windows instances run through fleet-run --with-windows on the WSL operator host\n' >&2
       return 69
       ;;
     optout)
@@ -238,6 +238,11 @@ fleet_trigger_command() (
     shift
   done
   exec </dev/null
+  fleet_instance_platform=$(fleet_identity_get platform)
+  if fleet_run_is_windows "$(fleet_host_name)"; then
+    fleet_trigger_kick "$trigger_mode" windows
+    exit $?
+  fi
   trigger_plan=$(fleet_trigger_plan "$trigger_mode")
   # A full trigger that will start the full job records the request BEFORE
   # the stamp, so a pass that sees the stamp move also sees the cadence it
