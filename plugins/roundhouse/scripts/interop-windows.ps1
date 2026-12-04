@@ -61,6 +61,10 @@ function Assert-Request([object]$Value) {
     }
     if ($Value.mode -ceq "collect") {
         $Expected = @($Base + @("allow_auth_verify", "sections", "snapshot_id"))
+        if ("require_interactive" -cin (Get-PropertyNames $Value)) {
+            if ($Value.require_interactive -isnot [bool]) { throw "Invalid interop collect request" }
+            $Expected += "require_interactive"
+        }
         $FileNames = @("config", "executor")
         $Requested = @($Value.sections)
         if (-not (Test-Pattern $Value.snapshot_id '^[A-Za-z0-9._-]{1,128}$') -or
@@ -226,6 +230,22 @@ function Invoke-InteropRequest([object]$Value) {
     $Stage = $null
     try {
         Assert-Request $Value
+        if ($Value.require_interactive -eq $true) {
+            if (-not $IsWindows -or -not [Environment]::UserInteractive -or
+                [Diagnostics.Process]::GetCurrentProcess().SessionId -eq 0) {
+                throw "Local WSL interop requires an interactive Windows logon"
+            }
+            $Identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+            try {
+                # The Interactive SID is present on interactive logon tokens, including RDP.
+                $Interactive = [Security.Principal.SecurityIdentifier]::new("S-1-5-4")
+                if (-not [Security.Principal.WindowsPrincipal]::new($Identity).IsInRole($Interactive)) {
+                    throw "Local WSL interop requires an interactive Windows logon"
+                }
+            } finally {
+                $Identity.Dispose()
+            }
+        }
         $ExecutorBytes = Get-RequestFileBytes $Value.files.executor "executor"
         $Required = $Utf8.GetString($ExecutorBytes) | ConvertFrom-Json
         if ($Required.schema -cne "roundhouse.executor" -or $Required.plugin -cne "roundhouse" -or
@@ -337,6 +357,7 @@ if ($SelfTest) {
         { param($R) $R.controller_configuration_digest = "A" * 64 },
         { param($R) $R.sections = @("all", "registry") },
         { param($R) $R.allow_auth_verify = "true" },
+        { param($R) $R | Add-Member -NotePropertyName require_interactive -NotePropertyValue "true" },
         { param($R) $R | Add-Member -NotePropertyName argv -NotePropertyValue @("cmd") },
         { param($R) $R.files | Add-Member -NotePropertyName plan -NotePropertyValue $File },
         { param($R) $R.files = [pscustomobject]@{ config = $File } }

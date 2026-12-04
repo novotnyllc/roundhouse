@@ -5,6 +5,12 @@
 # shellcheck shell=bash
 
 collect_command() {
+  collect_inventory remote "$@"
+}
+
+collect_inventory() {
+  local interop_location=$1
+  shift
   target=
   sections=
   output=-
@@ -45,6 +51,11 @@ collect_command() {
 
   transport=$(jq -r --arg host "$target" '.machines[$host].transport' "$config")
   platform=$(jq -r --arg host "$target" '.machines[$host].platform' "$config")
+  if [ "$interop_location" = local ] &&
+    [ "$platform:$transport" != windows:codex-remote-control ]; then
+    printf 'roundhouse: operated instance %s has no native Windows collection route\n' "$target" >&2
+    return 65
+  fi
   broker_route=$(jq -r --arg host "$target" \
     '.machines[$host].privilege_broker.automation_transport.mode // empty' "$config")
   if [ "$native_target" = true ]; then
@@ -178,9 +189,18 @@ REMOTE_COLLECTOR
       fi
       ;;
     codex-remote-control)
-      if interop_alias=$(wsl_interop_alias "$config" "$target"); then
+      if [ "$interop_location" = local ]; then
+        interop_alias=
+        # The parent supplies its store for re-exec; standalone collection uses the default identity.
+        if ! wsl_interop_local "$config" "$target" \
+          "$(ROUNDHOUSE_FLEET_STORE=${ROUNDHOUSE_FLEET_OPERATOR_STORE:-} fleet_host_name)"; then
+          printf 'roundhouse: operated instance %s has no configured local WSL interop sibling\n' "$target" >&2
+          return 65
+        fi
+      fi
+      if [ "$interop_location" = local ] || interop_alias=$(wsl_interop_alias "$config" "$target"); then
         interop_collect "$interop_alias" "$target" "$snapshot_id" "$sections" \
-          "$config_digest" "$observed" "$tmp" "$records"
+          "$config_digest" "$observed" "$tmp" "$records" "$interop_location"
         if [ "$interop_collect_ok" = true ]; then
           # The native worker's snapshot and collect records are authoritative.
           worker_records=true
@@ -232,7 +252,10 @@ REMOTE_COLLECTOR
     fi
   fi
 
-  if [ "$rc" -eq 0 ] &&
+  # An operated pass uses present records from a verified Windows snapshot
+  # even when optional records are unavailable. Interop failures above still
+  # set rc=2 and contribute no native records.
+  if [ "$interop_location" != local ] && [ "$rc" -eq 0 ] &&
     jq -e 'select(.kind != "privilege_broker" and
       (.status == "partial" or .status == "unavailable" or .status == "error"))' "$records" >/dev/null; then
     rc=2

@@ -37,13 +37,17 @@ else
 #!/usr/bin/env bash
 set -eu
 reenroll_remote_command=
+reenroll_destination=
 for reenroll_arg; do
+  reenroll_destination=$reenroll_remote_command
   reenroll_remote_command=$reenroll_arg
 done
+[ -z "${ROUNDHOUSE_REENROLL_EXPECT_DEST:-}" ] ||
+  [ "$reenroll_destination" = "$ROUNDHOUSE_REENROLL_EXPECT_DEST" ] || exit 1
 export HOME="$ROUNDHOUSE_REENROLL_NODE_HOME"
 export XDG_CONFIG_HOME="$HOME/.config"
 export ROUNDHOUSE_CONFIG="$HOME/.config/roundhouse/config.json"
-     export ROUNDHOUSE_FLEET_STORE="$HOME/.config/roundhouse-custom/store"
+export ROUNDHOUSE_FLEET_STORE="$HOME/.config/roundhouse-custom/store"
 export ROUNDHOUSE_FLEET_SIGNING_KEY="$HOME/.ssh/roundhouse_node_ed25519"
 export ROUNDHOUSE_TRUST_ROOT="$HOME/.config/roundhouse"
 export PATH="$ROUNDHOUSE_REENROLL_NODE_BIN:$PATH"
@@ -87,6 +91,16 @@ SH
     cat >"$ROUNDHOUSE_CONFIG" <<'JSON'
 {"version":1,"machines":{"hub":{"platform":"macos","transport":"local","groups":["durable"],"package_managers":["homebrew"]},"mac-studio":{"ssh_alias":"mac-studio","platform":"macos","transport":"ssh","groups":["durable"]}}}
 JSON
+    printf 'name: hub\ndomain: fleet.example.invalid\n' \
+      >"$hub_home/.config/roundhouse/identity.yaml"
+    (
+      export ROUNDHOUSE_TRUSTD="${cli%/*}/roundhouse-trustd"
+      printf 'platform: windows\n' >>"$(fleet_identity_path)"
+      fleet_run_env
+      [ "$(fleet_trust_root)" = "$ROUNDHOUSE_TRUST_ROOT" ] &&
+        [ "$(fleet_trust_privileged)" = "$ROUNDHOUSE_TRUSTD" ] ||
+        fail "identity platform changed the ordinary trust root or disabled trustd"
+    )
     printf 'name: hub\ndomain: fleet.example.invalid\n' \
       >"$hub_home/.config/roundhouse/identity.yaml"
 
@@ -251,5 +265,111 @@ JSON
       printf '%s\n' "$node_run_out" >&2
       fail "re-enrolled host could not complete fleet-run after the hub re-add"
     }
+
+    # Reuse the enrolled newcomer as the WSL sibling for a second identity.
+    # Its SSH alias differs from both config names, and the stub refuses any
+    # other destination for the rest of the test.
+    jq '.machines["mac-studio"] |= (.platform = "wsl" | .ssh_alias = "wsl-station") |
+        .machines["native-win"] = {platform:"windows", transport:"codex-remote-control",
+          codex_host:"fixture-windows", wsl_interop_via:"mac-studio", groups:["durable"]} |
+        .machines["invalid-win"] = {platform:"windows", wsl_interop_via:"hub"}' \
+      "$ROUNDHOUSE_CONFIG" >"$reenroll_root/operated.json"
+    export ROUNDHOUSE_CONFIG="$reenroll_root/operated.json"
+    export ROUNDHOUSE_REENROLL_EXPECT_DEST=wsl-station
+    operated_root="$node_home/.config/roundhouse-native-win"
+    operated_key="$node_home/.ssh/roundhouse_node_native-win_ed25519"
+    sibling_key="$node_home/.ssh/roundhouse_node_ed25519"
+    sibling_tip=$(jj -R "$node_store" log -r @ --no-graph -T 'commit_id')
+    cp "$node_identity" "$reenroll_root/sibling-identity"
+    cp "$sibling_key.pub" "$reenroll_root/sibling-key.pub"
+    cp "$node_home/.config/roundhouse/krl" "$reenroll_root/sibling-krl"
+
+    refused_tip=$(jj -R "$hub_store" log -r main --no-graph -T 'commit_id')
+    refused_status=0
+    "$cli" fleet-add invalid-win >/dev/null 2>&1 || refused_status=$?
+    [ "$refused_status" -eq 64 ] &&
+      [ "$(jj -R "$hub_store" log -r main --no-graph -T 'commit_id')" = "$refused_tip" ] &&
+      [ ! -e "$node_home/.ssh/roundhouse_node_invalid-win_ed25519" ] ||
+      fail "invalid Windows interop sibling did not refuse before enrollment"
+
+    cp "$hub_store/trust/signers.yaml" "$reenroll_root/roster-before-copy"
+    for copied_key in "$sibling_key" "$ROUNDHOUSE_FLEET_SIGNING_KEY"; do
+      cp "$copied_key" "$operated_key"
+      printf '%s changed-comment\n' "$(fleet_signer_entry "$copied_key.pub")" >"$operated_key.pub"
+      refused_status=0
+      refused_out=$("$cli" fleet-add native-win 2>&1) || refused_status=$?
+      [ "$refused_status" -eq 65 ] &&
+        printf '%s\n' "$refused_out" | grep -Fq 'reuses a WSL sibling or another fleet principal signing key' &&
+        cmp -s "$hub_store/trust/signers.yaml" "$reenroll_root/roster-before-copy" &&
+        [ "$(jj -R "$hub_store" log -r main --no-graph -T 'commit_id')" = "$refused_tip" ] &&
+        [ ! -e "$operated_root" ] && [ ! -e "$hub_store/hosts/native-win.yaml" ] ||
+        fail "copied key was not refused before enrollment: $refused_out"
+    done
+    rm "$operated_key" "$operated_key.pub"
+
+    operated_add=$("$cli" fleet-add native-win 2>&1) || {
+      printf '%s\n' "$operated_add" >&2
+      fail "operated enrollment failed"
+    }
+    printf '%s\n' "$operated_add" | grep -Fq 'enrolled native-win as native-win@fleet.example.invalid over wsl-station' ||
+      fail "operated enrollment did not retain the Windows principal over the sibling alias"
+    [ -d "$operated_root/store/.jj" ] && [ -f "$operated_key" ] &&
+      [ -f "$node_home/.config/roundhouse/krl" ] &&
+      ! cmp -s "$operated_key.pub" "$sibling_key.pub" ||
+      fail "operated enrollment did not create a separate store and key with ordinary trust resolution"
+    yq -e '.platform == "windows" and .name == "native-win" and .principal == "native-win@fleet.example.invalid"' \
+      "$operated_root/identity.yaml" >/dev/null ||
+      fail "operated identity did not persist its host name and principal"
+    yq -e '.durable["native-win"].principal == "native-win@fleet.example.invalid"' \
+      "$hub_store/trust/signers.yaml" >/dev/null &&
+      yq -e '.platform == "windows"' "$hub_store/hosts/native-win.yaml" >/dev/null ||
+      fail "sponsor did not publish the operated durable member and host facts"
+    cmp -s "$reenroll_root/sibling-identity" "$node_identity" &&
+      cmp -s "$reenroll_root/sibling-key.pub" "$sibling_key.pub" &&
+      cmp -s "$reenroll_root/sibling-krl" "$node_home/.config/roundhouse/krl" &&
+      [ "$(jj -R "$node_store" log -r @ --no-graph -T 'commit_id')" = "$sibling_tip" ] ||
+      fail "operated enrollment changed the sibling's identity, key, trust root, or store"
+    [ ! -e "$operated_root/store/applied/native-win.yaml" ] ||
+      fail "operated enrollment collected evidence through the sibling's SSH session"
+
+    # A failed native observation can publish a hold, signed by the Windows
+    # member itself. The fixture drive is missing, so WSL must supply no evidence.
+    jj -R "$hub_store" new main >/dev/null
+    yq -i '.plugins.widget = {"state":"enabled","marketplace":"fixture-market"}' \
+      "$hub_store/hosts/native-win.yaml"
+    operated_desired=$(fleet_enroll_commit "$hub_store" hub 'set Windows fixture item')
+    fleet_vcs_publish "$hub_store" "$operated_desired"
+    jq 'del(.machines["invalid-win"])' "$ROUNDHOUSE_CONFIG" >"$reenroll_root/operated-run.json"
+    chmod 600 "$reenroll_root/operated-run.json"
+    operated_status=0
+    (
+      export HOME="$node_home" XDG_CONFIG_HOME="$node_home/.config"
+      export ROUNDHOUSE_CONFIG="$reenroll_root/operated-run.json"
+      export ROUNDHOUSE_FLEET_STORE="$operated_root/store" ROUNDHOUSE_FLEET_SIGNING_KEY="$operated_key"
+      export ROUNDHOUSE_FLEET_OPERATOR_STORE="$node_store" ROUNDHOUSE_TRUST_ROOT="$node_home/.config/roundhouse"
+      export ROUNDHOUSE_TRUST_ROOT="$node_home/.config/roundhouse"
+      export ROUNDHOUSE_INTEROP_ROOT="$reenroll_root/missing-drive"
+      "$cli" fleet-verify-remote >/dev/null
+      "$cli" fleet-run --fast
+    ) >"$reenroll_root/operated-run.log" 2>&1 || operated_status=$?
+    [ "$operated_status" -eq 2 ] || {
+      cat "$reenroll_root/operated-run.log" >&2
+      fail "operated fleet-run did not report failed native interop (status $operated_status)"
+    }
+    grep -Fq 'WSL interop drive root is unavailable' "$reenroll_root/operated-run.log" &&
+      grep -Fq 'native Windows observation is unknown' "$reenroll_root/operated-run.log" &&
+      [ ! -e "$operated_root/store/applied/native-win.yaml" ] ||
+      fail "failed native interop did not leave all Windows observations unknown: $(cat "$reenroll_root/operated-run.log")"
+    grep -rq 'outcome: held' "$operated_root/store/journal/native-win" ||
+      fail "operated instance recorded no held outcome in its own journal"
+    journal_commit=$("$REAL_GIT" -C "$hub_remote" log -1 --format=%H main -- journal/native-win/)
+    journal_principal=native-win@fleet.example.invalid
+    printf '%s %s\n' "$journal_principal" "$(fleet_signer_entry "$operated_key.pub")" \
+      >"$reenroll_root/operated-allowed-signers"
+    [ -n "$journal_commit" ] &&
+      [ "$("$REAL_GIT" -C "$hub_remote" show -s --format=%ce "$journal_commit")" = "$journal_principal" ] &&
+      "$REAL_GIT" -C "$hub_remote" -c gpg.ssh.allowedSignersFile="$reenroll_root/operated-allowed-signers" \
+        verify-commit "$journal_commit" >/dev/null 2>&1 ||
+      fail "published operated journal was not signed by the Windows principal and second key"
   )
 fi

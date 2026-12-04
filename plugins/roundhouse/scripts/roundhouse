@@ -60,7 +60,7 @@ Usage:
   roundhouse fleet-checkpoint
   roundhouse fleet-reroot [--authority-receipt RECEIPT]
   roundhouse fleet-explain [HOST] ITEM
-  roundhouse fleet-run [--fast|--full]
+  roundhouse fleet-run [--fast|--full] [--with-windows]
   roundhouse fleet-trigger [--fast|--full]
   roundhouse fleet-schedule install|status|uninstall
   roundhouse fleet-seed
@@ -272,7 +272,7 @@ case $command in
   fleet-checkpoint) [ $# -eq 0 ] || usage; fleet_checkpoint_command ;;
   fleet-reroot) [ $# -le 2 ] || usage; fleet_reroot_command "$@" ;;
   fleet-explain) [ $# -ge 1 ] && [ $# -le 2 ] || usage; fleet_explain_command "$@" ;;
-  fleet-run) [ $# -le 1 ] || usage; fleet_run_command "$@" ;;
+  fleet-run) [ $# -le 2 ] || usage; fleet_run_command "$@" ;;
   fleet-trigger) [ $# -le 1 ] || usage; fleet_trigger_command "$@" ;;
   fleet-schedule) [ $# -eq 1 ] || usage; fleet_schedule_command "$1" ;;
   fleet-seed) [ $# -eq 0 ] || usage; fleet_seed_command ;;

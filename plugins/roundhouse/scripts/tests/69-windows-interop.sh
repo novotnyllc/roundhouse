@@ -34,9 +34,7 @@ for interop_invalid in \
     fail "config validation accepted an invalid WSL interop sibling: $interop_invalid"
   fi
 done
-# The WSL side's own config names itself `local`: a valid sibling for
-# fleet-schedule's native half, but no interop lane — only an SSH sibling
-# carries one.
+# The WSL side's own config can name itself local without an SSH alias.
 jq '.machines["test-wsl"].transport = "local" | del(.machines["test-wsl"].ssh_alias)' \
   "$interop_config" >"$tmp/interop-local-config.json"
 chmod 600 "$tmp/interop-local-config.json"
@@ -49,7 +47,57 @@ ROUNDHOUSE_CONFIG="$tmp/interop-local-config.json" "$cli" validate-config ||
     fail "a local WSL sibling was given an SSH interop lane"
   wsl_interop_alias "$interop_config" test-windows >/dev/null ||
     fail "an SSH WSL sibling lost its interop lane"
+  wsl_interop_local "$tmp/interop-local-config.json" test-windows test-wsl &&
+    ! wsl_interop_local "$tmp/interop-local-config.json" test-windows test-ssh ||
+    fail "local interop did not require this host to be the configured WSL sibling"
+  export ROUNDHOUSE_CONFIG="$tmp/interop-local-config.json"
+  run_host=test-wsl
+  run_status=0
+  fleet_run_windows_children 2>"$tmp/interop-child.err"
+  [ "$run_status" -eq 65 ] && grep -Fq 'instance test-windows is not enrolled here' "$tmp/interop-child.err" ||
+    fail "the local WSL route silently skipped an unavailable Windows instance"
 )
+(
+  # shellcheck source=/dev/null
+  ROUNDHOUSE_LIB_ONLY=1 . "$cli"
+  export ROUNDHOUSE_CONFIG="$interop_config"
+  fleet_run_state_dir() { printf '%s\n' "$tmp/interop-nudge-state"; }
+  fleet_run_nudge_peer() { printf '%s\n' "$1" >>"$tmp/interop-nudged"; }
+  mkdir -p "$tmp/interop-nudge/hosts"
+  touch "$tmp/interop-nudge/hosts/"{test-windows,test-wsl}.yaml
+  fleet_run_nudge "$tmp/interop-nudge" test-local "$tmp/interop-nudge" 60
+  [ "$(cat "$tmp/interop-nudged")" = test-wsl ] ||
+    fail "a fleet publish nudged the operated Windows instance over SSH"
+)
+if [ -n "$fleet_fixture_yq" ]; then
+  (
+    # shellcheck source=/dev/null
+    ROUNDHOUSE_LIB_ONLY=1 . "$cli"
+    export PATH="$fleet_fixture_path" ROUNDHOUSE_FLEET_STORE="$tmp/interop-evidence/store"
+    run_store=$ROUNDHOUSE_FLEET_STORE
+    run_host=test-windows
+    run_tmp="$tmp/interop-evidence/pass"
+    mkdir -p "$run_store" "$run_tmp"
+    observed_item=$(fleet_fold_item_values '{"packages":{"Example.Package":"enabled"}}' | fleet_value_digests)
+    printf 'converge %s\n' "$observed_item" >"$run_tmp/verdicts"
+    run_now=2026-01-01T00:00:00Z
+    run_applied_any=false
+    collect_inventory() { return 2; }
+    fleet_run_windows_pass
+    [ "$run_applied_any" = false ] || fail "failed interop supplied positive evidence"
+
+    run_now=2026-01-01T00:01:00Z
+    collect_inventory() {
+      printf '%s\n' '{"kind":"package","status":"present","id":"winget:Example.Package","data":{"name":"Example.Package"}}' >"$run_tmp/windows-snapshot.jsonl"
+    }
+    fleet_run_windows_pass
+    fleet_journal_entries "$run_store" "$run_host" | jq -es \
+      --arg item "${observed_item% *}" --arg digest "${observed_item##* }" '
+        map(.outcome) == ["held", "satisfied"] and all(.[]; .item == $item and .digest == $digest)
+      ' >/dev/null && [ "$run_applied_any" = true ] && [ ! -d "$run_store/applied" ] ||
+      fail "verified Windows recovery did not replace a hold with satisfied evidence"
+  )
+fi
 # The bounded worker config carries only its own target, so its dangling
 # sibling reference is expected there and must still validate.
 ROUNDHOUSE_CONFIG="$interop_config" "$cli" worker-config test-windows inventory \
@@ -101,10 +149,18 @@ if [ -n "${INTEROP_FAKE_ENVELOPE:-}" ]; then
   cat >/dev/null
   printf 'stray native output\r\n'
   cat "$INTEROP_FAKE_ENVELOPE"
-  exit 0
+    exit "${INTEROP_FAKE_EXIT:-0}"
 fi
 export HOME="$INTEROP_WINDOWS_HOME"
 export TMPDIR="$INTEROP_WINDOWS_TEMP"
+if [ "${INTEROP_SIMULATE_INTERACTIVE:-0}" = 1 ]; then
+  set -o pipefail
+  # POSIX test runners cannot mint a Windows token. Assert the local
+  # request demanded one before letting the rest of the real worker run.
+  jq -ce 'select(.request.require_interactive == true) | del(.request.require_interactive)' |
+    "$REAL_PWSH" "$@"
+  exit "$?"
+fi
 exec "$REAL_PWSH" "$@"
 SH
   chmod +x "$interop_drive/Program Files/PowerShell/7/pwsh.exe"
@@ -164,6 +220,64 @@ SH
   grep -q '^stage 700 config.json executor.json $' "$tmp/interop-stage.log" ||
     fail "interop collect did not stage exactly its bounded inputs in an owner-only directory"
   interop_stage_clean collect
+
+  (
+    # shellcheck source=/dev/null
+    ROUNDHOUSE_LIB_ONLY=1 . "$cli"
+    export INTEROP_WINDOWS_HOME="$tmp/home" PATH="$tmp/interop-bin:$PATH"
+    export ROUNDHOUSE_CONFIG="$tmp/interop-local-config.json" XDG_CONFIG_HOME="$tmp/interop-operator"
+    mkdir -p "$XDG_CONFIG_HOME/roundhouse"
+    printf 'name: test-wsl\n' >"$XDG_CONFIG_HOME/roundhouse/identity.yaml"
+    interop_local_config_hash=$(sha256_file "$ROUNDHOUSE_CONFIG")
+    : >"$SSH_COMMAND_LOG"
+
+    interop_local_fixture() {
+      mkdir "$tmp/interop-$1"
+      : >"$tmp/interop-$1.jsonl"
+      interop_collect '' test-windows local-snapshot packages "$interop_local_config_hash" \
+        2026-01-01T00:00:00Z "$tmp/interop-$1" "$tmp/interop-$1.jsonl" local
+    }
+
+    interop_local_fixture no-token 2>"$tmp/interop-no-token.err"
+    [ "$interop_collect_ok" = false ] || fail "local interop accepted a non-Windows token"
+    assert_contains "$(cat "$tmp/interop-no-token.err")" 'requires an interactive Windows logon'
+    jq -e '.kind == "error" and .errors[0].code == "native_worker_failed"' \
+      "$tmp/interop-no-token.jsonl" >/dev/null || fail "local interop claimed evidence without a token"
+    interop_stage_clean local-no-token
+
+    INTEROP_SIMULATE_INTERACTIVE=1 interop_local_fixture interactive-token
+    [ "$interop_collect_ok" = true ] || fail "local interop did not accept a successful native result"
+    jq -e -s 'any(.[]; .host_id == "test-windows" and .kind == "package" and .id == "winget:Example.Package")' \
+      "$tmp/interop-interactive-token.jsonl" >/dev/null || fail "local interop did not return native packages"
+    (INTEROP_SIMULATE_INTERACTIVE=1 collect_inventory local --target test-windows \
+      --section packages --output "$tmp/interop-local-collect.jsonl") ||
+      fail "collect did not use the local WSL sibling without an SSH alias"
+
+    INTEROP_FAKE_ENVELOPE="$tmp/interop-interactive-token/interop/output" INTEROP_FAKE_EXIT=70 \
+      interop_local_fixture failed-transport 2>"$tmp/interop-failed-transport.err"
+    [ "$interop_collect_ok" = false ] || fail "local interop accepted a completed envelope on transport failure"
+    jq -e '.kind == "error" and .errors[0].code == "wsl_interop_unavailable"' \
+      "$tmp/interop-failed-transport.jsonl" >/dev/null || fail "local interop claimed evidence on transport failure"
+
+    if [ -n "$fleet_fixture_yq" ]; then
+      seed_root="$tmp/interop-seed"
+      mkdir -p "$seed_root/store"
+      printf 'name: test-windows\nplatform: windows\n' >"$seed_root/identity.yaml"
+      export ROUNDHOUSE_FLEET_STORE="$seed_root/store" PATH="$tmp/fleet-tools:$PATH"
+      seed_host_file="$ROUNDHOUSE_FLEET_STORE/hosts/test-windows.yaml"
+      seed_rc=0
+      "$cli" fleet-seed >"$tmp/interop-seed.out" 2>"$tmp/interop-seed.err" || seed_rc=$?
+      [ "$seed_rc" -eq 2 ] && [ ! -e "$seed_host_file" ] ||
+        fail "Windows seed recorded host data without native evidence (status $seed_rc)"
+      assert_contains "$(cat "$tmp/interop-seed.err")" 'requires an interactive Windows logon'
+      # The fixture reports partial capabilities and a usable package inventory.
+      INTEROP_SIMULATE_INTERACTIVE=1 "$cli" fleet-seed ||
+        fail "Windows seed did not accept native collector data"
+      [ "$(yq -r '.packages."Example.Package"' "$seed_host_file")" = enabled ] ||
+        fail "Windows seed did not record the native package"
+    fi
+    [ ! -s "$SSH_COMMAND_LOG" ] || fail "local interop used the SSH launcher"
+  )
 
   # The Codex task lane is still the answer when no interop sibling exists.
   jq 'del(.machines["test-windows"].wsl_interop_via)' "$interop_config" >"$tmp/interop-no-lane-config.json"

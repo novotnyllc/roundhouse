@@ -839,6 +839,70 @@ fleet_run_command --fast'
       done
     )
 
+    # The operator's own pass completes before either isolated Windows child.
+    (
+      export ROUNDHOUSE_CONFIG="$sched_root/operated.json"
+      export SCHED_WINDOWS_LOG="$sched_root/operated-calls"
+      export SCHED_OPERATOR_LOCK="$(fleet_lock_path)"
+      cat >"$ROUNDHOUSE_CONFIG" <<'JSON'
+{"machines":{
+  "vireo":{"platform":"wsl","transport":"ssh","ssh_alias":"fixture-operator"},
+  "desk-a":{"platform":"windows","wsl_interop_via":"vireo"},
+  "desk-b":{"platform":"windows","wsl_interop_via":"vireo"},
+  "unrelated":{"platform":"windows","wsl_interop_via":"other"},
+  "not-windows":{"platform":"linux","wsl_interop_via":"vireo"}
+}}
+JSON
+      mkdir -p "$HOME/.ssh"
+      for sched_host in desk-a desk-b; do
+        (
+          fleet_operated_instance_env "$sched_host"
+          mkdir -p "$(fleet_instance_root)"
+          printf 'name: %s\nplatform: windows\n' "$sched_host" >"$(fleet_identity_path)"
+          : >"$ROUNDHOUSE_FLEET_SIGNING_KEY"
+        )
+      done
+      script_dir="$sched_root/operated-cli"
+      mkdir -p "$script_dir"
+      cat >"$script_dir/roundhouse" <<'STUB'
+#!/bin/sh
+set -eu
+[ ! -e "$SCHED_OPERATOR_LOCK" ]
+mkdir "$SCHED_WINDOWS_LOG.running"
+printf '%s|%s|%s\n' "$*" "$ROUNDHOUSE_FLEET_STORE" "$ROUNDHOUSE_FLEET_SIGNING_KEY" >>"$SCHED_WINDOWS_LOG"
+sleep 0.05
+rmdir "$SCHED_WINDOWS_LOG.running"
+STUB
+      chmod +x "$script_dir/roundhouse"
+      fleet_vcs_store_ready() { :; }
+      fleet_vcs_op_id() { printf 'op-fixture\n'; }
+      fleet_run_pass() { printf 'operator %s\n' "$2" >>"$SCHED_WINDOWS_LOG"; }
+      errexit_capture sched_status fleet_run_command --fast
+      [ "$sched_status" -eq 0 ] && [ "$(cat "$SCHED_WINDOWS_LOG")" = 'operator fast' ] ||
+        fail "a plain operator pass also ran the Windows children"
+      : >"$SCHED_WINDOWS_LOG"
+      errexit_capture sched_status fleet_run_command --with-windows --full
+      [ "$sched_status" -eq 0 ] || fail "the operator did not finish its Windows children ($sched_status)"
+      {
+        printf 'operator full\n'
+        for sched_host in desk-a desk-b; do
+          printf 'fleet-run --full|%s/.config/roundhouse-%s/store|%s/.ssh/roundhouse_node_%s_ed25519\n' \
+            "$HOME" "$sched_host" "$HOME" "$sched_host"
+        done
+      } >"$SCHED_WINDOWS_LOG.expected"
+      cmp -s "$SCHED_WINDOWS_LOG" "$SCHED_WINDOWS_LOG.expected" ||
+        fail "operated Windows children used the wrong flag, root, key, or execution order"
+      (
+        fleet_operated_instance_env desk-a
+        : >"$SCHED_LOG"
+        sched_status=0
+        "$cli" fleet-trigger --full >/dev/null 2>&1 || sched_status=$?
+        [ "$sched_status" -eq 69 ] && [ ! -s "$SCHED_LOG" ] &&
+          [ ! -e "$(fleet_trigger_stamp_path)" ] ||
+          fail "an operated Windows trigger touched the sibling's scheduler"
+      )
+    )
+
     fi
 
     if section_part 2; then
