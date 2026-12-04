@@ -1028,6 +1028,30 @@ EOF
     awk -F"$us" '$2 == "packages.n" && $6 == 1 { found = 1 } END { exit !found }' \
       "$bat/plan.batch" || fail "the fixture never exercised a review hold"
 
+    # A failed writer can leave a valid first row and omit enabled plugins.
+    (
+      awk() {
+        if [ "$1" = '-F\t' ]; then
+          command awk "$@" | head -n 1
+          return 42
+        fi
+        command awk "$@"
+      }
+      bat_owed=$(fleet_run_codex_hooks_owed_path plugins.a)
+      mkdir -p "${bat_owed%/*}"
+      : >"$bat_owed"
+      bat_plan_status=0
+      if fleet_run_item_plan "$bat_ps" h1 "$bat_pfold" "$bat/verdicts" "$bat/sigholds" \
+        >"$bat/plan.partial"; then
+        fleet_run_codex_hooks_prune "$bat/plan.partial"
+      else
+        bat_plan_status=$?
+      fi
+      [ "$(wc -l <"$bat/plan.partial")" -eq 1 ] && [ "$bat_plan_status" -eq 42 ] && [ -f "$bat_owed" ] ||
+        fail "a partial plan hid the writer's error or pruned an enabled plugin's debt"
+      rm -f "$bat_owed"
+    ) || exit 1
+
     # Ubuntu's Python yq first on PATH (iris-wsl's systemd unit): the batch
     # reads must still use the SELECTED yq. xargs execs its command and never
     # sees the exported `yq` function, so a bare `xargs yq` ran the decoy,

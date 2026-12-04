@@ -96,7 +96,7 @@ fleet_run_verdict_held() {
 
 fleet_run_sep=$(printf '\037')
 
-fleet_run_item_plan() {
+fleet_run_item_plan() (
   # fleet_run_item_plan STORE HOST FOLD VERDICTS SIGHOLDS -> one line per
   # verdict line:
   #   VERDICT US ITEM US DIGEST US VALUE US APPLIED-DIGEST US REVIEW-HELD US
@@ -114,11 +114,12 @@ fleet_run_item_plan() {
   #                   exit }'`, as of now (the loop re-reads once it adds one)
   # Any batch read that fails falls back to those very calls for every item.
   plan_tmp=$(mktemp -d "${TMPDIR:-/tmp}/roundhouse-plan.XXXXXX") || return 1
-  awk 'NF { print $2 "\t" (NF > 2 ? $3 : "") "\t" $1 }' "$4" >"$plan_tmp/items"
+  trap 'rm -rf "$plan_tmp"' EXIT
+  awk 'NF { print $2 "\t" (NF > 2 ? $3 : "") "\t" $1 }' "$4" >"$plan_tmp/items" || return $?
   # The hold lookup's own awk, over the whole file at once: the FIRST line
   # naming an item wins, rebuilt by `$1 = ""` exactly as the lookup prints it.
   awk -v us="$fleet_run_sep" '!($1 in seen) { seen[$1] = 1; k = $1; $1 = ""; print k us $0 }' \
-    "$5" >"$plan_tmp/sigholds" 2>/dev/null || : >"$plan_tmp/sigholds"
+    "$5" >"$plan_tmp/sigholds" 2>/dev/null || : >"$plan_tmp/sigholds" || return $?
   plan_ok=true
   # Values: fleet_item_value's split and `// empty`, once over the fold.
   printf '%s\n' "$3" | jq -r --rawfile items "$plan_tmp/items" \
@@ -140,14 +141,14 @@ fleet_run_item_plan() {
   # Every verdict file the plan's items have, read in one yq. A missing file
   # is no record; an unreadable one is not a hold, exactly as the per-item read
   # answered, so a failed batch falls back rather than guessing which file.
-  : >"$plan_tmp/verdict-files"
+  : >"$plan_tmp/verdict-files" || return $?
   # fleet_run_verdict_path's answer, with the state directory resolved once.
   plan_vdir=$(fleet_run_state_dir)/verdicts
   while IFS='	' read -r plan_item plan_digest plan_verdict; do
     [ ! -f "$plan_vdir/$plan_item.yaml" ] ||
-      printf '%s\t%s\n' "$plan_vdir/$plan_item.yaml" "$plan_item" >>"$plan_tmp/verdict-files"
-  done <"$plan_tmp/items"
-  : >"$plan_tmp/holds"
+      printf '%s\t%s\n' "$plan_vdir/$plan_item.yaml" "$plan_item" >>"$plan_tmp/verdict-files" || return $?
+  done <"$plan_tmp/items" || return $?
+  : >"$plan_tmp/holds" || return $?
   if [ "$plan_ok" = true ] && [ -s "$plan_tmp/verdict-files" ]; then
     # xargs execs yq, bypassing the function: see select_mikefarah_yq.
     cut -f1 "$plan_tmp/verdict-files" | tr '\n' '\0' |
@@ -159,7 +160,7 @@ fleet_run_item_plan() {
   fi
   # This host's own journal, every day file in the order the revert check
   # reads it, as `<item>\t<outcome> <digest>` — one yq per day, not per item.
-  : >"$plan_tmp/outcomes"
+  : >"$plan_tmp/outcomes" || return $?
   if [ "$plan_ok" = true ] && [ -d "$1/journal/$2" ]; then
     if [ -z "$(find "$1/journal/$2" -mindepth 2 -type f -name '*.yaml' 2>/dev/null |
       head -1)" ] && [ -z "$(find "$1/journal/$2" -maxdepth 1 -type f -name '.*.yaml' \
@@ -177,7 +178,7 @@ fleet_run_item_plan() {
           yq -r '.[] | select((.item | tag) == "!!str") |
             .item + "\t" + ((.outcome // "-") + " " + (.digest // "-"))' \
             "$plan_day" 2>/dev/null || true
-        done >"$plan_tmp/outcomes"
+        done >"$plan_tmp/outcomes" || return $?
     fi
   fi
   if [ "$plan_ok" = true ]; then
@@ -223,11 +224,10 @@ fleet_run_item_plan() {
         fleet_run_state |
         if type == "string" and (explode | all(. >= 32)) then . else tojson end' 2>/dev/null) ||
         plan_state=
-      printf '%s\n' "$plan_verdict$fleet_run_sep${plan_item:-}$fleet_run_sep${plan_digest:-}$fleet_run_sep$plan_value$fleet_run_sep$(fleet_applied_digest "$1" "$2" "${plan_item:-}")$fleet_run_sep$plan_rh$fleet_run_sep$plan_rv$fleet_run_sep$plan_state$fleet_run_sep$(awk -v item="${plan_item:-}" '$1 == item { $1 = ""; print; exit }' "$5")"
+      printf '%s\n' "$plan_verdict$fleet_run_sep${plan_item:-}$fleet_run_sep${plan_digest:-}$fleet_run_sep$plan_value$fleet_run_sep$(fleet_applied_digest "$1" "$2" "${plan_item:-}")$fleet_run_sep$plan_rh$fleet_run_sep$plan_rv$fleet_run_sep$plan_state$fleet_run_sep$(awk -v item="${plan_item:-}" '$1 == item { $1 = ""; print; exit }' "$5")" || return $?
     done <"$4"
   fi
-  rm -rf "$plan_tmp"
-}
+)
 
 fleet_run_records_batch() {
   # fleet_run_records_batch < `PATH US JSON` lines — the files fleet_record_write
@@ -3841,8 +3841,9 @@ $(fleet_vcs_trailers "$run_host" scheduled/agent \
   # applied/ digest, review hold, revert signature, signature hold — answered
   # once for the whole verdict list (fleet_run_item_plan), and every write
   # queued and landed once per file after the loop (fleet_run_batch_*).
-  if fleet_run_item_plan "$run_store" "$run_host" "$run_desired" "$run_tmp/verdicts" \
-    "$run_tmp/sigholds" >"$run_tmp/plan" && [ "$run_state" != conflicted ]; then
+  fleet_run_item_plan "$run_store" "$run_host" "$run_desired" "$run_tmp/verdicts" \
+    "$run_tmp/sigholds" >"$run_tmp/plan" || return $?
+  if [ "$run_state" != conflicted ]; then
     fleet_run_codex_hooks_prune "$run_tmp/plan"
   fi
   # The host's managers, the canary verdicts and the package snapshot do not
