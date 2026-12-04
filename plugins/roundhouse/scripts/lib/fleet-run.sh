@@ -4280,6 +4280,9 @@ fleet_run_windows_pass() {
     esac
     if [ "$verdict" = converge ] && [ "$run_native_unknown" = false ] &&
       grep -Fqx -- "$item $digest" "$run_tmp/windows-observed"; then
+      fleet_run_journal_queue "$run_store" "$run_host" "$item" "$digest" \
+        satisfied "$run_now" || :
+      run_applied_any=true
       continue
     fi
     printf '  hold  %s — %s\n' "$item" "$native_reason"

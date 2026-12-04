@@ -69,6 +69,35 @@ ROUNDHOUSE_CONFIG="$tmp/interop-local-config.json" "$cli" validate-config ||
   [ "$(cat "$tmp/interop-nudged")" = test-wsl ] ||
     fail "a fleet publish nudged the operated Windows instance over SSH"
 )
+if [ -n "$fleet_fixture_yq" ]; then
+  (
+    # shellcheck source=/dev/null
+    ROUNDHOUSE_LIB_ONLY=1 . "$cli"
+    export PATH="$fleet_fixture_path" ROUNDHOUSE_FLEET_STORE="$tmp/interop-evidence/store"
+    run_store=$ROUNDHOUSE_FLEET_STORE
+    run_host=test-windows
+    run_tmp="$tmp/interop-evidence/pass"
+    mkdir -p "$run_store" "$run_tmp"
+    observed_item=$(fleet_fold_item_values '{"packages":{"Example.Package":"enabled"}}' | fleet_value_digests)
+    printf 'converge %s\n' "$observed_item" >"$run_tmp/verdicts"
+    run_now=2026-01-01T00:00:00Z
+    run_applied_any=false
+    collect_inventory() { return 2; }
+    fleet_run_windows_pass
+    [ "$run_applied_any" = false ] || fail "failed interop supplied positive evidence"
+
+    run_now=2026-01-01T00:01:00Z
+    collect_inventory() {
+      printf '%s\n' '{"kind":"package","status":"present","id":"winget:Example.Package","data":{"name":"Example.Package"}}' >"$run_tmp/windows-snapshot.jsonl"
+    }
+    fleet_run_windows_pass
+    fleet_journal_entries "$run_store" "$run_host" | jq -es \
+      --arg item "${observed_item% *}" --arg digest "${observed_item##* }" '
+        map(.outcome) == ["held", "satisfied"] and all(.[]; .item == $item and .digest == $digest)
+      ' >/dev/null && [ "$run_applied_any" = true ] && [ ! -d "$run_store/applied" ] ||
+      fail "verified Windows recovery did not replace a hold with satisfied evidence"
+  )
+fi
 # The bounded worker config carries only its own target, so its dangling
 # sibling reference is expected there and must still validate.
 ROUNDHOUSE_CONFIG="$interop_config" "$cli" worker-config test-windows inventory \

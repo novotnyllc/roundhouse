@@ -130,7 +130,7 @@
     },
     {
       "path": "scripts/lib/fleet-init.sh",
-      "sha256": "224fd21b1c69aedd200e092e930732bc54c0809ec5efdcc66334c82d14a839db"
+      "sha256": "76554951ad2250081c7fa082618e44d8fb1aaa5811f224743b0237ecb8e5601e"
     },
     {
       "path": "scripts/lib/fleet-liveness.sh",
@@ -154,7 +154,7 @@
     },
     {
       "path": "scripts/lib/fleet-run.sh",
-      "sha256": "d21b08385745115ed56ca3b28fb813122a30c3204ed7958a47fd17eab2e1c9dd"
+      "sha256": "b301ce0dba45ad9704b858d85b986ed1a0e6196047f5a6aaf89fb590d8854a35"
     },
     {
       "path": "scripts/lib/fleet-schedule-plan.sh",
@@ -182,7 +182,7 @@
     },
     {
       "path": "scripts/lib/fleet-trust.sh",
-      "sha256": "b2a8d263da2440c26503f0b69d89761aa4c5eed55cefcd5c87e6cf78d47a5681"
+      "sha256": "617ffb5f84ae1000e634f97ecf2eb0af362045000fdf3499b0010d60e0aa5187"
     },
     {
       "path": "scripts/lib/fleet-vcs.sh",
@@ -198,11 +198,11 @@
     },
     {
       "path": "scripts/lib/interop.sh",
-      "sha256": "487f359093a33000856f643512fdad581a78e3f913af2582f7c0402fad5d1826"
+      "sha256": "71feb8b0ce2551652ea31b477d887eea83169c0cf86fc2b4606f73ed09307b79"
     },
     {
       "path": "scripts/lib/inventory.sh",
-      "sha256": "4b30cff4bcdf6d46d93f80003498a925d9940e4a5aa39ac1e8c8c1466a304227"
+      "sha256": "782438d4c08b0da7fe710105df6a15b6349bd7f55aef2426e1bce713c2aee756"
     },
     {
       "path": "scripts/lib/lane.sh",
