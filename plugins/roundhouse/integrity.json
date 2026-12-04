@@ -50,7 +50,7 @@
     },
     {
       "path": "scripts/codex-plugin-hooks.mjs",
-      "sha256": "b22e992a4ee918feed0a67628eba9a4063051825b9201edef264e39270eec4b4"
+      "sha256": "901bc943cf15bf9eac41d10a895b5a044688c223ab1ad828badc877f0ddd117a"
     },
     {
       "path": "scripts/codex-plugin-hooks.ps1",
@@ -258,7 +258,7 @@
     },
     {
       "path": "scripts/plugins-windows.ps1",
-      "sha256": "a761e6d2b164e726905114639d894976e4fae5dff8465505e375f30e5e061d60"
+      "sha256": "899578f32044ebbf9b7b40957e59cba470aac939a0768feeb1acabd5c6eced91"
     },
     {
       "path": "scripts/preflight",

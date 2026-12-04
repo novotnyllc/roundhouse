@@ -738,6 +738,12 @@ function sealPluginCache(pluginId) {
 }
 
 async function main() {
+  if (process.argv[2] === "compare-trees") {
+    const [left, right, ...rest] = process.argv.slice(3);
+    if (!left || !right || rest.length) fail("usage: codex-plugin-hooks.mjs compare-trees LEFT RIGHT");
+    if (!treesIdentical(left, right, { rejectEscapingLinks: true })) fail("plugin trees differ or cannot be verified", 75);
+    return;
+  }
   if (process.argv[2] === "sync") {
     // sync [--codex-executable PATH] ROOT REVISION [ROOT REVISION ...]:
     // trigger Codex's own marketplace sync and report which roots reached

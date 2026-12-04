@@ -16,8 +16,8 @@
 #   3. Codex: reconcile every installed, ENABLED copy against its
 #      marketplace's catalog. Codex reinstalls only when a marketplace clone
 #      MOVES, so a clone already at the latest revision can still hold an old
-#      copy; a copy whose source SHA is not the catalog's is reinstalled with
-#      `codex plugin add` — the reinstall `codex-plugin-hooks.mjs update`
+#      copy; a copy without the catalog SHA or verified identical bytes is
+#      reinstalled with `codex plugin add` — the reinstall `codex-plugin-hooks.mjs update`
 #      runs, without its unverified re-trust of changed hooks. A hook that
 #      changed reads `modified`, untrusted, as Codex itself leaves it.
 #   4. Codex: byte-verified hook approval for the fleet's own plugins
@@ -354,26 +354,28 @@ function Get-PinnedSha([object]$Entry) {
     return $null
 }
 
-function Update-StaleCodexCopies([string]$Codex, [object[]]$Markets) {
-    # Every installed, ENABLED Codex copy whose source SHA is not the one its
-    # marketplace's catalog pins is reinstalled (a disabled copy is the
-    # operator's, and `codex plugin add` would enable it).
+function Update-StaleCodexCopies([string]$Codex, [object[]]$Markets, [string]$Node, [string]$Helper) {
+    # Only enabled copies are reconciled: `codex plugin add` would enable a disabled copy.
     $Installed = Get-CodexInstalled $Codex
     if ($null -eq $Installed) {
         Add-Note "hold" "codex plugin list did not answer"
         return
     }
+    $ClaudeInstalled = if ($Node) { Get-InstalledClaudePlugins } else { @{} }
     foreach ($Market in $Markets) {
         $Catalog = Read-Catalog $Market.Root $CodexCatalogPaths
         foreach ($Record in @($Installed | Where-Object { [string]$_.marketplaceName -ceq $Market.Name -and $_.enabled -eq $true })) {
             $Id = [string]$Record.pluginId
             if ($Id -cnotmatch $PluginIdPattern) { continue }
-            $Sha = Get-PinnedSha (Get-CatalogEntry $Catalog ([string]$Record.name))
-            if ($null -eq $Sha -or [string]$Record.source.sha -ceq $Sha) { continue }
+            $Entry = Get-CatalogEntry $Catalog ([string]$Record.name)
+            $Sha = Get-PinnedSha $Entry
+            if ($null -eq $Sha) { continue }
+            if (Test-CodexCopyCurrent $Record $Id $Sha $Entry $ClaudeInstalled[$Id] $Node $Helper) { continue }
             $Add = Invoke-Tool $Codex @("plugin", "add", $Id, "--json") 240
             $After = Get-CodexInstalled $Codex
             $Now = @($After | Where-Object { [string]$_.pluginId -ceq $Id }) | Select-Object -First 1
-            if ($Add.ExitCode -eq 0 -and $null -ne $Now -and [string]$Now.source.sha -ceq $Sha) {
+            if ($Add.ExitCode -eq 0 -and
+                (Test-CodexCopyCurrent $Now $Id $Sha $Entry $ClaudeInstalled[$Id] $Node $Helper)) {
                 Add-Note "update" "codex $Id $($Record.version) -> $($Now.version)"
             } else {
                 Add-Note "hold" "codex $Id is not at its catalog's $($Sha.Substring(0, 12)) yet; the next run retries"
@@ -409,10 +411,47 @@ function Get-UnversionedGitSource([object]$Source) {
     }
 }
 
-function Approve-FleetHooks([string]$Node, [string]$Helper, [string]$Codex) {
+function Get-ClaudeCatalog([string]$Marketplace) {
     $Known = Read-JsonFile ([IO.Path]::Combine((Get-ClaudeHome), "plugins", "known_marketplaces.json"))
-    $Location = if ($Known) { [string]$Known.$FleetMarketplace.installLocation } else { "" }
-    $ClaudeCatalog = if ($Location) { Read-Catalog $Location @(, @(".claude-plugin", "marketplace.json")) } else { $null }
+    $Location = [string]$Known.$Marketplace.installLocation
+    if ($Location) { return Read-Catalog $Location @(, @(".claude-plugin", "marketplace.json")) }
+    return $null
+}
+
+function Get-PinnedClaudeTree([object]$Record, [string]$Sha) {
+    $Tree = [string]$Record.installPath
+    if ($Record.gitCommitSha -is [string] -and $Record.gitCommitSha -ceq $Sha -and
+        $Tree -and (Test-Path -LiteralPath $Tree -PathType Container)) {
+        return $Tree
+    }
+    return $null
+}
+
+function Get-CodexCacheTree([string]$Id, [object]$Version) {
+    $Name, $Marketplace = $Id.Split("@")
+    foreach ($Part in @($Name, $Marketplace, $Version)) {
+        if ($Part -isnot [string] -or $Part -cnotmatch $PartPattern -or $Part -in @(".", "..")) { return $null }
+    }
+    return [IO.Path]::Combine((Get-CodexHome), "plugins", "cache", $Marketplace, $Name, $Version)
+}
+
+function Test-CodexCopyCurrent([object]$Record, [string]$Id, [string]$Sha, [object]$Entry,
+    [object]$ClaudeRecord, [string]$Node, [string]$Helper) {
+    if ([string]$Record.source.sha -ceq $Sha) { return $true }
+    if (-not $Node -or -not (Get-UnversionedGitSource $Record.source) -or
+        "$($Record.name)@$($Record.marketplaceName)" -cne $Id) { return $false }
+    $Identity = Get-SourceIdentity $Record.source
+    if ($null -eq $Identity -or $Identity -cne (Get-SourceIdentity $Entry.source)) { return $false }
+    $VerifiedTree = Get-PinnedClaudeTree $ClaudeRecord $Sha
+    $CodexTree = Get-CodexCacheTree $Id $Record.version
+    if (-not $VerifiedTree -or -not $CodexTree) { return $false }
+    $ClaudeEntry = Get-CatalogEntry (Get-ClaudeCatalog $Record.marketplaceName) $Record.name
+    return (Get-PinnedSha $ClaudeEntry) -ceq $Sha -and $Identity -ceq (Get-SourceIdentity $ClaudeEntry.source) -and
+        (Invoke-Tool $Node @($Helper, "compare-trees", $CodexTree, $VerifiedTree) 60).ExitCode -eq 0
+}
+
+function Approve-FleetHooks([string]$Node, [string]$Helper, [string]$Codex) {
+    $ClaudeCatalog = Get-ClaudeCatalog $FleetMarketplace
     $ClaudeInstalled = Get-InstalledClaudePlugins
     $Installed = Get-CodexInstalled $Codex
     if ($null -eq $Installed) {
@@ -441,18 +480,16 @@ function Approve-FleetHooks([string]$Node, [string]$Helper, [string]$Codex) {
             Add-Note "hold" "$Id hooks: Codex has not synced to $($Sha.Substring(0, 12)) yet; the next run retries"
             continue
         }
-        $ClaudeRecord = $ClaudeInstalled[$Id]
-        $VerifiedTree = if ($ClaudeRecord -and [string]$ClaudeRecord.gitCommitSha -ceq $Sha) { [string]$ClaudeRecord.installPath } else { "" }
-        if ([string]::IsNullOrEmpty($VerifiedTree) -or -not (Test-Path -LiteralPath $VerifiedTree -PathType Container)) {
+        $VerifiedTree = Get-PinnedClaudeTree $ClaudeInstalled[$Id] $Sha
+        if (-not $VerifiedTree) {
             Add-Note "hold" "$Id hooks: no Claude install at $($Sha.Substring(0, 12)) to compare against"
             continue
         }
-        $Version = [string]$Record.version
-        if ($Record.version -isnot [string] -or $Version -cnotmatch $PartPattern -or $Version -in @(".", "..")) {
+        $CodexTree = Get-CodexCacheTree $Id $Record.version
+        if (-not $CodexTree) {
             Add-Note "hold" "$Id hooks: Codex's record names no installed copy"
             continue
         }
-        $CodexTree = [IO.Path]::Combine((Get-CodexHome), "plugins", "cache", $FleetMarketplace, $Name, $Version)
         if (-not (Test-Path -LiteralPath $CodexTree -PathType Container)) {
             Add-Note "hold" "$Id hooks: Codex's installed copy is missing"
             continue
@@ -466,7 +503,18 @@ function Approve-FleetHooks([string]$Node, [string]$Helper, [string]$Codex) {
             Add-Note "hold" "$Id hooks: a hook was never trusted; approve it explicitly (approve-codex-plugin-hooks)"
             continue
         }
-        if ([int]$Status.modified -eq 0) { continue }
+        if ([int]$Status.modified -eq 0) {
+            if ($GitSource) {
+                $AfterStatus = Get-CodexInstalled $Codex
+                $Active = $AfterStatus | Where-Object { $_.pluginId -ceq $Id } | Select-Object -First 1
+                if ($Active.enabled -ne $true -or $Active.version -isnot [string] -or $Active.version -cne $Record.version -or
+                    (Get-UnversionedGitSource $Active.source) -cne $GitSource -or
+                    (Invoke-Tool $Node @($Helper, "compare-trees", $CodexTree, $VerifiedTree) 60).ExitCode -ne 0) {
+                    Add-Note "hold" "$Id hooks: Codex's active copy moved or differs from Claude's verified install"
+                }
+            }
+            continue
+        }
         # The helper re-checks the record and that the two trees are
         # byte-identical in the one app server
         # session that writes trust, and carries only existing trust.
@@ -521,7 +569,7 @@ function Invoke-PluginCurrency {
             } else {
                 Sync-Codex $Node.Path $Helper $Codex $Markets $Git
             }
-            Update-StaleCodexCopies $Codex $Markets
+            Update-StaleCodexCopies $Codex $Markets $Node.Path $Helper
             if ($null -ne $Node) { Approve-FleetHooks $Node.Path $Helper $Codex }
         } else {
             Add-Note "note" "Codex is not installed"
@@ -587,6 +635,9 @@ if ($SelfTest) {
         Write-Fixture (Join-Path $ThirdMarket ".codex-marketplace-install.json") @{ revision = $Old }
         $Helper = Join-Path $FixtureRoot "codex-plugin-hooks.mjs"
         Write-Fixture $Helper "// fixture"
+        $TreeHelper = Join-Path $PSScriptRoot "codex-plugin-hooks.mjs"
+        $RealNode = Find-Tool @("node", "node.exe") @()
+        Assert-True (-not [string]::IsNullOrEmpty($RealNode)) "Node is required to check fixture tree equality"
         $FakeNode = Join-Path $FixtureRoot "path-bin/node.exe"
         Write-Fixture $FakeNode "x"
 
@@ -597,7 +648,6 @@ if ($SelfTest) {
         $Script:CodexRecords = @{}
         $Script:Hooks = @{}
         $Script:Hang = ""
-        $Script:RefuseApproval = ""
         function Reset-Codex {
             $Script:CodexRecords = [ordered]@{
                 "roundhouse@novotnyllc" = @{ pluginId = "roundhouse@novotnyllc"; name = "roundhouse"; marketplaceName = "novotnyllc"
@@ -637,6 +687,10 @@ if ($SelfTest) {
                     return & $Ok (ConvertTo-Json -Depth 6 -InputObject @{ installed = @($Script:CodexRecords.Values) }) }
                 "codex plugin add * --json" {
                     $Id = $Arguments[2]
+                    if ($Id -ceq "ponytail@novotnyllc") {
+                        Write-Fixture (Join-Path $env:CODEX_HOME "plugins/cache/novotnyllc/ponytail/1.0.0/hook.txt") "verified hook"
+                        return & $Ok "{}"
+                    }
                     $Market = if ($Id -like "*@novotnyllc") { $CodexMarket } else { $ThirdMarket }
                     $Sha = Get-PinnedSha (Get-CatalogEntry (Read-Catalog $Market $CodexCatalogPaths) $Id.Split("@")[0])
                     $Script:CodexRecords[$Id].source.sha = $Sha
@@ -647,9 +701,12 @@ if ($SelfTest) {
                 "node * status * --codex-executable codex" {
                     $Counts = $Script:Hooks[$Arguments[2]]
                     return & $Ok (ConvertTo-Json -Compress -InputObject @{ pluginId = $Arguments[2]; modified = $Counts.modified; untrusted = $Counts.untrusted }) }
+                "node * compare-trees *" {
+                    return & $RealInvokeTool $RealNode @($TreeHelper, "compare-trees", $Arguments[2], $Arguments[3]) $TimeoutSeconds }
                 "node * approve * --codex-executable codex" {
-                    if ($Arguments[2] -ceq $Script:RefuseApproval) {
-                        return [pscustomobject]@{ ExitCode = 75; Stdout = ""; TimedOut = $false }
+                    if ($Environment.ROUNDHOUSE_CODEX_GIT_SOURCE) {
+                        return & $RealInvokeTool $RealNode @($TreeHelper, "compare-trees",
+                            $Environment.ROUNDHOUSE_CODEX_TREE, $Environment.ROUNDHOUSE_VERIFIED_TREE) $TimeoutSeconds
                     }
                     return & $Ok "{}" }
             }
@@ -702,14 +759,20 @@ if ($SelfTest) {
         $ClaudeInstalledPath = Join-Path $env:CLAUDE_CONFIG_DIR "plugins/installed_plugins.json"
         $ClaudeCatalogFixture = Read-JsonFile $ClaudeCatalogPath
         $ClaudeInstalledFixture = Read-JsonFile $ClaudeInstalledPath
+        $CodexCatalogPath = Join-Path $CodexMarket ".agents/plugins/marketplace.json"
+        $CodexCatalogFixture = Read-JsonFile $CodexCatalogPath
+        $FleetMarkets = @(@{ Name = $FleetMarketplace; Root = $CodexMarket })
+        Write-Fixture (Join-Path $RoundhouseClaude "hook.txt") "verified hook"
+        Write-Fixture (Join-Path $RoundhouseClaude ".in_use/session") "ignored Claude marker"
         Reset-Run
         foreach ($Name in @("impeccable", "ponytail")) {
             $Id = "$Name@novotnyllc"
             $Source = @{ source = "git"; url = "https://example.invalid/$Name.git"; sha = $New }
             $ClaudeCatalogFixture.plugins += @{ name = $Name; source = $Source }
+            $CodexCatalogFixture.plugins += @{ name = $Name; source = $Source }
             $ClaudeInstalledFixture.plugins | Add-Member -NotePropertyName $Id -NotePropertyValue @(
                 @{ scope = "user"; version = "1.0.0"; gitCommitSha = $New; installPath = $RoundhouseClaude })
-            [void][IO.Directory]::CreateDirectory((Join-Path $env:CODEX_HOME "plugins/cache/novotnyllc/$Name/1.0.0"))
+            Write-Fixture (Join-Path $env:CODEX_HOME "plugins/cache/novotnyllc/$Name/1.0.0/hook.txt") "verified hook"
             $Script:CodexRecords[$Id] = @{ pluginId = $Id; name = $Name; marketplaceName = "novotnyllc"
                 version = "1.0.0"; installed = $true; enabled = $true
                 source = @{ source = "git"; url = $Source.url; ref = "main" } }
@@ -722,6 +785,9 @@ if ($SelfTest) {
         }
         Write-Fixture $ClaudeCatalogPath $ClaudeCatalogFixture
         Write-Fixture $ClaudeInstalledPath $ClaudeInstalledFixture
+        Write-Fixture $CodexCatalogPath $CodexCatalogFixture
+        Update-StaleCodexCopies "codex" $FleetMarkets $FakeNode $Helper
+        Assert-True (-not ($Script:Calls.Line -clike "codex plugin add *")) "an identical SHA-less copy was reinstalled"
         Approve-FleetHooks $FakeNode $Helper "codex"
         foreach ($Name in @("impeccable", "ponytail")) {
             $Call = $Script:Calls | Where-Object { $_.Line -ceq "node $Helper approve $Name@novotnyllc --codex-executable codex" }
@@ -730,14 +796,22 @@ if ($SelfTest) {
             Assert-True (@($Script:Messages -clike "update $Name@novotnyllc hooks: trust carried*").Count -eq 1) "verified approval did not succeed for $Name"
         }
         Reset-Run
-        $Script:RefuseApproval = "ponytail@novotnyllc"
+        Write-Fixture (Join-Path $env:CODEX_HOME "plugins/cache/novotnyllc/ponytail/1.0.0/hook.txt") "different hook"
         $Script:CodexRecords["impeccable@novotnyllc"].source.url = "https://example.invalid/wrong.git"
         Approve-FleetHooks $FakeNode $Helper "codex"
         Assert-True (@($Script:Messages -clike "hold ponytail@novotnyllc hooks: automatic approval refused*").Count -eq 1) "the helper's refusal did not hold the SHA-less copy"
         Assert-True (-not ($Script:Messages -clike "update ponytail@novotnyllc hooks:*")) "the helper's refusal was reported as success"
         Assert-True (-not ($Script:Calls.Line -clike "* approve impeccable@novotnyllc *") -and
             ($Script:Messages -clike "hold impeccable@novotnyllc hooks: Codex's copy is not from the source*")) "a SHA-less copy from another source was not held"
-        $Script:RefuseApproval = ""
+        Reset-Run
+        $Script:Hooks["ponytail@novotnyllc"].modified = 0
+        Approve-FleetHooks $FakeNode $Helper "codex"
+        Assert-True (@($Script:Messages -clike "hold ponytail@novotnyllc hooks: Codex's active copy moved or differs*").Count -eq 1) "a differing SHA-less copy was reported current with already-trusted hooks"
+        Reset-Run
+        Update-StaleCodexCopies "codex" $FleetMarkets $FakeNode $Helper
+        Assert-True ($Script:Calls.Line -ccontains "codex plugin add ponytail@novotnyllc --json" -and
+            $Script:Calls.Line -ccontains "codex plugin add impeccable@novotnyllc --json") "the reinstall gate accepted different bytes or source"
+        Assert-True (@($Script:Messages -clike "update codex ponytail@novotnyllc *").Count -eq 1) "a reinstall that restored identical SHA-less bytes was not reported as an update"
 
         # A hook never trusted is the operator's; a copy not yet at the
         # catalog SHA is not approved.
