@@ -189,7 +189,16 @@ REMOTE_COLLECTOR
       fi
       ;;
     codex-remote-control)
-      if interop_alias=$(wsl_interop_alias "$config" "$target"); then
+      if [ "$interop_location" = local ]; then
+        interop_alias=
+        # The parent supplies its store for re-exec; standalone collection uses the default identity.
+        if ! wsl_interop_local "$config" "$target" \
+          "$(ROUNDHOUSE_FLEET_STORE=${ROUNDHOUSE_FLEET_OPERATOR_STORE:-} fleet_host_name)"; then
+          printf 'roundhouse: operated instance %s has no configured local WSL interop sibling\n' "$target" >&2
+          return 65
+        fi
+      fi
+      if [ "$interop_location" = local ] || interop_alias=$(wsl_interop_alias "$config" "$target"); then
         interop_collect "$interop_alias" "$target" "$snapshot_id" "$sections" \
           "$config_digest" "$observed" "$tmp" "$records" "$interop_location"
         if [ "$interop_collect_ok" = true ]; then
@@ -200,9 +209,6 @@ REMOTE_COLLECTOR
           operation_status=blocked
           operation_envelope_status=unavailable
         fi
-      elif [ "$interop_location" = local ]; then
-        printf 'roundhouse: operated instance %s has no configured WSL interop sibling\n' "$target" >&2
-        return 65
       else
         error=$(jq -cn '[{code:"codex_task_required",severity:"warning",retryable:true,message:"Use the fleet skill to create a visible task on the saved Codex Desktop project"}]')
         jq -cn --arg schema "$schema" --argjson schema_version "$schema_version" \

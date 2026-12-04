@@ -341,22 +341,25 @@ JSON
     fleet_vcs_publish "$hub_store" "$operated_desired"
     jq 'del(.machines["invalid-win"])' "$ROUNDHOUSE_CONFIG" >"$reenroll_root/operated-run.json"
     chmod 600 "$reenroll_root/operated-run.json"
+    operated_status=0
     (
       export HOME="$node_home" XDG_CONFIG_HOME="$node_home/.config"
       export ROUNDHOUSE_CONFIG="$reenroll_root/operated-run.json"
       export ROUNDHOUSE_FLEET_STORE="$operated_root/store" ROUNDHOUSE_FLEET_SIGNING_KEY="$operated_key"
+      export ROUNDHOUSE_FLEET_OPERATOR_STORE="$node_store" ROUNDHOUSE_TRUST_ROOT="$node_home/.config/roundhouse"
       export ROUNDHOUSE_TRUST_ROOT="$node_home/.config/roundhouse"
       export ROUNDHOUSE_INTEROP_ROOT="$reenroll_root/missing-drive"
       "$cli" fleet-verify-remote >/dev/null
       "$cli" fleet-run --fast
-    ) >"$reenroll_root/operated-run.log" 2>&1 || {
+    ) >"$reenroll_root/operated-run.log" 2>&1 || operated_status=$?
+    [ "$operated_status" -eq 2 ] || {
       cat "$reenroll_root/operated-run.log" >&2
-      fail "operated enrollment could not complete its first fleet-run"
+      fail "operated fleet-run did not report failed native interop (status $operated_status)"
     }
     grep -Fq 'WSL interop drive root is unavailable' "$reenroll_root/operated-run.log" &&
       grep -Fq 'native Windows observation is unknown' "$reenroll_root/operated-run.log" &&
       [ ! -e "$operated_root/store/applied/native-win.yaml" ] ||
-      fail "failed native interop did not leave all Windows observations unknown"
+      fail "failed native interop did not leave all Windows observations unknown: $(cat "$reenroll_root/operated-run.log")"
     grep -rq 'outcome: held' "$operated_root/store/journal/native-win" ||
       fail "operated instance recorded no held outcome in its own journal"
     journal_commit=$("$REAL_GIT" -C "$hub_remote" log -1 --format=%H main -- journal/native-win/)

@@ -3331,20 +3331,23 @@ fleet_run_windows_children() {
   child_names=$(jq -r --arg operator "$run_host" '
     .machines | to_entries[] |
     select(.value.platform == "windows" and .value.wsl_interop_via == $operator) | .key
-    ' "$child_config" 2>/dev/null) || return 0
+    ' "$child_config") || return 65
+  [ -n "$child_names" ] || return 0
   while IFS= read -r child_name; do
-    fleet_host_name_ok "$child_name" || continue
-    wsl_interop_alias "$child_config" "$child_name" >/dev/null || continue
     child_status=0
     (
-      fleet_operated_instance_env "$child_name"
+      if ! fleet_host_name_ok "$child_name" || ! wsl_interop_local "$child_config" "$child_name" "$run_host"; then
+        printf 'roundhouse: operated Windows instance %s has no local WSL route via %s\n' "$child_name" "$run_host" >&2
+        exit 65
+      fi
+      fleet_operated_instance_env "$child_name" || exit 65
       [ "$(fleet_identity_get name)" = "$child_name" ] &&
         [ "$(fleet_identity_get platform)" = windows ] &&
         [ -f "$ROUNDHOUSE_FLEET_SIGNING_KEY" ] || {
         printf 'roundhouse: operated Windows instance %s is not enrolled here\n' "$child_name" >&2
         exit 65
       }
-      exec "$script_dir/roundhouse" fleet-run "$@"
+      ROUNDHOUSE_FLEET_OPERATOR_STORE=$run_store exec "$script_dir/roundhouse" fleet-run "$@"
     ) </dev/null || child_status=$?
     [ "$child_status" -le "$run_status" ] || run_status=$child_status
     [ "$child_status" -lt 128 ] || break
@@ -3401,6 +3404,7 @@ fleet_run_command() {
     10)
       printf 'roundhouse: another run holds %s; exiting without acting\n' \
         "$run_lock" >&2
+      if [ "$run_operated" = true ] || [ "$run_with_windows" = true ]; then exit 75; fi
       exit 0
       ;;
     *) exit "$run_lock_status" ;;
@@ -3487,7 +3491,7 @@ fleet_run_command() {
     printf 'roundhouse: a trigger arrived as this run released its lock; took it again and converging in-process\n'
   done
   if [ "$run_with_windows" = true ]; then
-    fleet_run_windows_children ${run_cadence:+"$run_cadence"}
+    fleet_run_windows_children ${run_cadence:+"$run_cadence"} || exit $?
   fi
   exit "$run_status"
 }
@@ -4281,6 +4285,8 @@ fleet_run_windows_pass() {
 }
 
 fleet_run_finish() {
+  local finish_status=0
+  [ "${run_native_unknown:-false}" != true ] || finish_status=2
   # The end of the pass: every item-scoped CONDITION alert whose item this
   # pass checked and did not raise has ended (fleet_alert_sweep, over the
   # table's item-scoped kinds). An item the pass skipped keeps its alert.
@@ -4313,7 +4319,7 @@ fleet_run_finish() {
   if [ "$run_state" = conflicted ]; then
     printf 'roundhouse: converged locally; publication held while the conflict is open (§8.4)\n'
     printf 'roundhouse: starting operation %s (not pushed)\n' "$run_op"
-    exit 0
+    exit "$finish_status"
   fi
   if [ "$run_fetched" != true ]; then
     # §6/convergence.md: an unreachable remote is JOURNALED as `source: none`,
@@ -4325,7 +4331,7 @@ fleet_run_finish() {
       "$(jq -cn --arg at "$(fleet_now)" \
         '{outcome:"unreachable",source:"none",at:$at}')" || :
     printf 'roundhouse: converged from last known; nothing published (the remote was unreachable, journaled source: none)\n'
-    exit 0
+    exit "$finish_status"
   fi
   fleet_run_publish "$run_store" "$run_host" scheduled/agent \
     "$run_mode convergence" "${run_applied_items:--}" || exit $?
@@ -4350,6 +4356,7 @@ fleet_run_finish() {
       fleet_run_nudge "$run_store" "$run_host" "$run_layers" \
         "$(fleet_run_interval_seconds "$run_fold" "$run_host" fast)" || :
   fi
+  return "$finish_status"
 }
 
 fleet_run_resolve_conflict() (

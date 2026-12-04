@@ -3,9 +3,9 @@
 # envelope.
 #
 # A `platform: windows` machine whose `wsl_interop_via` names a configured
-# `platform: wsl` + `transport: ssh` sibling is reachable over this lane. The
-# controller SSHes to the sibling, or launches locally when operating the
-# Windows instance. The launcher changes to the Windows drive and starts
+# `platform: wsl` sibling is reachable over this lane. The controller SSHes
+# to an SSH-configured sibling, or launches on the local WSL operator.
+# The launcher changes to the Windows drive and starts
 # full-path PowerShell 7 with a fixed `-EncodedCommand` bootstrap. Everything
 # else travels on standard input: the integrity-verified
 # `scripts/interop-windows.ps1` launcher and one bounded request. The Windows
@@ -41,6 +41,15 @@ wsl_interop_alias() {
       ($sibling.ssh_alias | type == "string" and test("^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"))) |
     $sibling.ssh_alias
   ' "$1" 2>/dev/null
+}
+
+# wsl_interop_local CONFIG TARGET OPERATOR -> whether this WSL host operates TARGET.
+wsl_interop_local() {
+  jq -e --arg target "$2" --arg operator "$3" '
+    .machines[$target] as $machine | .machines[$operator] as $sibling |
+    $machine.platform == "windows" and $machine.wsl_interop_via == $operator and
+      $sibling.platform == "wsl" and ($sibling.transport == "local" or $sibling.transport == "ssh")
+  ' "$1" >/dev/null 2>&1
 }
 
 # The Windows-side PowerShell 7 and drive root, as seen from WSL. Only the
