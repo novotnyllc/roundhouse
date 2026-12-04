@@ -788,6 +788,43 @@ fleet_doctor_check() {
   fi
 }
 
+fleet_doctor_codex_hooks_row() {
+  if ! command -v codex >/dev/null 2>&1; then
+    fleet_doctor_row ok codex-hooks 'Codex is unavailable on PATH'
+    return
+  fi
+  if ! doctor_codex_list=$(bounded_query codex plugin list --json 2>/dev/null) ||
+    ! doctor_codex_ids=$(printf '%s\n' "$doctor_codex_list" | jq -r '
+      if type == "array" then .
+      elif (.installed | type) == "array" then .installed
+      else error("invalid plugin list") end |
+      [.[] | objects | select(.installed != false and .enabled == true) |
+        (.pluginId // .id) | select(type == "string" and test("^[A-Za-z0-9._-]+@[A-Za-z0-9._-]+$"))] |
+      unique[]' 2>/dev/null); then
+    fleet_doctor_row finding codex-hooks 'could not list enabled Codex plugins'
+    return
+  fi
+  if [ -z "$doctor_codex_ids" ]; then
+    fleet_doctor_row ok codex-hooks 'no enabled Codex plugins'
+    return
+  fi
+  doctor_codex_node=$(fleet_node_path) || {
+    fleet_doctor_row finding codex-hooks 'Node.js is required to read Codex hook status'
+    return
+  }
+  while IFS= read -r doctor_codex_id; do
+    if doctor_codex_status=$(bounded_query "$doctor_codex_node" "$script_dir/codex-plugin-hooks.mjs" \
+      status "$doctor_codex_id" 2>/dev/null) &&
+      doctor_codex_modified=$(printf '%s\n' "$doctor_codex_status" | jq -er '.modified | numbers' 2>/dev/null); then
+      [ "$doctor_codex_modified" = 0 ] ||
+        printf '%s (%s modified)\n' "$doctor_codex_id" "$doctor_codex_modified"
+    else
+      printf '%s (status unavailable)\n' "$doctor_codex_id"
+    fi
+  done <<<"$doctor_codex_ids" | fleet_doctor_check codex-hooks \
+    'no modified hooks for enabled Codex plugins' 'enabled Codex plugins with hook findings'
+}
+
 fleet_readiness_row() {
   # fleet_readiness_row HOST CHECK STATUS DETAIL — the preflight is a table,
   # not a first-failure probe, so one invocation exposes every missing
@@ -1832,6 +1869,8 @@ EOF
       'hosts/<name>.yaml and config.json .machines agree on the overlapping facts' \
       'the two sources of machine truth have drifted (B-1)'
   fi
+
+  fleet_doctor_codex_hooks_row
 
   # --- clocks, because every canary wait is only as good as them ---
   doctor_skew=$(for doctor_journal in "$doctor_store"/journal/*/; do

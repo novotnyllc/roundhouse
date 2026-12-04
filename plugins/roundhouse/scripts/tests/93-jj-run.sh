@@ -1528,7 +1528,8 @@ p0jj_ratchet_unprovable() {
     *) fail "the alert does not name the mark, its newest published ancestor and the doctor: $runjj_detail" ;;
   esac
   [ "$(runjj_ref)" = "$runjj_foreign" ] || fail "a refused pass moved reviewed-ref"
-  runjj_doctor=$(runjj vireo "$cli" fleet-doctor 2>&1) || :
+  runjj_doctor=$(PATH="$tmp/bin:$PATH" CODEX_HOME="$HOME/.codex" \
+    CODEX_HOOK_SCENARIO=not-installed runjj vireo "$cli" fleet-doctor 2>&1) || :
   printf '%s\n' "$runjj_doctor" | grep -E '^FINDING +reviewed-ref ' | grep -Fq 're-point: r=$(jj -R' ||
     fail "the doctor does not show the stuck reviewed-ref with its re-point command: $(printf '%s\n' "$runjj_doctor" | grep reviewed-ref)"
   #    The operator's recovery, run exactly as the refusal printed it.

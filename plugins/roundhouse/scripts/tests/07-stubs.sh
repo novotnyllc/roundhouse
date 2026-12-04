@@ -283,6 +283,8 @@ if [ "${1:-}" = plugin ] && [ "${2:-}" = list ] && [ "${3:-}" = --json ]; then
   [ -z "${CODEX_PLUGIN_SOURCE_URL:-}" ] || codex_plugin_json=$(printf '%s\n' "$codex_plugin_json" |
     jq -c --arg u "$CODEX_PLUGIN_SOURCE_URL" \
       '.installed[0].source = {source: "git", url: $u, sha: .installed[0].source.sha}')
+  [ "${CODEX_HOOK_SCENARIO:-}" != disabled ] || codex_plugin_json=$(printf '%s\n' "$codex_plugin_json" |
+    jq -c '.installed[0].enabled = false')
   printf '%s\n' "$codex_plugin_json"
   exit 0
 fi

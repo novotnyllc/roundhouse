@@ -485,7 +485,8 @@ TOML
     # a host forced back to same-user is not the seamless never-had-a-lane case.
     # Remove the marker (the never-privileged host) and it is OK-degraded again.
     tr_doctor() {
-      env ROUNDHOUSE_SELFTEST=1 ROUNDHOUSE_TRUST_ROOT="$titr" \
+      env PATH="$tmp/bin:$PATH" CODEX_HOME="$HOME/.codex" CODEX_HOOK_SCENARIO=not-installed \
+        ROUNDHOUSE_SELFTEST=1 ROUNDHOUSE_TRUST_ROOT="$titr" \
         ROUNDHOUSE_FLEET_STORE="$store" "$cli" fleet-doctor 2>&1
     }
     tr_doctor | grep -E '^FINDING +privileged-lane ' | grep -Fq 'residual 7' ||

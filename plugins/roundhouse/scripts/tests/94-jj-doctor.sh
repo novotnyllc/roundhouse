@@ -37,7 +37,7 @@ fi
 # opens, directly, for the blocks that only need a published store. Defines the
 # helpers every block uses.
 docjj_setup() {
-  PATH="$(dirname "$real_jj"):$(dirname "$real_yq"):$PATH"
+  PATH="$tmp/bin:$(dirname "$real_jj"):$(dirname "$real_yq"):$PATH"
   export PATH
   # shellcheck source=/dev/null
   ROUNDHOUSE_LIB_ONLY=1 . "$cli"
@@ -91,7 +91,10 @@ TOML
     # Doctor is READ-ONLY and its exit status is the contract: 0 clean, 1
     # with findings. Both are captured, never asserted from the text alone.
     docjj_status=0
-    docjj_rows=$(docjj "$cli" fleet-doctor 2>&1) || docjj_status=$?
+    docjj_rows=$(CODEX_HOME="$HOME/.codex" \
+      CODEX_HOOK_SCENARIO=${CODEX_HOOK_SCENARIO:-untrusted} \
+      CODEX_HOOK_WRITES_FILE="$rjj/doctor-hook-writes" CODEX_HOOK_ORDER_FILE="$rjj/doctor-hook-writes" \
+      docjj "$cli" fleet-doctor 2>&1) || docjj_status=$?
     printf '%s\n' "$docjj_rows"
   }
   docjj_row_ok() {
@@ -543,7 +546,7 @@ docjj_doctor_clean() {
     undescribed conflicts conflict-paths store-symlinks \
     host-local-leak description-sweep findings-sweep trailers poll-floor \
     remote-posture run-lock rewrite-messages banned-keys digest raw-git-push \
-    revert-signature canary-overrides ssh-fields chezmoi hooks \
+    revert-signature canary-overrides ssh-fields chezmoi hooks codex-hooks \
     machine-truth clock; do
     docjj_row_ok "$docjj_expect"
   done
@@ -556,11 +559,12 @@ docjj_doctor_clean() {
     groups: ["development"], package_managers: []}' \
     "$ROUNDHOUSE_CONFIG" >"$rjj/external-config.json"
   chmod 600 "$rjj/external-config.json"
-  ROUNDHOUSE_CONFIG="$rjj/external-config.json" docjj_doctor >/dev/null
+  ROUNDHOUSE_CONFIG="$rjj/external-config.json" CODEX_HOOK_SCENARIO=disabled docjj_doctor >/dev/null
   [ "$docjj_status" -eq 0 ] ||
     fail "doctor found something on an externally scheduled host: $(printf '%s\n' "$docjj_rows" | grep '^FINDING')"
   printf '%s\n' "$docjj_rows" | grep -qE '^ok +schedule +externally scheduled \(scheduler: external\)' ||
     fail "doctor did not report the host as externally scheduled: $(printf '%s\n' "$docjj_rows" | grep schedule || printf '<absent>')"
+  docjj_row_ok codex-hooks
   [ "$(printf '%s\n' "$docjj_rows" | grep -c '^ok ')" -ge 30 ] ||
     fail "doctor printed fewer than the ~30 rows §10.7 tables"
   [ "$(git -C "$doc" for-each-ref --format='%(refname) %(objectname)')" = "$docjj_refs_before" ] ||
@@ -593,8 +597,12 @@ docjj_doctor_clean() {
   # §5.1.3: an enabled hook nothing trusts is REPORTED, by name.
   docjj_fleet_yaml '  commit-guard: enabled'
   docjj_stage 'a standalone hook returns'
-  docjj_doctor >/dev/null
+  CODEX_HOOK_SCENARIO=update docjj_doctor >/dev/null
   docjj_row_fires hooks
+  docjj_row_fires codex-hooks
+  printf '%s\n' "$docjj_rows" | grep -Eq '^FINDING +codex-hooks .*example@test-market \(1 modified\)' ||
+    fail "doctor did not report the enabled Codex plugin and its modified hook count"
+  [ ! -e "$rjj/doctor-hook-writes" ] || fail "doctor wrote Codex hook trust or ran plugin add"
   docjj_fleet_yaml ''
   docjj_stage 'and leaves again'
 
