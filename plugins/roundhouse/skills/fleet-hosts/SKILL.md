@@ -74,6 +74,23 @@ lane. Validation requires that sibling to be a configured `platform: wsl`,
    report the go/no-go table. A host is not "added" until readiness reports
    it.
 
+## Add an operated Windows instance
+
+In the sponsor and WSL configs, give the Windows entry `platform: windows`,
+`transport: codex-remote-control`, `codex_host`, and matching Windows
+`expected_hostname` and `expected_user`. Set `wsl_interop_via` to the
+enrolled `platform: wsl`, `transport: ssh` sibling on the same hardware.
+Run `"$CLI" validate-config` on the sponsor and sibling. The sibling needs
+`jj`, `jq`, `yq`, access to the private fleet store, and PowerShell 7 at
+`/mnt/c/Program Files/PowerShell/7/pwsh.exe`. Use the same Roundhouse
+executor build on Windows and WSL.
+
+From an enrolled durable sponsor, run `"$CLI" fleet-add WINDOWS_NAME` to
+create the Windows instance's separate store and key on the sibling. Log
+in interactively as the configured Windows user, open the sibling's WSL
+distro, and run `"$CLI" fleet-run --fast --with-windows`. This collects
+native inventory and reports items that need Windows changes as held.
+
 ## Remove a host
 
 Order matters: clean up over SSH while access still works, revoke second.
