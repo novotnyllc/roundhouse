@@ -258,7 +258,7 @@
     },
     {
       "path": "scripts/plugins-windows.ps1",
-      "sha256": "f607a1042a6a71c2154ffed0de4363d6728ee657ecf0da2db081df3c328f9a6e"
+      "sha256": "3939373201e1e82c3f475e5ee42b8b3ae2306864be31ad8df5f4eaaea2701f01"
     },
     {
       "path": "scripts/preflight",

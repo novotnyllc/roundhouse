@@ -370,12 +370,12 @@ function Update-StaleCodexCopies([string]$Codex, [object[]]$Markets, [string]$No
             $Entry = Get-CatalogEntry $Catalog ([string]$Record.name)
             $Sha = Get-PinnedSha $Entry
             if ($null -eq $Sha) { continue }
-            if (Test-CodexCopyCurrent $Record $Id $Sha $Entry $ClaudeInstalled[$Id] $Node $Helper) { continue }
+            if (Test-CodexCopyCurrent $Codex $Record $Id $Sha $Entry $ClaudeInstalled[$Id] $Node $Helper) { continue }
             $Add = Invoke-Tool $Codex @("plugin", "add", $Id, "--json") 240
             $After = Get-CodexInstalled $Codex
             $Now = @($After | Where-Object { [string]$_.pluginId -ceq $Id }) | Select-Object -First 1
             if ($Add.ExitCode -eq 0 -and
-                (Test-CodexCopyCurrent $Now $Id $Sha $Entry $ClaudeInstalled[$Id] $Node $Helper)) {
+                (Test-CodexCopyCurrent $Codex $Now $Id $Sha $Entry $ClaudeInstalled[$Id] $Node $Helper)) {
                 Add-Note "update" "codex $Id $($Record.version) -> $($Now.version)"
             } else {
                 Add-Note "hold" "codex $Id is not at its catalog's $($Sha.Substring(0, 12)) yet; the next run retries"
@@ -401,7 +401,7 @@ function Get-SourceIdentity([object]$Source) {
 
 function Get-UnversionedGitSource([object]$Source) {
     if ($Source.source -isnot [string] -or $Source.source -cne "git" -or $Source.url -isnot [string] -or
-        ($null -ne $Source.sha -and ($Source.sha -isnot [string] -or $Source.sha -cne ""))) { return $null }
+        ($null -ne $Source.sha -and ($Source.sha -isnot [string] -or $Source.sha.Length -ne 0))) { return $null }
     if ($null -ne $Source.path -and
         ($Source.path -isnot [string] -or $Source.path -cmatch '^/|\\|(^|/)\.\.(/|$)')) { return $null }
     $Json = ConvertTo-Json -Compress -InputObject @($Source.url, $Source.path)
@@ -435,10 +435,11 @@ function Get-CodexCacheTree([string]$Id, [object]$Version) {
     return [IO.Path]::Combine((Get-CodexHome), "plugins", "cache", $Marketplace, $Name, $Version)
 }
 
-function Test-CodexCopyCurrent([object]$Record, [string]$Id, [string]$Sha, [object]$Entry,
+function Test-CodexCopyCurrent([string]$Codex, [object]$Record, [string]$Id, [string]$Sha, [object]$Entry,
     [object]$ClaudeRecord, [string]$Node, [string]$Helper) {
     if ([string]$Record.source.sha -ceq $Sha) { return $true }
-    if (-not $Node -or -not (Get-UnversionedGitSource $Record.source) -or
+    $GitSource = Get-UnversionedGitSource $Record.source
+    if (-not $Node -or -not $GitSource -or
         "$($Record.name)@$($Record.marketplaceName)" -cne $Id) { return $false }
     $Identity = Get-SourceIdentity $Record.source
     if ($null -eq $Identity -or -not [string]::Equals($Identity, (Get-SourceIdentity $Entry.source), [StringComparison]::Ordinal)) { return $false }
@@ -446,9 +447,14 @@ function Test-CodexCopyCurrent([object]$Record, [string]$Id, [string]$Sha, [obje
     $CodexTree = Get-CodexCacheTree $Id $Record.version
     if (-not $VerifiedTree -or -not $CodexTree) { return $false }
     $ClaudeEntry = Get-CatalogEntry (Get-ClaudeCatalog $Record.marketplaceName) $Record.name
-    return (Get-PinnedSha $ClaudeEntry) -ceq $Sha -and
-        [string]::Equals($Identity, (Get-SourceIdentity $ClaudeEntry.source), [StringComparison]::Ordinal) -and
-        (Invoke-Tool $Node @($Helper, "compare-trees", $CodexTree, $VerifiedTree) 60).ExitCode -eq 0
+    if ((Get-PinnedSha $ClaudeEntry) -cne $Sha -or
+        -not [string]::Equals($Identity, (Get-SourceIdentity $ClaudeEntry.source), [StringComparison]::Ordinal) -or
+        (Invoke-Tool $Node @($Helper, "compare-trees", $CodexTree, $VerifiedTree) 60).ExitCode -ne 0) { return $false }
+    $AfterCompare = Get-CodexInstalled $Codex
+    $Active = $AfterCompare | Where-Object { [string]::Equals($_.pluginId, $Id, [StringComparison]::Ordinal) } | Select-Object -First 1
+    return [object]::Equals($Active.enabled, $Record.enabled) -and $Active.version -is [string] -and
+        [string]::Equals($Active.version, $Record.version, [StringComparison]::Ordinal) -and
+        [string]::Equals((Get-UnversionedGitSource $Active.source), $GitSource, [StringComparison]::Ordinal)
 }
 
 function Approve-FleetHooks([string]$Node, [string]$Helper, [string]$Codex) {
@@ -649,6 +655,7 @@ if ($SelfTest) {
         $Script:CodexRecords = @{}
         $Script:Hooks = @{}
         $Script:Hang = ""
+        $Script:MovePonytailAfterCompare = $false
         function Reset-Codex {
             $Script:CodexRecords = [ordered]@{
                 "roundhouse@novotnyllc" = @{ pluginId = "roundhouse@novotnyllc"; name = "roundhouse"; marketplaceName = "novotnyllc"
@@ -689,6 +696,7 @@ if ($SelfTest) {
                 "codex plugin add * --json" {
                     $Id = $Arguments[2]
                     if ($Id -ceq "ponytail@novotnyllc") {
+                        $Script:CodexRecords[$Id].version = "1.0.0"
                         Write-Fixture (Join-Path $env:CODEX_HOME "plugins/cache/novotnyllc/ponytail/1.0.0/hook.txt") "verified hook"
                         return & $Ok "{}"
                     }
@@ -703,7 +711,12 @@ if ($SelfTest) {
                     $Counts = $Script:Hooks[$Arguments[2]]
                     return & $Ok (ConvertTo-Json -Compress -InputObject @{ pluginId = $Arguments[2]; modified = $Counts.modified; untrusted = $Counts.untrusted }) }
                 "node * compare-trees *" {
-                    return & $RealInvokeTool $RealNode @($TreeHelper, "compare-trees", $Arguments[2], $Arguments[3]) $TimeoutSeconds }
+                    $Compared = & $RealInvokeTool $RealNode @($TreeHelper, "compare-trees", $Arguments[2], $Arguments[3]) $TimeoutSeconds
+                    if ($Script:MovePonytailAfterCompare -and $Compared.ExitCode -eq 0 -and $Arguments[2] -ceq $PonytailTree) {
+                        $Script:CodexRecords["ponytail@novotnyllc"].version = "1.0.1"
+                        $Script:MovePonytailAfterCompare = $false
+                    }
+                    return $Compared }
                 "node * approve * --codex-executable codex" {
                     if ($Environment.ROUNDHOUSE_CODEX_GIT_SOURCE) {
                         return & $RealInvokeTool $RealNode @($TreeHelper, "compare-trees",
@@ -796,6 +809,12 @@ if ($SelfTest) {
             Assert-True ($Call.Environment.ROUNDHOUSE_CODEX_GIT_SOURCE -ceq ('["https://example.invalid/' + $Name + '.git",' + $PathJson + ']')) "approval did not carry the exact git source for $Name"
             Assert-True (@($Script:Messages -clike "update $Name@novotnyllc hooks: trust carried*").Count -eq 1) "verified approval did not succeed for $Name"
         }
+        Reset-Run
+        $PonytailTree = Get-CodexCacheTree "ponytail@novotnyllc" "1.0.0"
+        $Script:MovePonytailAfterCompare = $true
+        Update-StaleCodexCopies "codex" $FleetMarkets $FakeNode $Helper
+        Assert-True (-not $Script:MovePonytailAfterCompare -and
+            $Script:Calls.Line -ccontains "codex plugin add ponytail@novotnyllc --json") "a changed active version skipped reinstall after comparing the old cache"
         Reset-Run
         Write-Fixture (Join-Path $env:CODEX_HOME "plugins/cache/novotnyllc/ponytail/1.0.0/hook.txt") "different hook"
         $Script:CodexRecords["impeccable@novotnyllc"].source.url = "https://example.invalid/impeccable.GIT"
