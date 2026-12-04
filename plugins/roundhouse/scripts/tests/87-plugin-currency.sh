@@ -1344,6 +1344,39 @@ SH
     pc_codex_held && [ "$(cat "$pc/hooks-state/trusted")" = sha256:old ] &&
       ! grep -q '^trust' "$pc/hooks-state/log" ||
       fail "a symlink into a nested .git had its modified hook trusted (got $pc_status)"
+    for pc_link_case in contained reentry version-root; do
+      pc_hooks_reset
+      fleet_run_marketplace_repair_reset
+      printf '%s\n' new >"$pc/hooks-state/version"
+      pc_codex_tree="$pc/codex-home/plugins/cache/m/widget/new"
+      pc_claude_tree="$pc/claude-installs/widget@m/1.1.0"
+      if [ "$pc_link_case" = contained ]; then
+        for pc_tree in "$pc_claude_tree" "$pc_codex_tree"; do
+          ln -s hooks "$pc_tree/inside"
+          ln -s inside/hooks.json "$pc_tree/alias"
+        done
+        pc_hooks_apply && [ "$(cat "$pc/hooks-state/trusted")" = sha256:new ] ||
+          fail "a contained symlink chain was refused: $(cat "$pc/hooks-err")"
+        continue
+      fi
+      if [ "$pc_link_case" = reentry ]; then
+        for pc_tree in "$pc_claude_tree" "$pc_codex_tree"; do
+          mkdir -p "$pc_tree/alternative"
+          printf 'different target\n' >"$pc_tree/alternative/README.md"
+          ln -s ../bridge/README.md "$pc_tree/alias"
+        done
+        ln -s 1.1.0 "${pc_claude_tree%/*}/bridge"
+        ln -s new/alternative "${pc_codex_tree%/*}/bridge"
+      else
+        mv "$pc_codex_tree" "${pc_codex_tree%/*}/saved"
+        ln -s saved "$pc_codex_tree"
+      fi
+      pc_status=0
+      pc_hooks_apply || pc_status=$?
+      pc_codex_held && ! grep -q '^trust' "$pc/hooks-state/log" &&
+        grep -q 'is not byte-identical to the verified tree' "$pc/hooks-err" ||
+        fail "the automatic approval did not reject $pc_link_case: $(cat "$pc/hooks-err")"
+    done
     # ...a hook that was NEVER trusted is not carried over: no new grants.
     pc_hooks_reset
     fleet_run_marketplace_repair_reset

@@ -4,7 +4,7 @@ import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { chmodSync, lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { join, resolve, sep } from "node:path";
+import { join, parse, resolve, sep } from "node:path";
 import { createInterface } from "node:readline";
 
 const TIMEOUT_MS = 15_000;
@@ -19,44 +19,74 @@ function fail(message, exitCode = 1) {
   throw error;
 }
 
+function excludedTreeEntry(name, atRoot) {
+  return name === ".git" || (atRoot && [".in_use", ".orphaned_at",
+    ".codex-marketplace-install.json"].includes(name));
+}
+
+function resolveTreeLink(base, relPath) {
+  // Resolve one component at a time: normalizing `..` or checking only
+  // realpath's result would miss a link that leaves and re-enters the tree.
+  const parts = [];
+  let pending = relPath.split("/");
+  let links = 0;
+  const invalid = () => new Error(`symlink leaves the compared plugin tree or has an invalid target: ${relPath}`);
+  while (pending.length) {
+    const name = pending.shift();
+    if (!name || name === ".") continue;
+    if (name === "..") {
+      if (!parts.length) throw invalid();
+      parts.pop();
+      continue;
+    }
+    if (excludedTreeEntry(name, !parts.length) || (sep === "\\" && /:|[. ]$/.test(name))) {
+      throw invalid();
+    }
+    const path = join(base, ...parts, name);
+    const stat = lstatSync(path);
+    if (stat.isSymbolicLink()) {
+      if (++links > 40) throw invalid();
+      const raw = readlinkSync(path, { encoding: "buffer" });
+      let target = raw.toString();
+      if (!raw.equals(Buffer.from(target))) throw invalid();
+      if (sep === "\\") target = target.replaceAll("/", sep);
+      if (parse(target).root) {
+        if (!target.startsWith(base + sep)) throw invalid();
+        target = target.slice(base.length + 1);
+        parts.length = 0;
+      }
+      pending = target.split(sep).concat(pending);
+    } else {
+      if (!stat.isDirectory() && (pending.length || !stat.isFile())) throw invalid();
+      parts.push(name);
+    }
+  }
+  const to = realpathSync.native(join(base, ...relPath.split("/")));
+  if (!to.startsWith(base + sep) || to !== realpathSync.native(join(base, ...parts))) throw invalid();
+  const resolved = to.slice(base.length + 1).split(sep);
+  if (resolved.some((name, index) => excludedTreeEntry(name, index === 0))) throw invalid();
+  return resolved.join("/");
+}
+
 function treeEntries(root, { rejectEscapingLinks = false } = {}) {
-  // Every regular file (bytes and owner-execute bit) and symlink (target, not
-  // followed) under ROOT, by relative path — the same tree, with the same
+  // Every regular file (bytes and owner-execute bit) and symlink target
+  // under ROOT, by relative path — the same tree, with the same
   // exclusions, that apply-claude.sh's fleet_run_tree_digest hashes: any
   // `.git` is pruned, and the managers' markers at the root are not plugin
   // content: Claude's `.in_use` (file or per-session directory) and
   // `.orphaned_at`, and Codex's `.codex-marketplace-install.json`. Throws when
   // the tree cannot be read.
+  if (!lstatSync(root).isDirectory()) throw new Error(`not a real directory: ${root}`);
+  const base = rejectEscapingLinks ? realpathSync.native(root) : null;
   const entries = new Map();
   const walk = (dir, rel) => {
     for (const name of readdirSync(dir)) {
-      if (name === ".git") continue;
+      if (excludedTreeEntry(name, !rel)) continue;
       const relPath = rel ? `${rel}/${name}` : name;
-      if (!rel && (name === ".in_use" || name === ".orphaned_at" ||
-        name === ".codex-marketplace-install.json")) continue;
       const full = join(dir, name);
       const stat = lstatSync(full);
       if (stat.isSymbolicLink()) {
-        const target = readlinkSync(full);
-        // Two installs can hold the same escaping link text and still resolve
-        // it to different bytes, so carrying trust refuses any link whose
-        // WHOLE chain does not end inside the root, on content the tree
-        // compares (not under an excluded marker such as `.in_use`).
-        if (rejectEscapingLinks) {
-          const base = realpathSync(root);
-          let to;
-          try {
-            to = realpathSync(full);
-          } catch {
-            throw new Error(`symlink does not resolve: ${relPath}`);
-          }
-          const inside = to.startsWith(base + sep) ? to.slice(base.length + 1) : null;
-          const parts = inside === null ? [] : inside.split(sep);
-          if (inside === null || parts.includes(".git") || [".in_use", ".orphaned_at",
-            ".codex-marketplace-install.json"].includes(parts[0])) {
-            throw new Error(`symlink escapes the compared plugin tree: ${relPath}`);
-          }
-        }
+        const target = rejectEscapingLinks ? resolveTreeLink(base, relPath) : readlinkSync(full);
         entries.set(relPath, `link ${target}`);
       }
       else if (stat.isDirectory()) walk(full, relPath);
