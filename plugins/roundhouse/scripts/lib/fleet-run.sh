@@ -1813,17 +1813,18 @@ fleet_run_codex_hooks_owed_path() {
 
 fleet_run_codex_hooks_prune() {
   # Only enabled plugins in the current plan can owe hook approval.
-  local owed_dir owed
-  owed_dir=$(fleet_run_state_dir)/codex-hooks-owed
-  [ -d "$owed_dir" ] || return 0
-  printf '%s\n' "$owed_dir"/plugins.* |
-    awk -F "$fleet_run_sep" '
-      FILENAME != "-" { if ($2 ~ /^plugins[.]/ && $8 == "enabled") enabled[$2] = 1; next }
-      { item = $0; sub(/^.*\//, "", item); if (!(item in enabled)) print }
-    ' "$1" - |
-    while IFS= read -r owed; do
-      [ ! -f "$owed" ] || rm -f "$owed"
-    done
+  local owed_dir owed enabled item
+  owed_dir=$(fleet_run_state_dir)/codex-hooks-owed || return $?
+  [ ! -L "$owed_dir" ] && [ -d "$owed_dir" ] || return 0
+  enabled=$(awk -F "$fleet_run_sep" '$2 ~ /^plugins[.]/ && $8 == "enabled" { print $2 }' "$1") || return $?
+  for owed in "$owed_dir"/plugins.*; do
+    [ -f "$owed" ] || continue
+    item=${owed##*/}
+    if [[ $item != *$'\n'* && $'\n'$enabled$'\n' == *$'\n'"$item"$'\n'* ]]; then
+      continue
+    fi
+    rm -f -- "$owed" || return $?
+  done
 }
 
 fleet_run_codex_hooks_retry() {

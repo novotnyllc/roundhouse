@@ -1544,7 +1544,13 @@ SH
       print "pass", "plugins.off", "", "", "", "", "", "disabled"
       print "pass", "plugins.absent", "", "", "", "", "", "absent"
     }' >"$pc/hooks-plan"
-    fleet_run_codex_hooks_prune "$pc/hooks-plan"
+    pc_owed_dir=${pc_owed%/*}
+    pc_newline_owed=$pc_owed_dir/plugins.stray$'\n'outside-owed
+    : >"$pc_newline_owed"
+    : >"$pc/outside-owed"
+    (cd "$pc" && fleet_run_codex_hooks_prune "$pc/hooks-plan") || exit 1
+    [ ! -e "$pc_newline_owed" ] && [ -f "$pc/outside-owed" ] ||
+      fail "the plan sweep split a newline in an owed path"
     [ -f "$pc_owed" ] ||
       fail "the plan sweep dropped an enabled plugin's owed approval"
     for pc_item in off absent unmanaged; do
@@ -1552,6 +1558,14 @@ SH
         fail "the plan sweep kept an owed approval for $pc_item"
     done
     rm -f "$pc_owed"
+    (
+      fleet_run_state_dir() { printf '%s\n' "$pc/symlink-owed-state"; }
+      mkdir -p "$pc/symlink-owed-state" "$pc/other-owed"
+      ln -s "$pc/other-owed" "$pc/symlink-owed-state/codex-hooks-owed"
+      : >"$pc/other-owed/plugins.unmanaged"
+      fleet_run_codex_hooks_prune "$pc/hooks-plan"
+      [ -f "$pc/other-owed/plugins.unmanaged" ] || fail "the plan sweep followed a symlinked owed directory"
+    ) || exit 1
     # The helper's update NEVER reports trust it did not carry: when Codex's
     # startup sync advances the copy under its snapshot (trusted hooks then
     # read modified), it says so and fails, and writes nothing.
