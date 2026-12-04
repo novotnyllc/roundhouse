@@ -871,6 +871,31 @@ printf '%s' '$add_principal' | \"\$remote_ssh_keygen\" -Y sign -n $fleet_trust_e
     exit 65
   }
 
+  add_roster=$(fleet_enroll_roster_path "$add_store")
+  if [ "$add_operated" = true ]; then
+    add_keygen=$(system_ssh_keygen_path)
+    fleet_signer_entry "$add_pub" >"$add_tmp/candidate.pub"
+    if ! "$add_keygen" -lf "$add_tmp/candidate.pub" -E sha256 >"$add_tmp/candidate.fp" ||
+      ! ssh_run "$add_ssh" "$add_ssh_prologue
+\"\$(fleet_remote_ssh_keygen_path)\" -lf \"\$sibling_key.pub\" -E sha256" >"$add_tmp/sibling.fp" ||
+      ! yq -o=json '.' "$add_roster" >"$add_tmp/roster.json" ||
+      ! jq -r --arg principal "$add_principal" --arg target "$add_target" '
+        ((.durable, .ephemeral) // {} | .[] | select(.principal != $principal) | .key),
+        (.retired // {} | to_entries[] | select(.key != $target) | .value.key) | strings
+      ' "$add_tmp/roster.json" >"$add_tmp/roster.pub"; then
+      printf 'roundhouse: could not verify signing key uniqueness for %s; nothing was recorded\n' "$add_target" >&2
+      exit 65
+    fi
+    if [ -s "$add_tmp/roster.pub" ]; then
+      "$add_keygen" -lf "$add_tmp/roster.pub" -E sha256 >>"$add_tmp/sibling.fp" || exit 65
+    fi
+    add_fingerprint=$(awk 'NR == 1 { print $2 }' "$add_tmp/candidate.fp")
+    if awk -v key="$add_fingerprint" '$2 == key { found = 1 } END { exit !found }' "$add_tmp/sibling.fp"; then
+      printf 'roundhouse: %s reuses a WSL sibling or another fleet principal signing key; nothing was recorded\n' "$add_target" >&2
+      exit 65
+    fi
+  fi
+
   add_posture=
   if [ "$add_class" = durable ]; then
     [ -z "$add_remote" ] || fleet_validate_fetch_url "$add_remote" || {
@@ -926,7 +951,6 @@ fi
 \"\$rh\" fleet-verify-remote 2>&1" 2>&1) || add_posture=
   fi
 
-  add_roster=$(fleet_enroll_roster_path "$add_store")
   fleet_enroll_roster_touch "$add_roster"
   add_now=$(fleet_now)
   if [ "$add_class" = ephemeral ]; then

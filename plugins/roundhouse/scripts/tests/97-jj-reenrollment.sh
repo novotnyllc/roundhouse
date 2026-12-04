@@ -292,6 +292,21 @@ JSON
       [ ! -e "$node_home/.ssh/roundhouse_node_invalid-win_ed25519" ] ||
       fail "invalid Windows interop sibling did not refuse before enrollment"
 
+    cp "$hub_store/trust/signers.yaml" "$reenroll_root/roster-before-copy"
+    for copied_key in "$sibling_key" "$ROUNDHOUSE_FLEET_SIGNING_KEY"; do
+      cp "$copied_key" "$operated_key"
+      printf '%s changed-comment\n' "$(fleet_signer_entry "$copied_key.pub")" >"$operated_key.pub"
+      refused_status=0
+      refused_out=$("$cli" fleet-add native-win 2>&1) || refused_status=$?
+      [ "$refused_status" -eq 65 ] &&
+        printf '%s\n' "$refused_out" | grep -Fq 'reuses a WSL sibling or another fleet principal signing key' &&
+        cmp -s "$hub_store/trust/signers.yaml" "$reenroll_root/roster-before-copy" &&
+        [ "$(jj -R "$hub_store" log -r main --no-graph -T 'commit_id')" = "$refused_tip" ] &&
+        [ ! -e "$operated_root" ] && [ ! -e "$hub_store/hosts/native-win.yaml" ] ||
+        fail "copied key was not refused before enrollment: $refused_out"
+    done
+    rm "$operated_key" "$operated_key.pub"
+
     operated_add=$("$cli" fleet-add native-win 2>&1) || {
       printf '%s\n' "$operated_add" >&2
       fail "operated enrollment failed"
