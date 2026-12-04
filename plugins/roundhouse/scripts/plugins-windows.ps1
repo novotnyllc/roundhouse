@@ -24,8 +24,9 @@
 #      (novotnyllc: roundhouse, railyard, agent-utilities, impeccable, ponytail),
 #      under the same verified-identity contract as the POSIX run (lib/fleet-run.sh
 #      fleet_run_approve_plugin_hooks / fleet_run_codex_bytes_verified):
-#      Codex's copy is from the source Claude's catalog names, at its pinned
-#      SHA; Claude's user install is at that SHA; and the helper itself checks
+#      Codex's copy is from the source Claude's catalog names, with either
+#      its pinned SHA or a SHA-less git record; Claude's user install is at
+#      the pin; and the helper itself checks
 #      the two trees byte-identical in the session that writes trust. A hook
 #      never trusted is the operator's, always.
 #   5. A status file under %LOCALAPPDATA%\Roundhouse\plugin-currency\, which
@@ -393,7 +394,19 @@ function Get-SourceIdentity([object]$Source) {
     }
     $Url = $Url -replace '[.]git$', ''
     $Path = ([string]$Source.path) -replace '^[.]/', '' -replace '^[.]$', '' -replace '/+$', ''
-    return "$Url|$Path"
+    return ConvertTo-Json -Compress -InputObject @($Url, $Path)
+}
+
+function Get-UnversionedGitSource([object]$Source) {
+    if ($Source.source -isnot [string] -or $Source.source -cne "git" -or $Source.url -isnot [string] -or
+        ($null -ne $Source.sha -and ($Source.sha -isnot [string] -or $Source.sha -cne ""))) { return $null }
+    if ($null -ne $Source.path -and
+        ($Source.path -isnot [string] -or $Source.path -cmatch '^/|\\|(^|/)\.\.(/|$)')) { return $null }
+    $Json = ConvertTo-Json -Compress -InputObject @($Source.url, $Source.path)
+    # JSON.stringify leaves these characters literal. Preserve escaped backslashes.
+    return $Json -creplace '(?<!\\)((?:\\\\)*)\\u(0085|2028|2029)', {
+        $_.Groups[1].Value + [char][Convert]::ToInt32($_.Groups[2].Value, 16)
+    }
 }
 
 function Approve-FleetHooks([string]$Node, [string]$Helper, [string]$Codex) {
@@ -423,7 +436,8 @@ function Approve-FleetHooks([string]$Node, [string]$Helper, [string]$Codex) {
             Add-Note "hold" "$Id hooks: Codex's copy is not from the source Claude's catalog names"
             continue
         }
-        if ([string]$Record.source.sha -cne $Sha) {
+        $GitSource = Get-UnversionedGitSource $Record.source
+        if ($null -eq $GitSource -and ($Record.source.sha -isnot [string] -or $Record.source.sha -cne $Sha)) {
             Add-Note "hold" "$Id hooks: Codex has not synced to $($Sha.Substring(0, 12)) yet; the next run retries"
             continue
         }
@@ -434,7 +448,7 @@ function Approve-FleetHooks([string]$Node, [string]$Helper, [string]$Codex) {
             continue
         }
         $Version = [string]$Record.version
-        if ($Version -cnotmatch $PartPattern -or $Version -in @(".", "..")) {
+        if ($Record.version -isnot [string] -or $Version -cnotmatch $PartPattern -or $Version -in @(".", "..")) {
             Add-Note "hold" "$Id hooks: Codex's record names no installed copy"
             continue
         }
@@ -453,13 +467,13 @@ function Approve-FleetHooks([string]$Node, [string]$Helper, [string]$Codex) {
             continue
         }
         if ([int]$Status.modified -eq 0) { continue }
-        # The verified identity, not a bare yes: the helper re-checks the SHA
-        # and that the two trees are byte-identical in the one app server
+        # The helper re-checks the record and that the two trees are
+        # byte-identical in the one app server
         # session that writes trust, and carries only existing trust.
         $Approve = Invoke-Tool $Node @($Helper, "approve", $Id, "--codex-executable", $Codex) 120 @{
             ROUNDHOUSE_AUTOMATIC_HOOK_APPROVAL = "1"; ROUNDHOUSE_VERIFIED_SHA = $Sha
             ROUNDHOUSE_VERIFIED_TREE = $VerifiedTree; ROUNDHOUSE_CODEX_TREE = $CodexTree
-            ROUNDHOUSE_CODEX_SOURCE_PATH = ""; ROUNDHOUSE_CODEX_GIT_SOURCE = ""
+            ROUNDHOUSE_CODEX_SOURCE_PATH = ""; ROUNDHOUSE_CODEX_GIT_SOURCE = [string]$GitSource
         }
         if ($Approve.ExitCode -eq 0) {
             Add-Note "update" "$Id hooks: trust carried to the verified $($Sha.Substring(0, 12))"
@@ -583,6 +597,7 @@ if ($SelfTest) {
         $Script:CodexRecords = @{}
         $Script:Hooks = @{}
         $Script:Hang = ""
+        $Script:RefuseApproval = ""
         function Reset-Codex {
             $Script:CodexRecords = [ordered]@{
                 "roundhouse@novotnyllc" = @{ pluginId = "roundhouse@novotnyllc"; name = "roundhouse"; marketplaceName = "novotnyllc"
@@ -632,7 +647,11 @@ if ($SelfTest) {
                 "node * status * --codex-executable codex" {
                     $Counts = $Script:Hooks[$Arguments[2]]
                     return & $Ok (ConvertTo-Json -Compress -InputObject @{ pluginId = $Arguments[2]; modified = $Counts.modified; untrusted = $Counts.untrusted }) }
-                "node * approve * --codex-executable codex" { return & $Ok "{}" }
+                "node * approve * --codex-executable codex" {
+                    if ($Arguments[2] -ceq $Script:RefuseApproval) {
+                        return [pscustomobject]@{ ExitCode = 75; Stdout = ""; TimedOut = $false }
+                    }
+                    return & $Ok "{}" }
             }
             return [pscustomobject]@{ ExitCode = 64; Stdout = ""; TimedOut = $false }
         }
@@ -678,7 +697,7 @@ if ($SelfTest) {
             $Status.updated -eq 3 -and $Status.held -eq 1 -and -not [string]::IsNullOrEmpty([string]$Status.finished_at)) "the status file does not report the run"
         Assert-True (@($Status.messages | Where-Object { $_ -clike "hold railyard@novotnyllc hooks: Codex's copy is not from the source*" }).Count -eq 1) "the status file does not name the held item"
 
-        # Both newly covered fleet plugins participate in verified approval.
+        # Both missing and empty SHAs carry the exact git source to approval.
         $ClaudeCatalogPath = Join-Path $ClaudeMarket ".claude-plugin/marketplace.json"
         $ClaudeInstalledPath = Join-Path $env:CLAUDE_CONFIG_DIR "plugins/installed_plugins.json"
         $ClaudeCatalogFixture = Read-JsonFile $ClaudeCatalogPath
@@ -692,15 +711,33 @@ if ($SelfTest) {
                 @{ scope = "user"; version = "1.0.0"; gitCommitSha = $New; installPath = $RoundhouseClaude })
             [void][IO.Directory]::CreateDirectory((Join-Path $env:CODEX_HOME "plugins/cache/novotnyllc/$Name/1.0.0"))
             $Script:CodexRecords[$Id] = @{ pluginId = $Id; name = $Name; marketplaceName = "novotnyllc"
-                version = "1.0.0"; installed = $true; enabled = $true; source = $Source }
+                version = "1.0.0"; installed = $true; enabled = $true
+                source = @{ source = "git"; url = $Source.url; ref = "main" } }
+            if ($Name -ceq "ponytail") {
+                $Source.path = "plugins/ponytail"
+                $Script:CodexRecords[$Id].source.path = "./plugins/ponytail"
+                $Script:CodexRecords[$Id].source.sha = ""
+            }
             $Script:Hooks[$Id] = @{ modified = 1; untrusted = 0 }
         }
         Write-Fixture $ClaudeCatalogPath $ClaudeCatalogFixture
         Write-Fixture $ClaudeInstalledPath $ClaudeInstalledFixture
         Approve-FleetHooks $FakeNode $Helper "codex"
         foreach ($Name in @("impeccable", "ponytail")) {
-            Assert-True ($Script:Calls.Line -ccontains "node $Helper approve $Name@novotnyllc --codex-executable codex") "verified approval did not run for $Name"
+            $Call = $Script:Calls | Where-Object { $_.Line -ceq "node $Helper approve $Name@novotnyllc --codex-executable codex" }
+            $PathJson = if ($Name -ceq "ponytail") { '"./plugins/ponytail"' } else { "null" }
+            Assert-True ($Call.Environment.ROUNDHOUSE_CODEX_GIT_SOURCE -ceq ('["https://example.invalid/' + $Name + '.git",' + $PathJson + ']')) "approval did not carry the exact git source for $Name"
+            Assert-True (@($Script:Messages -clike "update $Name@novotnyllc hooks: trust carried*").Count -eq 1) "verified approval did not succeed for $Name"
         }
+        Reset-Run
+        $Script:RefuseApproval = "ponytail@novotnyllc"
+        $Script:CodexRecords["impeccable@novotnyllc"].source.url = "https://example.invalid/wrong.git"
+        Approve-FleetHooks $FakeNode $Helper "codex"
+        Assert-True (@($Script:Messages -clike "hold ponytail@novotnyllc hooks: automatic approval refused*").Count -eq 1) "the helper's refusal did not hold the SHA-less copy"
+        Assert-True (-not ($Script:Messages -clike "update ponytail@novotnyllc hooks:*")) "the helper's refusal was reported as success"
+        Assert-True (-not ($Script:Calls.Line -clike "* approve impeccable@novotnyllc *") -and
+            ($Script:Messages -clike "hold impeccable@novotnyllc hooks: Codex's copy is not from the source*")) "a SHA-less copy from another source was not held"
+        $Script:RefuseApproval = ""
 
         # A hook never trusted is the operator's; a copy not yet at the
         # catalog SHA is not approved.
@@ -755,6 +792,9 @@ if ($SelfTest) {
         Set-Item -Path Function:\Invoke-Tool -Value $RealInvokeTool
         Reset-Run
         $Self = [Diagnostics.Process]::GetCurrentProcess().MainModule.FileName
+        if ([IO.Path]::GetFileNameWithoutExtension($Self) -ceq "dotnet") {
+            $Self = Find-Tool @("pwsh") @()
+        }
         $Echo = Invoke-Tool $Self @("-NoLogo", "-NoProfile", "-NonInteractive", "-Command", "Write-Output `$env:RH_PROBE") 60 @{ RH_PROBE = "probe value" }
         Assert-True ($Echo.ExitCode -eq 0 -and $Echo.Stdout.Trim() -ceq "probe value") "a bounded child's output or environment was lost"
         $Watch = [Diagnostics.Stopwatch]::StartNew()
