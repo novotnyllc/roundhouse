@@ -2058,14 +2058,25 @@ fleet_run_codex_hooks_settled() {
   fleet_run_codex_sync_ready "$1" || return $?
   fleet_run_hs_record=$(fleet_run_codex_record "$1") || return $?
   [ "$(printf '%s\n' "$fleet_run_hs_record" | jq -r '.enabled == true')" = true ] || return 0
+  if [ -n "${2:-}" ] && [ -n "${fleet_run_apply_ctx:-}" ]; then
+    fleet_run_hs_record=$(fleet_run_apply_ctx= fleet_run_codex_record "$1") || return $?
+    [ "$(printf '%s\n' "$fleet_run_hs_record" | jq -r '.enabled == true')" = true ] || return 0
+  fi
   fleet_run_hs_node=$(fleet_node_path) || return 75
   fleet_run_hs_status=$(bounded_query "$fleet_run_hs_node" "$script_dir/codex-plugin-hooks.mjs" \
     status "$1" 2>/dev/null </dev/null) || return 74
   fleet_run_hs_counts=$(printf '%s\n' "$fleet_run_hs_status" |
-    jq -er '"\(.modified | numbers) \(.untrusted | numbers)"' 2>/dev/null) || return 75
-  if [ "$fleet_run_hs_counts" = '0 0' ]; then
-    [ -z "${3:-}" ] || rm -f "$(fleet_run_codex_hooks_owed_path "$3")"
-    return 0
+    jq -er 'def count: numbers | select(. >= 0 and . == floor);
+      "\(.modified | count) \(.untrusted | count)"' 2>/dev/null) || return 75
+  if [ "$fleet_run_hs_counts" = '0 0' ] && [ -n "${2:-}" ]; then
+    # Status starts Codex, which can sync and replace the active copy.
+    fleet_run_hs_active=$(fleet_run_apply_ctx= fleet_run_codex_record "$1") || return $?
+    jq -en --argjson before "$fleet_run_hs_record" --argjson after "$fleet_run_hs_active" '
+      def identity: {enabled, name, marketplaceName, source, version};
+      ($before | identity) == ($after | identity)' >/dev/null || {
+      printf 'roundhouse: Codex hooks for %s could not be confirmed: the active copy changed during status\n' "$1" >&2
+      return 75
+    }
   fi
   if [ -n "${2:-}" ] && [ "$(printf '%s\n' "$fleet_run_hs_record" | jq -r '.source.sha // ""')" != "$2" ]; then
     # A record without a SHA is synced when the verified source and bytes match.
@@ -2080,8 +2091,14 @@ fleet_run_codex_hooks_settled() {
         "$1" "$2" >&2
       return 75
     fi
+  elif [ "$fleet_run_hs_counts" = '0 0' ] && [ -n "${2:-}" ]; then
+    fleet_run_codex_source_ok "$1" "$fleet_run_hs_record" || {
+      printf "roundhouse: Codex hooks for %s could not be confirmed: Codex's copy is not from the source Claude's catalog names\n" "$1" >&2
+      return 75
+    }
   fi
   case $fleet_run_hs_counts in
+    '0 0') [ -z "${3:-}" ] || rm -f "$(fleet_run_codex_hooks_owed_path "$3")" ;;
     *' 0') fleet_run_approve_plugin_hooks "$1" "${2:-}" refresh ;;
     *)
       printf 'roundhouse: Codex hooks for %s are not approved: a hook was never trusted; approve it explicitly (approve-codex-plugin-hooks)\n' \

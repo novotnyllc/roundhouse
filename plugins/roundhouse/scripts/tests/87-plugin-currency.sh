@@ -1472,26 +1472,61 @@ SH
       pc_codex_held && ! grep -q '^trust' "$pc/hooks-state/log" ||
         fail "an unsafe SHA-less Git copy ($pc_bad_copy) was approved: $(cat "$pc/hooks-err")"
     done
-    pc_hooks_retry() {
+    pc_hooks_fixture() {
       CODEX_HOME="$pc/codex-home" PATH="$pc/hooks-bin:$PATH" \
         PC_HOOKS_STATE="$pc/hooks-state" CLAUDE_PLUGIN_ENABLED_FILE="$pc/hooks-enabled.json" \
-        fleet_run_codex_hooks_retry plugins.widget enabled widget@m
+        CLAUDE_PLUGIN_CATALOG_FILE="$pc/hooks-catalog.json" "$@"
     }
+    pc_hooks_retry() { pc_hooks_fixture fleet_run_codex_hooks_retry plugins.widget enabled widget@m; }
     for pc_hook_state in trusted nohooks; do
       pc_git_no_sha
-      # The status result is enough: the installed tree cannot pass byte proof.
-      printf 'local edit\n' >>"$pc/codex-home/plugins/cache/m/widget/new/README.md"
-      if [ "$pc_hook_state" = nohooks ]; then
-        : >"$pc/hooks-state/nohooks"
-      else
-        printf '%s\n' sha256:new >"$pc/hooks-state/trusted"
-      fi
+      pc_hooks_apply || fail "could not install the verified Claude copy"
+      : >"$pc/hooks-state/log"
+      rm -f "$pc/hooks-state/lists"
+      printf '%s\n' old >"$pc/hooks-state/version"
+      printf '%s\n' sha256:old >"$pc/hooks-state/trusted"
+      [ "$pc_hook_state" != nohooks ] || : >"$pc/hooks-state/nohooks"
       printf '%s\n' "widget@m $pc_sha_b" >"$pc_owed"
+      pc_out=$(pc_hooks_retry 2>"$pc/hooks-err") || fail "a stale clean copy failed the retry"
+      [ -f "$pc_owed" ] && grep -q 'Codex has not synced' "$pc/hooks-err" ||
+        fail "a stale ($pc_hook_state) copy cleared its debt: $pc_out"
+
+      printf '%s\n' new >"$pc/hooks-state/version"
+      printf '%s\n' sha256:new >"$pc/hooks-state/trusted"
+      pc_readme="$pc/codex-home/plugins/cache/m/widget/new/README.md"
+      printf 'local edit\n' >>"$pc_readme"
+      pc_out=$(pc_hooks_retry 2>"$pc/hooks-err") || fail "an unverified clean copy failed the retry"
+      [ -f "$pc_owed" ] && grep -q 'differs byte-for-byte' "$pc/hooks-err" ||
+        fail "an unverified ($pc_hook_state) SHA-less copy cleared its debt: $pc_out"
+      cp "$pc/claude-installs/widget@m/1.1.0/README.md" "$pc_readme"
       pc_out=$(pc_hooks_retry) || fail "a settled ($pc_hook_state) SHA-less Git copy returned a hold"
       [ -z "$pc_out" ] && [ ! -e "$pc_owed" ] && [ ! -s "$pc/hooks-state/log" ] &&
-        [ "$(cat "$pc/hooks-state/lists")" -eq 1 ] ||
+        [ "$(cat "$pc/hooks-state/lists")" -eq 3 ] ||
         fail "a settled ($pc_hook_state) SHA-less Git copy was written or kept its debt: $pc_out"
     done
+    pc_hooks_reset
+    printf '%s\n' new >"$pc/hooks-state/version"
+    printf '%s\n' sha256:new >"$pc/hooks-state/trusted"
+    printf '%s\n' 1 >"$pc/hooks-state/advance-after"
+    printf '%s\n' "widget@m $pc_sha_b" >"$pc_owed"
+    pc_status=0
+    pc_hooks_fixture fleet_run_codex_hooks_settled widget@m "$pc_sha_b" plugins.widget \
+      2>"$pc/hooks-err" || pc_status=$?
+    [ "$pc_status" -eq 75 ] && [ -f "$pc_owed" ] && grep -q 'changed during status' "$pc/hooks-err" ||
+      fail "a clean status during a copy change settled the debt (status $pc_status)"
+
+    : >"$pc/hooks-state/app-server-fail"
+    pc_status=0
+    pc_hooks_fixture fleet_run_codex_hooks_settled widget@m "$pc_sha_b" plugins.widget || pc_status=$?
+    [ "$pc_status" -eq 74 ] && [ -f "$pc_owed" ] || fail "a failed status lost its transient hold or debt"
+    (
+      printf '%s\n' '#!/bin/sh' 'printf "%s\n" '\''{"modified":-1,"untrusted":0}'\''' >"$pc/bad-status"
+      chmod +x "$pc/bad-status"
+      fleet_node_path() { printf '%s\n' "$pc/bad-status"; }
+      pc_status=0
+      pc_hooks_fixture fleet_run_codex_hooks_settled widget@m "$pc_sha_b" plugins.widget || pc_status=$?
+      [ "$pc_status" -eq 75 ] && [ -f "$pc_owed" ] || fail "invalid status counts lost their standing hold or debt"
+    ) || exit 1
     pc_git_no_sha
     printf '%s\n' false >"$pc/hooks-state/enabled"
     printf '%s\n' "widget@m $pc_sha_b" >"$pc_owed"
