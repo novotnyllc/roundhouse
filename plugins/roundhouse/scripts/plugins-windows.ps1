@@ -820,6 +820,7 @@ if ($SelfTest) {
         $Script:Hooks["roundhouse@novotnyllc"] = @{ modified = 1; untrusted = 1 }
         # Codex's clone lags Claude's catalog: its copy is current for Codex
         # (no reinstall) but not at the SHA Claude's catalog pins.
+        $Script:CodexRecords["railyard@novotnyllc"].source.source = "git"
         $Script:CodexRecords["railyard@novotnyllc"].source.url = $RailyardSource.url
         $Script:CodexRecords["railyard@novotnyllc"].source.sha = $Other
         $Lagging = @{ source = "git-subdir"; url = $RailyardSource.url; path = "plugins/railyard"; sha = $Other }
