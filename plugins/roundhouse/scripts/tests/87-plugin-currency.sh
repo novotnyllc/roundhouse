@@ -1435,6 +1435,26 @@ SH
       pc_codex_held && ! grep -q '^trust' "$pc/hooks-state/log" ||
         fail "an unsafe SHA-less Git copy ($pc_bad_copy) was approved: $(cat "$pc/hooks-err")"
     done
+    pc_hooks_retry() {
+      CODEX_HOME="$pc/codex-home" PATH="$pc/hooks-bin:$PATH" \
+        PC_HOOKS_STATE="$pc/hooks-state" CLAUDE_PLUGIN_ENABLED_FILE="$pc/hooks-enabled.json" \
+        fleet_run_codex_hooks_retry plugins.widget '{"state":"enabled","marketplace":"m"}'
+    }
+    for pc_hook_state in trusted nohooks; do
+      pc_git_no_sha
+      # The status result is enough: the installed tree cannot pass byte proof.
+      printf 'local edit\n' >>"$pc/codex-home/plugins/cache/m/widget/new/README.md"
+      if [ "$pc_hook_state" = nohooks ]; then
+        : >"$pc/hooks-state/nohooks"
+      else
+        printf '%s\n' sha256:new >"$pc/hooks-state/trusted"
+      fi
+      printf '%s\n' "widget@m $pc_sha_b" >"$pc_owed"
+      pc_out=$(pc_hooks_retry) || fail "a settled ($pc_hook_state) SHA-less Git copy returned a hold"
+      [ -z "$pc_out" ] && [ ! -e "$pc_owed" ] && [ ! -s "$pc/hooks-state/log" ] &&
+        [ "$(cat "$pc/hooks-state/lists")" -eq 1 ] ||
+        fail "a settled ($pc_hook_state) SHA-less Git copy was written or kept its debt: $pc_out"
+    done
     # The helper's update NEVER reports trust it did not carry: when Codex's
     # startup sync advances the copy under its snapshot (trusted hooks then
     # read modified), it says so and fails, and writes nothing.

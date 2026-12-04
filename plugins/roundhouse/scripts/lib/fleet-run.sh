@@ -1838,7 +1838,7 @@ fleet_run_codex_hooks_retry() {
     return 1
   fi
   fleet_run_cxr_status=0
-  fleet_run_codex_hooks_settled "$fleet_run_cxr_id" "${fleet_run_cxr_sha:-}" ||
+  fleet_run_codex_hooks_settled "$fleet_run_cxr_id" "${fleet_run_cxr_sha:-}" "$1" ||
     fleet_run_cxr_status=$?
   case $fleet_run_cxr_status in
     0) rm -f "$fleet_run_cxr" ;;
@@ -2032,9 +2032,9 @@ EOF
 }
 
 fleet_run_codex_hooks_settled() {
-  # fleet_run_codex_hooks_settled ID SHA — exit 0 when Codex's copy of an
+  # fleet_run_codex_hooks_settled ID SHA [ITEM] — exit 0 when Codex's copy of an
   # enabled fleet plugin needs nothing: Codex does not have it (or has it
-  # disabled), or its copy is at SHA with every hook trusted. Read-only until
+  # disabled), or its hooks are already trusted. Read-only until
   # it finds work: a `modified` hook retries the byte-verified approval; a
   # copy not at SHA, or a hook never trusted (which needs the operator), holds
   # (75) with its reason, so the next pass asks again.
@@ -2043,6 +2043,15 @@ fleet_run_codex_hooks_settled() {
   fleet_run_codex_sync_ready "$1" || return $?
   fleet_run_hs_record=$(fleet_run_codex_record "$1") || return $?
   [ "$(printf '%s\n' "$fleet_run_hs_record" | jq -r '.enabled == true')" = true ] || return 0
+  fleet_run_hs_node=$(fleet_node_path) || return 75
+  fleet_run_hs_status=$(bounded_query "$fleet_run_hs_node" "$script_dir/codex-plugin-hooks.mjs" \
+    status "$1" 2>/dev/null </dev/null) || return 74
+  fleet_run_hs_counts=$(printf '%s\n' "$fleet_run_hs_status" |
+    jq -er '"\(.modified | numbers) \(.untrusted | numbers)"' 2>/dev/null) || return 75
+  if [ "$fleet_run_hs_counts" = '0 0' ]; then
+    [ -z "${3:-}" ] || rm -f "$(fleet_run_codex_hooks_owed_path "$3")"
+    return 0
+  fi
   if [ -n "${2:-}" ] && [ "$(printf '%s\n' "$fleet_run_hs_record" | jq -r '.source.sha // ""')" != "$2" ]; then
     # A record without a SHA is synced when the verified source and bytes match.
     if [ "$(fleet_run_codex_record_state "$1" "$2" "$fleet_run_hs_record")" = unversioned ]; then
@@ -2057,13 +2066,7 @@ fleet_run_codex_hooks_settled() {
       return 75
     fi
   fi
-  fleet_run_hs_node=$(fleet_node_path) || return 75
-  fleet_run_hs_status=$(bounded_query "$fleet_run_hs_node" "$script_dir/codex-plugin-hooks.mjs" \
-    status "$1" 2>/dev/null </dev/null) || return 74
-  fleet_run_hs_counts=$(printf '%s\n' "$fleet_run_hs_status" |
-    jq -er '"\(.modified | numbers) \(.untrusted | numbers)"' 2>/dev/null) || return 75
   case $fleet_run_hs_counts in
-    '0 0') return 0 ;;
     *' 0') fleet_run_approve_plugin_hooks "$1" "${2:-}" refresh ;;
     *)
       printf 'roundhouse: Codex hooks for %s are not approved: a hook was never trusted; approve it explicitly (approve-codex-plugin-hooks)\n' \
@@ -2900,7 +2903,7 @@ EOF
       if [ "$fleet_run_want_enabled" = true ] && [ "$fleet_run_actual_enabled" = true ] &&
         [ "$fleet_run_plugin_mutated" != true ] && [ "$fleet_run_enable_attempted" != true ]; then
         fleet_run_cxs=0
-        fleet_run_codex_hooks_settled "$fleet_run_id" "${fleet_run_resolved_sha:-}" ||
+        fleet_run_codex_hooks_settled "$fleet_run_id" "${fleet_run_resolved_sha:-}" "$4" ||
           fleet_run_cxs=$?
         fleet_run_codex_hooks_scoped "$fleet_run_id" "$fleet_run_cxs" \
           "${fleet_run_resolved_sha:-}" || return $?
