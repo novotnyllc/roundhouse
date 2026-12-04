@@ -137,9 +137,11 @@ fleet_schedule_windows_request() {
   # for the configured Windows machine SIBLING names.
   request_fields=${3:-}
   [ -n "$request_fields" ] || request_fields='{}'
-  jq -cn --argjson sibling "$1" --arg mode "$2" --argjson fields "$request_fields" '
+  # FIELDS travels on stdin: a register request carries both bundle files,
+  # which is more than one exec argument may hold on Linux.
+  printf '%s\n' "$request_fields" | jq -c --argjson sibling "$1" --arg mode "$2" '
     {schema:"roundhouse.schedule-windows-request",schema_version:1,mode:$mode,
-      expected_hostname:$sibling.expected_hostname,expected_user:$sibling.expected_user} + $fields'
+      expected_hostname:$sibling.expected_hostname,expected_user:$sibling.expected_user} + .'
 }
 
 fleet_schedule_windows_call() {
@@ -154,8 +156,8 @@ fleet_schedule_windows_call() {
   }
   call_tmp=$(mktemp -d "${TMPDIR:-/tmp}/roundhouse-schedule-windows.XXXXXX") || return 70
   interop_base64_file "$script_dir/schedule-windows.ps1" >"$call_tmp/driver.b64"
-  jq -cn --rawfile driver "$call_tmp/driver.b64" --argjson request "$1" \
-    '{driver:($driver | rtrimstr("\n")),request:$request}' >"$call_tmp/input.json" || {
+  printf '%s\n' "$1" | jq -c --rawfile driver "$call_tmp/driver.b64" \
+    '{driver:($driver | rtrimstr("\n")),request:.}' >"$call_tmp/input.json" || {
     rm -rf "$call_tmp"
     return 70
   }
