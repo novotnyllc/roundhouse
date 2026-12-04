@@ -335,6 +335,7 @@ async function installedRecord(pluginId, codexExecutable) {
         version: record.version ?? null,
         sha: record.source?.sha ?? null,
         kind: record.source?.source ?? null,
+        url: record.source?.url ?? null,
         path: record.source?.path ?? null,
       })
     : null;
@@ -777,25 +778,29 @@ async function main() {
       const sha = process.env.ROUNDHOUSE_VERIFIED_SHA;
       const verifiedTree = process.env.ROUNDHOUSE_VERIFIED_TREE;
       const codexTree = process.env.ROUNDHOUSE_CODEX_TREE;
-      if (carrying && (!sha || !verifiedTree || !codexTree)) {
+      const gitSource = process.env.ROUNDHOUSE_CODEX_GIT_SOURCE;
+      const checkIdentity = carrying || Boolean(gitSource);
+      if (checkIdentity && (!sha || !verifiedTree || !codexTree)) {
         fail(`automatic approval refuses a locally modified hook: ${pluginId}`, 75);
       }
       const verifyIdentity = async () => {
-        // Still the verified copy: the record at the verified SHA, its active
-        // cache path the verified one, and its tree byte-identical.
+        // Re-check the record, active cache path and installed bytes together.
         const record = await installedRecord(pluginId, codexExecutable);
         const parsed = record ? JSON.parse(record) : null;
         const [name, marketplace] = pluginId.split("@");
-        const active = parsed && typeof parsed.version === "string"
+        const active = parsed && typeof parsed.version === "string" &&
+          parsed.version && !/^(?:\.|\.\.)$|[/\\]|\0/.test(parsed.version)
           ? join(process.env.CODEX_HOME || join(homedir(), ".codex"), "plugins", "cache", marketplace, name, parsed.version)
           : null;
-        // A git-sourced record names its SHA. A local (in-marketplace) one
-        // names none: it must still be the source path the caller verified
-        // inside the marketplace root, and the tree check below is its proof.
+        // SHA-less records must still name the source the caller verified.
         const sourcePath = process.env.ROUNDHOUSE_CODEX_SOURCE_PATH;
-        const atVerified = parsed && (parsed.sha === sha ||
-          (parsed.kind === "local" && !parsed.sha && sourcePath && typeof parsed.path === "string" &&
-            resolve(parsed.path) === resolve(sourcePath)));
+        const noSha = parsed && (parsed.sha === null || parsed.sha === "");
+        const atVerified = parsed && (gitSource
+          ? parsed.kind === "git" && (noSha || parsed.sha === sha) &&
+            JSON.stringify([parsed.url, parsed.path]) === gitSource
+          : parsed.sha === sha ||
+            (parsed.kind === "local" && noSha && sourcePath && typeof parsed.path === "string" &&
+              resolve(parsed.path) === resolve(sourcePath)));
         if (!atVerified || !active || resolve(active) !== resolve(codexTree)) {
           fail(`automatic approval refuses: ${pluginId} is no longer at the verified ${sha}`, 75);
         }
@@ -806,14 +811,14 @@ async function main() {
           fail(`automatic approval refuses: ${pluginId}'s Codex copy is not byte-identical to the verified tree`, 75);
         }
       };
-      if (carrying) await verifyIdentity();
+      if (checkIdentity) await verifyIdentity();
       if (!hooks.length) return { hooks };
       const again = await listNow();
       const snapshot = new Map(hooks.map((hook) => [hook.key, hook.currentHash]));
       if (again.length !== hooks.length || again.some((hook) => snapshot.get(hook.key) !== hook.currentHash)) {
         fail(`automatic approval refuses: ${pluginId}'s hooks changed under the trust check`, 75);
       }
-      if (carrying) await verifyIdentity();
+      if (checkIdentity) await verifyIdentity();
       // A sub-second window remains between this last check and the write;
       // closing it would need a lock on Codex itself, which no Codex API offers.
       await server.request("config/batchWrite", {

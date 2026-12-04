@@ -910,7 +910,11 @@ if [ "${1:-}" = app-server ] && [ "${2:-}" = --stdio ]; then
         # PC advance-after: Codex reinstalls the copy right AFTER answering
         # the Nth listing — between that listing and the trust write.
         if [ "$lists" = "$(cat "$st/advance-after" 2>/dev/null)" ]; then
-          printf '%s\n' newer >"$st/version"
+          if [ -f "$st/source-after" ]; then
+            cp "$st/source-after" "$st/source"
+          else
+            printf '%s\n' newer >"$st/version"
+          fi
           printf 'codex-advance\n' >>"$st/log"
         fi
         ;;
@@ -938,11 +942,12 @@ case "$*" in
       printf '%s\n' 'Error: failed to load configured marketplace snapshot(s)' >&2
       exit 1
     fi
-    jq -cn --arg v "$ver" --arg sha "$(cat "$st/sha-$ver")" \
+    jq -cn --arg v "$(cat "$st/record-version" 2>/dev/null || printf '%s' "$ver")" \
+      --arg sha "$(cat "$st/sha-$ver")" \
       --argjson src "$(cat "$st/source")" --argjson on "$(cat "$st/enabled")" '{installed:[{
       pluginId:"widget@m",name:"widget",marketplaceName:"m",version:$v,
       installed:true,enabled:$on,
-      source:($src + (if $src.source == "local" then {} else {sha:$sha} end))}]}'
+      source:($src + (if $src.source == "local" or $sha == "" then {} else {sha:$sha} end))}]}'
     ;;
   'plugin marketplace list --json') cat "$st/markets" ;;
   'plugin add widget@m --json')
@@ -963,7 +968,8 @@ SH
         >"$pc/hooks-state/source"
       printf '%s\n' '{"marketplaces":[]}' >"$pc/hooks-state/markets"
       rm -f "$pc/hooks-state/pending" "$pc/hooks-state/lists" "$pc/hooks-state/advance-at" \
-        "$pc/hooks-state/advance-after" "$pc/hooks-state/nohooks" "$pc/hooks-state/app-server-fail" \
+        "$pc/hooks-state/advance-after" "$pc/hooks-state/source-after" "$pc/hooks-state/record-version" \
+        "$pc/hooks-state/nohooks" "$pc/hooks-state/app-server-fail" \
         "$pc/hooks-state/broken-list" "$pc/hooks-state/old-cli" "$pc/hooks-state/compound"
       : >"$pc/hooks-state/list-log"
       pc_claude_markets=
@@ -1395,6 +1401,40 @@ SH
       fail "an edited in-repo Codex copy had its modified hook trusted (got $pc_status)"
     grep -q "differs byte-for-byte" "$pc/hooks-err" ||
       fail "the in-repo refusal did not name the byte mismatch: $(tr '\n' ';' <"$pc/hooks-err")"
+    # Codex can record a Git source and ref without the installed SHA.
+    pc_git_no_sha() {
+      pc_hooks_reset
+      fleet_run_marketplace_repair_reset
+      printf '%s\n' new >"$pc/hooks-state/version"
+      printf '%s\n' '{"source":"git","url":"https://example.invalid/widget.git","ref":"main"}' \
+        >"$pc/hooks-state/source"
+      : >"$pc/hooks-state/sha-new"
+    }
+    pc_git_no_sha
+    pc_hooks_apply && [ "$(cat "$pc/hooks-state/trusted")" = sha256:new ] ||
+      fail "a SHA-less Git copy matching Claude's source and bytes was refused: $(cat "$pc/hooks-err")"
+    printf '%s\n' sha256:old >"$pc/hooks-state/trusted"
+    pc_hooks_apply && [ "$(cat "$pc/hooks-state/trusted")" = sha256:new ] ||
+      fail "steady-state settlement did not carry trust for a verified SHA-less Git copy: $(cat "$pc/hooks-err")"
+
+    for pc_bad_copy in bytes source version source-race; do
+      pc_git_no_sha
+      case $pc_bad_copy in
+        bytes) printf 'local edit\n' >>"$pc/codex-home/plugins/cache/m/widget/new/README.md" ;;
+        source) printf '%s\n' '{"source":"git","url":"https://example.invalid/impostor.git"}' \
+          >"$pc/hooks-state/source" ;;
+        version) printf '%s\n' 'new/../new' >"$pc/hooks-state/record-version" ;;
+        source-race)
+          printf '%s\n' 2 >"$pc/hooks-state/advance-after"
+          printf '%s\n' '{"source":"git","url":"https://example.invalid/impostor.git"}' \
+            >"$pc/hooks-state/source-after"
+          ;;
+      esac
+      pc_status=0
+      pc_hooks_apply || pc_status=$?
+      pc_codex_held && ! grep -q '^trust' "$pc/hooks-state/log" ||
+        fail "an unsafe SHA-less Git copy ($pc_bad_copy) was approved: $(cat "$pc/hooks-err")"
+    done
     # The helper's update NEVER reports trust it did not carry: when Codex's
     # startup sync advances the copy under its snapshot (trusted hooks then
     # read modified), it says so and fails, and writes nothing.

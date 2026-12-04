@@ -1872,8 +1872,6 @@ fleet_run_approve_plugin_hooks() {
   command -v codex >/dev/null 2>&1 || return 0
   fleet_run_codex_sync_ready "$1" || return $?
   # A failed listing is transient (74): kept, so the next fast pass retries.
-  fleet_run_codex_plugin_state=$(fleet_run_codex_record_state "$1" '') || return $?
-  [ "$fleet_run_codex_plugin_state" != absent ] || return 0
   # Codex's registration is the operator's, not the item's: a Codex copy
   # someone DISABLED runs no hooks, so there is nothing to approve, and it is
   # never reinstalled (`codex plugin add` would re-enable it).
@@ -1894,22 +1892,15 @@ fleet_run_approve_plugin_hooks() {
   # copy from another source sharing the ID, or one Codex has not synced to
   # the expected SHA yet, holds with its reason, and the next pass retries.
   if [ "${3:-}" = refresh ]; then
-    fleet_run_codex_source_ok "$1" || {
+    fleet_run_codex_source_ok "$1" "$fleet_run_codex_rec" || {
       printf "roundhouse: automatic hook approval for %s refused: Codex's copy is not from the source Claude's catalog names\n" "$1" >&2
       return 75
     }
   fi
   fleet_run_codex_plugin_state=$(fleet_run_codex_record_state "$1" \
-    "$fleet_run_expected_sha") || return 75
+    "$fleet_run_expected_sha" "$fleet_run_codex_rec") || return 75
   case $fleet_run_codex_plugin_state in
-    match) ;;
-    local)
-      fleet_run_codex_bytes_verified "$1" "$fleet_run_expected_sha" || {
-        printf 'roundhouse: automatic hook approval for %s refused: %s\n' \
-          "$1" "$fleet_run_bytes_reason" >&2
-        return 75
-      }
-      ;;
+    match | unversioned) ;;
     *)
       printf 'roundhouse: automatic hook approval for %s refused: Codex has not synced to %s yet; the next pass retries\n' \
         "$1" "${fleet_run_expected_sha:-the expected bytes}" >&2
@@ -1928,13 +1919,19 @@ fleet_run_approve_plugin_hooks() {
   fleet_run_hook_tree=
   fleet_run_hook_codex_tree=
   fleet_run_hook_source_path=
+  fleet_run_hook_git_source=
   fleet_run_bytes_reason=
   if [ -n "$fleet_run_expected_sha" ] &&
-    fleet_run_codex_bytes_verified "$1" "$fleet_run_expected_sha"; then
+    fleet_run_codex_bytes_verified "$1" "$fleet_run_expected_sha" "$fleet_run_codex_rec"; then
     fleet_run_hook_sha=$fleet_run_expected_sha
     fleet_run_hook_tree=$fleet_run_bv_claude_path
     fleet_run_hook_codex_tree=$fleet_run_bv_codex_path
     fleet_run_hook_source_path=$fleet_run_bv_local_path
+    fleet_run_hook_git_source=$fleet_run_bv_git_source
+  elif [ "$fleet_run_codex_plugin_state" = unversioned ]; then
+    printf 'roundhouse: automatic hook approval for %s refused: %s\n' \
+      "$1" "$fleet_run_bytes_reason" >&2
+    return 75
   fi
   fleet_run_cli_invalidate
   # The helper exits 75 for a refusal (a never-trusted or locally modified
@@ -1950,6 +1947,7 @@ fleet_run_approve_plugin_hooks() {
     ROUNDHOUSE_VERIFIED_TREE=$fleet_run_hook_tree \
     ROUNDHOUSE_CODEX_TREE=$fleet_run_hook_codex_tree \
     ROUNDHOUSE_CODEX_SOURCE_PATH=$fleet_run_hook_source_path \
+    ROUNDHOUSE_CODEX_GIT_SOURCE=$fleet_run_hook_git_source \
     "$fleet_run_hooks_node" "$script_dir/codex-plugin-hooks.mjs" approve "$1" \
     >/dev/null || fleet_run_hooks_status=$?
   [ "$fleet_run_hooks_status" -ne 0 ] || return 0
@@ -1961,37 +1959,44 @@ fleet_run_approve_plugin_hooks() {
 }
 
 fleet_run_codex_bytes_verified() {
-  # fleet_run_codex_bytes_verified ID SHA — exit 0 when Codex's installed
+  # fleet_run_codex_bytes_verified ID SHA [RECORD] — exit 0 when Codex's installed
   # copy of ID is byte-identical to Claude's verified install at SHA: the
-  # Codex record comes from the intended source (fleet_run_codex_source_ok)
-  # at SHA, Claude's user-scoped install is at SHA, and the two installed
-  # trees hash the same under fleet_run_tree_digest (the same digest and
+  # Codex record names the intended source (fleet_run_codex_source_ok) with
+  # the expected SHA or no SHA, Claude's user-scoped install is at SHA, and
+  # the two trees hash the same under fleet_run_tree_digest (the same digest and
   # exclusions the relative-source identity uses). Otherwise 1, with the
   # cause in `fleet_run_bytes_reason`.
   fleet_run_bytes_reason=
-  fleet_run_codex_source_ok "$1" || {
-    fleet_run_bytes_reason="Codex's copy is not from the source Claude's catalog names"
-    return 1
-  }
-  fleet_run_bv_record=$(fleet_run_codex_record "$1") || {
+  fleet_run_bv_record=${3:-}
+  [ -n "$fleet_run_bv_record" ] || fleet_run_bv_record=$(fleet_run_codex_record "$1") || {
     fleet_run_bytes_reason='the Codex plugin list is unreadable'
     return 1
   }
+  fleet_run_codex_source_ok "$1" "$fleet_run_bv_record" || {
+    fleet_run_bytes_reason="Codex's copy is not from the source Claude's catalog names"
+    return 1
+  }
   fleet_run_bv_fields=$(printf '%s\n' "$fleet_run_bv_record" | jq -r '
-    [(.source.sha // ""), (.marketplaceName // ""), (.name // ""), (.version // ""),
+    [(.source.sha | if . == null then "" else . end), (.marketplaceName // ""), (.name // ""), (.version // ""),
       (.source.source // ""), (.source.path // "")] |
     map(tostring) | join("\u001f")') || fleet_run_bv_fields=
   IFS=$fleet_run_sep read -r fleet_run_bv_sha fleet_run_bv_market fleet_run_bv_name \
     fleet_run_bv_version fleet_run_bv_kind fleet_run_bv_srcpath <<EOF
 $fleet_run_bv_fields
 EOF
-  # A git-sourced record carries the SHA it was installed at. A local
-  # (in-marketplace) one carries none: its path inside the verified
-  # marketplace root was proven above (fleet_run_codex_source_ok), and the
-  # byte comparison below is its identity.
+  # Pass the exact source of a SHA-less record to the helper so it can
+  # re-check the same source alongside the installed bytes.
   fleet_run_bv_local_path=
+  fleet_run_bv_git_source=
   if [ "$fleet_run_bv_kind" = local ] && [ -z "$fleet_run_bv_sha" ]; then
     fleet_run_bv_local_path=$fleet_run_bv_srcpath
+  elif [ "$fleet_run_bv_kind" = git ] && [ -z "$fleet_run_bv_sha" ]; then
+    fleet_run_bv_git_source=$(printf '%s\n' "$fleet_run_bv_record" | jq -ec '
+      .source | select(.path == null or (.path | type == "string" and
+        (test("^/|\\\\|(^|/)\\.\\.(/|$)") | not))) | [.url, .path]') || {
+      fleet_run_bytes_reason="Codex's record has an unsafe git source path"
+      return 1
+    }
   elif [ "$fleet_run_bv_sha" != "$2" ]; then
     fleet_run_bytes_reason="Codex's copy is at ${fleet_run_bv_sha:-no SHA}, not $2"
     return 1
@@ -2005,7 +2010,7 @@ EOF
     return 1
   }
   for fleet_run_bv_part in "$fleet_run_bv_market" "$fleet_run_bv_name" "$fleet_run_bv_version"; do
-    case $fleet_run_bv_part in '' | . | .. | */*) fleet_run_bytes_reason="Codex's record names no installed copy"; return 1 ;; esac
+    case $fleet_run_bv_part in '' | . | .. | */* | *\\*) fleet_run_bytes_reason="Codex's record names no installed copy"; return 1 ;; esac
   done
   fleet_run_bv_codex_path="${CODEX_HOME:-$HOME/.codex}/plugins/cache/$fleet_run_bv_market/$fleet_run_bv_name/$fleet_run_bv_version"
   [ -d "$fleet_run_bv_codex_path" ] || {
@@ -2039,10 +2044,9 @@ fleet_run_codex_hooks_settled() {
   fleet_run_hs_record=$(fleet_run_codex_record "$1") || return $?
   [ "$(printf '%s\n' "$fleet_run_hs_record" | jq -r '.enabled == true')" = true ] || return 0
   if [ -n "${2:-}" ] && [ "$(printf '%s\n' "$fleet_run_hs_record" | jq -r '.source.sha // ""')" != "$2" ]; then
-    # A local (in-marketplace) record has no SHA: it is synced when it is
-    # from the verified source and byte-identical to Claude's install.
-    if [ "$(fleet_run_codex_record_state "$1" "$2")" = local ]; then
-      fleet_run_codex_bytes_verified "$1" "$2" || {
+    # A record without a SHA is synced when the verified source and bytes match.
+    if [ "$(fleet_run_codex_record_state "$1" "$2" "$fleet_run_hs_record")" = unversioned ]; then
+      fleet_run_codex_bytes_verified "$1" "$2" "$fleet_run_hs_record" || {
         printf 'roundhouse: Codex hooks for %s are not approved: %s; the next pass retries\n' \
           "$1" "$fleet_run_bytes_reason" >&2
         return 75
@@ -2100,7 +2104,7 @@ fleet_run_codex_record() {
 }
 
 fleet_run_codex_source_ok() {
-  # fleet_run_codex_source_ok ID — exit 0 when Codex's installed copy of ID
+  # fleet_run_codex_source_ok ID [RECORD] — exit 0 when Codex's installed copy of ID
   # comes from the plugin source Claude's catalog names (any revision of it),
   # 75 otherwise or when that cannot be shown. Two catalog shapes:
   #   - a source with a repository (`git`/`git-subdir`/`url`/`github`): the
@@ -2110,7 +2114,9 @@ fleet_run_codex_source_ok() {
   #     belongs to is registered from the same repository Claude's is, and
   #     the record's local path is that relative path under its root.
   fleet_run_cso_catalog=$(fleet_run_plugin_catalog_proven "$1") || return 75
-  fleet_run_cso_record=$(fleet_run_codex_record "$1") || return 75
+  fleet_run_cso_record=${2:-}
+  [ -n "$fleet_run_cso_record" ] ||
+    fleet_run_cso_record=$(fleet_run_codex_record "$1") || return 75
   fleet_run_cso_srcid='
     def repo: sub("/+$"; "") |
       if test("^(https://|ssh://git@|git@)github[.]com[:/]") then
@@ -2174,25 +2180,17 @@ fleet_run_codex_source_ok() {
 }
 
 fleet_run_codex_record_state() {
-  # fleet_run_codex_record_state ID EXPECTED-SHA -> `absent` when Codex has no
-  # installed record for ID, else `match` or `mismatch` against EXPECTED-SHA
-  # (an empty one matches any record). Exit 75 when the list cannot be read.
-  fleet_run_codex_plugins=$(fleet_run_codex_list "$1") || return 74
-  printf '%s\n' "$fleet_run_codex_plugins" | jq -e -r \
-    --arg id "$1" --arg expected_sha "$2" '
-    def records:
-      if type == "array" then .
-      elif type == "object" and (.installed | type == "array") then .installed
-      else error("invalid plugin list")
-      end;
-    [records[] | select((.pluginId // .id) == $id and (.installed != false))] as $matches |
-      if ($matches | length) == 0 then "absent"
-      elif $expected_sha == "" or any($matches[]; .source.sha == $expected_sha)
-      then "match"
-      # An in-marketplace plugin: Codex records `source: local` with no SHA,
-      # so its identity is its path and bytes (fleet_run_codex_bytes_verified).
-      elif any($matches[]; .source.source == "local" and (.source.sha // "") == "")
-      then "local"
+  # fleet_run_codex_record_state ID EXPECTED-SHA [RECORD] -> `absent` when Codex has no
+  # installed record for ID, else `match`, `unversioned` or `mismatch` against
+  # EXPECTED-SHA (an empty one matches any record). Exit 75 on invalid JSON.
+  fleet_run_crs_record=${3:-}
+  [ -n "$fleet_run_crs_record" ] ||
+    fleet_run_crs_record=$(fleet_run_codex_record "$1") || return $?
+  printf '%s\n' "$fleet_run_crs_record" | jq -er --arg expected_sha "$2" '
+      if . == {} then "absent"
+      elif $expected_sha == "" or .source.sha == $expected_sha then "match"
+      elif (.source.source == "local" or .source.source == "git") and
+        (.source.sha == null or .source.sha == "") then "unversioned"
       else "mismatch"
       end
   ' 2>/dev/null || return 75
