@@ -162,7 +162,7 @@
     },
     {
       "path": "scripts/lib/fleet-schedule-windows.sh",
-      "sha256": "fc5ec75015722421fb72381d9e7732643347ec982562ea8e68876d2f194c7cf8"
+      "sha256": "51ac47e80249ac718661cdc303d1680624e31406d5a4d12b806d7a038f16ab9e"
     },
     {
       "path": "scripts/lib/fleet-schedule.sh",
