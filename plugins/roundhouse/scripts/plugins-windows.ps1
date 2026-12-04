@@ -394,7 +394,7 @@ function Get-SourceIdentity([object]$Source) {
     if ($Url -match '^(https://|ssh://git@|git@)github[.]com[:/]') {
         $Url = "github:" + ($Url -replace '^(https://|ssh://git@|git@)github[.]com[:/]', '').ToLowerInvariant()
     }
-    $Url = $Url -replace '[.]git$', ''
+    $Url = $Url -creplace '[.]git\z', ''
     $Path = ([string]$Source.path) -replace '^[.]/', '' -replace '^[.]$', '' -replace '/+$', ''
     return ConvertTo-Json -Compress -InputObject @($Url, $Path)
 }
@@ -441,12 +441,13 @@ function Test-CodexCopyCurrent([object]$Record, [string]$Id, [string]$Sha, [obje
     if (-not $Node -or -not (Get-UnversionedGitSource $Record.source) -or
         "$($Record.name)@$($Record.marketplaceName)" -cne $Id) { return $false }
     $Identity = Get-SourceIdentity $Record.source
-    if ($null -eq $Identity -or $Identity -cne (Get-SourceIdentity $Entry.source)) { return $false }
+    if ($null -eq $Identity -or -not [string]::Equals($Identity, (Get-SourceIdentity $Entry.source), [StringComparison]::Ordinal)) { return $false }
     $VerifiedTree = Get-PinnedClaudeTree $ClaudeRecord $Sha
     $CodexTree = Get-CodexCacheTree $Id $Record.version
     if (-not $VerifiedTree -or -not $CodexTree) { return $false }
     $ClaudeEntry = Get-CatalogEntry (Get-ClaudeCatalog $Record.marketplaceName) $Record.name
-    return (Get-PinnedSha $ClaudeEntry) -ceq $Sha -and $Identity -ceq (Get-SourceIdentity $ClaudeEntry.source) -and
+    return (Get-PinnedSha $ClaudeEntry) -ceq $Sha -and
+        [string]::Equals($Identity, (Get-SourceIdentity $ClaudeEntry.source), [StringComparison]::Ordinal) -and
         (Invoke-Tool $Node @($Helper, "compare-trees", $CodexTree, $VerifiedTree) 60).ExitCode -eq 0
 }
 
@@ -471,7 +472,7 @@ function Approve-FleetHooks([string]$Node, [string]$Helper, [string]$Codex) {
             continue
         }
         $Want = Get-SourceIdentity $Entry.source
-        if ($null -eq $Want -or $Want -cne (Get-SourceIdentity $Record.source)) {
+        if ($null -eq $Want -or -not [string]::Equals($Want, (Get-SourceIdentity $Record.source), [StringComparison]::Ordinal)) {
             Add-Note "hold" "$Id hooks: Codex's copy is not from the source Claude's catalog names"
             continue
         }
@@ -797,12 +798,12 @@ if ($SelfTest) {
         }
         Reset-Run
         Write-Fixture (Join-Path $env:CODEX_HOME "plugins/cache/novotnyllc/ponytail/1.0.0/hook.txt") "different hook"
-        $Script:CodexRecords["impeccable@novotnyllc"].source.url = "https://example.invalid/wrong.git"
+        $Script:CodexRecords["impeccable@novotnyllc"].source.url = "https://example.invalid/impeccable.GIT"
         Approve-FleetHooks $FakeNode $Helper "codex"
         Assert-True (@($Script:Messages -clike "hold ponytail@novotnyllc hooks: automatic approval refused*").Count -eq 1) "the helper's refusal did not hold the SHA-less copy"
         Assert-True (-not ($Script:Messages -clike "update ponytail@novotnyllc hooks:*")) "the helper's refusal was reported as success"
         Assert-True (-not ($Script:Calls.Line -clike "* approve impeccable@novotnyllc *") -and
-            ($Script:Messages -clike "hold impeccable@novotnyllc hooks: Codex's copy is not from the source*")) "a SHA-less copy from another source was not held"
+            ($Script:Messages -clike "hold impeccable@novotnyllc hooks: Codex's copy is not from the source*")) "a SHA-less copy with a distinct .GIT suffix was not held"
         Reset-Run
         $Script:Hooks["ponytail@novotnyllc"].modified = 0
         Approve-FleetHooks $FakeNode $Helper "codex"
