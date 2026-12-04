@@ -1168,30 +1168,27 @@ printf '%s\n' '{"portable":"session"}' >"$OP_SECRET_FILE"
 # design (5.1); a host without it gets a loud skip rather than a mystery
 # failure, and CI runners carry it.
 fleet_fixture_tool() {
-  fixture_found=$(command -v "$1" 2>/dev/null || true)
+  local fixture_found=$2 fixture_candidate
+  if [ ! -f "$fixture_found" ] || [ ! -x "$fixture_found" ]; then
+    fixture_found=$(fixture_tool_path "$1" || true)
+  fi
   if [ -z "$fixture_found" ]; then
     for fixture_candidate in "/opt/homebrew/bin/$1" "/usr/local/bin/$1" \
       "$HOME/.local/bin/$1" "$HOME/.cargo/bin/$1"; do
-      [ ! -x "$fixture_candidate" ] || {
-        fixture_found=$fixture_candidate
-        break
-      }
+      [ -f "$fixture_candidate" ] && [ -x "$fixture_candidate" ] || continue
+      fixture_found=$fixture_candidate
+      break
     done
   fi
-  printf '%s\n' "$fixture_found"
+  if [ -f "$fixture_found" ] && [ -x "$fixture_found" ]; then
+    ln -s "$fixture_found" "$tmp/fleet-tools/$1" || return
+    printf '%s\n' "$tmp/fleet-tools/$1"
+  fi
 }
 # Bring only the two tools onto the fixture PATH, preserving the manager stubs.
 mkdir -p "$tmp/fleet-tools"
-fleet_fixture_yq=${fixture_input_yq:-$(fleet_fixture_tool yq)}
-if [ -n "$fleet_fixture_yq" ]; then
-  ln -s "$fleet_fixture_yq" "$tmp/fleet-tools/yq"
-  fleet_fixture_yq=$tmp/fleet-tools/yq
-fi
-fleet_fixture_jj=${fixture_input_jj:-$(fleet_fixture_tool jj)}
-if [ -n "$fleet_fixture_jj" ]; then
-  ln -s "$fleet_fixture_jj" "$tmp/fleet-tools/jj"
-  fleet_fixture_jj=$tmp/fleet-tools/jj
-fi
+fleet_fixture_yq=$(fleet_fixture_tool yq "$fixture_input_yq")
+fleet_fixture_jj=$(fleet_fixture_tool jj "$fixture_input_jj")
 fleet_fixture_path="$tmp/fleet-tools:$PATH"
 
 # Longer than the 8192-byte setting ceiling 65 and 67 both probe.

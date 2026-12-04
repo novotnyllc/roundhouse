@@ -545,8 +545,17 @@ pwsh_command=$(command -v pwsh 2>/dev/null || true)
 real_git=$(command -v git)
 real_stat=$(command -v stat)
 real_node=$(command -v node)
-fixture_input_yq=$(command -v yq 2>/dev/null || true)
-fixture_input_jj=$(command -v jj 2>/dev/null || true)
+fixture_tool_path() {
+  local tool
+  tool=$(type -P "$1") || return 1
+  [ -f "$tool" ] && [ -x "$tool" ] || return 1
+  case $tool in
+    /*) printf '%s\n' "$tool" ;;
+    *)  printf '%s/%s\n' "$(pwd -P)" "$tool" ;;
+  esac
+}
+fixture_input_yq=$(fixture_tool_path yq || true)
+fixture_input_jj=$(fixture_tool_path jj || true)
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/roundhouse-test.XXXXXX")
 cleanup_test_tmp() {
   if [ "${ROUNDHOUSE_TEST_KEEP_TMP:-false}" = true ]; then

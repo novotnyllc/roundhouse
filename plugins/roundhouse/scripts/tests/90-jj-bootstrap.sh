@@ -897,11 +897,21 @@ fi
 # claim about what jj 0.44 does when signing config precedes the certificate,
 # and a comment cannot verify it. The suite sanitizes PATH early, so probe the
 # standard install locations in addition to whatever survives on PATH.
+if section_requested 90; then
+  (
+    cd "$tmp" || exit 1
+    mkdir 'relative tools'
+    ln -s /usr/bin/true 'relative tools/tool'
+    resolved_tool=$(PATH='relative tools' fixture_tool_path tool)
+    [ "$resolved_tool" = "$(pwd -P)/relative tools/tool" ] ||
+      fail 'fixture tool lookup did not resolve a relative PATH entry'
+  )
+fi
 real_jj=$fleet_fixture_jj
 real_yq=$fleet_fixture_yq
 real_jj_version=
 real_jj_ok=false
-if [ -n "$real_jj" ] && [ -n "$real_yq" ]; then
+if [ -x "$real_jj" ] && [ -x "$real_yq" ]; then
   real_jj_version=$("$real_jj" --version 2>/dev/null |
     sed -n 's/^jj \([0-9][0-9]*\.[0-9][0-9]*\).*/\1/p')
   real_jj_major=${real_jj_version%%.*}
