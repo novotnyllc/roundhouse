@@ -122,12 +122,11 @@ fleet_run_item_plan() {
   plan_ok=true
   # Values: fleet_item_value's split and `// empty`, once over the fold.
   printf '%s\n' "$3" | jq -r --rawfile items "$plan_tmp/items" \
-    "$fleet_item_value_jq"'
+    "$fleet_item_value_jq$fleet_run_state_jq"'
     . as $doc |
     $items | split("\n")[] | select(. != "") | split("\t")[0] as $item |
     [$item | fleet_item_value($doc)] |
-    (if length > 0 then (.[0] | if type == "object" then
-        (if has("state") then .state else "enabled" end) else . end |
+    (if length > 0 then (.[0] | fleet_run_state |
         if type == "string" and (explode | all(. >= 32)) then . else tojson end)
       else "" end) as $state |
     "\($item)\t\(if length > 0 then (.[0] | tojson) else "" end)\t\($state)"' \
@@ -220,8 +219,8 @@ fleet_run_item_plan() {
       fi
       plan_value=$(fleet_item_value "$3" "$plan_item" 2>/dev/null) || plan_value=
       # fleet_run_state_of's answer, carried the way the batch carries it.
-      plan_state=$(printf '%s\n' "$plan_value" | jq -r '
-        if type == "object" then (if has("state") then .state else "enabled" end) else . end |
+      plan_state=$(printf '%s\n' "$plan_value" | jq -r "$fleet_run_state_jq"'
+        fleet_run_state |
         if type == "string" and (explode | all(. >= 32)) then . else tojson end' 2>/dev/null) ||
         plan_state=
       printf '%s\n' "$plan_verdict$fleet_run_sep${plan_item:-}$fleet_run_sep${plan_digest:-}$fleet_run_sep$plan_value$fleet_run_sep$(fleet_applied_digest "$1" "$2" "${plan_item:-}")$fleet_run_sep$plan_rh$fleet_run_sep$plan_rv$fleet_run_sep$plan_state$fleet_run_sep$(awk -v item="${plan_item:-}" '$1 == item { $1 = ""; print; exit }' "$5")"
@@ -1680,6 +1679,12 @@ fleet_run_ssh_include() {
   rm -f "$fleet_run_ssh_tmp"
 }
 
+fleet_run_state_jq='
+  def fleet_run_state:
+    if type == "object" then (if has("state") then .state else "enabled" end)
+    else . end;
+'
+
 fleet_run_state_of() {
   # §4's reader's choice: a scalar IS the state, a map carries it under
   # `state:`, and a map that states none at all defaults to enabled.
@@ -1690,9 +1695,7 @@ fleet_run_state_of() {
   # start. lib/fleet-run.sh's own seeder carries this same warning about
   # `.enabled // true`. Returning the value verbatim lets the apply layer's
   # guard hold anything that is not `enabled`/`disabled`.
-  printf '%s\n' "$1" |
-    jq -r 'if type == "object" then (if has("state") then .state else "enabled" end)
-      else . end'
+  printf '%s\n' "$1" | jq -r "${fleet_run_state_jq}fleet_run_state"
 }
 
 fleet_config_drift() {
@@ -4870,7 +4873,9 @@ fleet_run_full_pass() (
   # Homebrew upgrades gathered into one `brew upgrade` (below).
   full_managers=$(fleet_run_package_managers "$full_fold" "$full_host")
   full_pkg_tmp=$(mktemp -d "${TMPDIR:-/tmp}/roundhouse-packages.XXXXXX") || exit 0
-  printf '%s\n' "$full_fold" | jq -r '(.packages // {}) | keys[]' >"$full_pkg_tmp/names"
+  printf '%s\n' "$full_fold" | jq -r "$fleet_run_state_jq"'
+    (.packages // {}) | with_entries(select(.value | fleet_run_state == "enabled")) | keys[]' \
+    >"$full_pkg_tmp/names"
   : >"$full_pkg_tmp/held"
   if [ -n "$full_hold_dir" ]; then
     # fleet_run_item_is_held with no digest: a hold line or a `held` verdict

@@ -154,7 +154,7 @@
     },
     {
       "path": "scripts/lib/fleet-run.sh",
-      "sha256": "9b7e82d0d71db8e605f8f757b8f855051cef24f18e7dd995ceb03c58db0ada1d"
+      "sha256": "64c03caa026ed7708377aba00ee9873c4cfd82f49638e6a2b138e12cf332cc02"
     },
     {
       "path": "scripts/lib/fleet-schedule-plan.sh",

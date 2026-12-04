@@ -418,9 +418,10 @@ JSON
       "$run_root/package-open-tmp"
     cat >"$run_package_bin/brew" <<'SH'
 #!/bin/sh
-case $1 in
-  info) exit 0 ;;
-  upgrade) printf '%s\n' "$*" >>"$ROUNDHOUSE_TEST_BREW_UPGRADES" ;;
+case "$*" in
+  'list --formula -1') printf '%s\n' example ;;
+  'list --cask -1') printf '%s\n' disabled-cask ;;
+  upgrade\ *) printf '%s\n' "$*" >>"$ROUNDHOUSE_TEST_BREW_UPGRADES" ;;
 esac
 SH
     chmod 755 "$run_package_bin/brew"
@@ -445,11 +446,11 @@ SH
       [ ! -s "$run_package_upgrade_marker" ] ||
         fail "full cadence upgraded a package whose definition was held"
       fleet_run_full_pass "$run_store" vireo \
-        '{"packages":{"example":"enabled"},"package_managers":["homebrew"]}' \
-        '{"packages":{"example":{"homebrew":"example"}}}' \
+        '{"packages":{"example":"enabled","disabled-cask":{"state":"disabled"}},"package_managers":["homebrew"]}' \
+        '{"packages":{"example":{"homebrew":"example"},"disabled-cask":{"homebrew":{"name":"disabled-cask","cask":true}}}}' \
         "$run_root/layers" "$run_root/package-open-tmp" >/dev/null
-      grep -Fqx 'upgrade example' "$run_package_upgrade_marker" ||
-        fail "full cadence package control did not run an unheld upgrade"
+      [ "$(cat "$run_package_upgrade_marker")" = 'upgrade example' ] ||
+        fail "full cadence did not upgrade only the enabled Homebrew package"
       # linuxbrew is brew on Linux: it upgrades, not skips.
       : >"$run_package_upgrade_marker"
       fleet_run_full_pass "$run_store" vireo \
