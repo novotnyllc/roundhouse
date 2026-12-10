@@ -2,11 +2,11 @@
   "files": [
     {
       "path": ".claude-plugin/plugin.json",
-      "sha256": "1de2b50184e3e4b76eacb72fe7e6500c043530368517e17f6aa274b1518157c6"
+      "sha256": "594a9ac4eda54ff16852427575cfd7458837e1ae61542150aa86cfb598af59c2"
     },
     {
       "path": ".codex-plugin/plugin.json",
-      "sha256": "0b50d3fc70c9da2758c31e5ddb62843a78eab0b5b91713f634633d23b2221786"
+      "sha256": "db4c57f17b42be4a5e1aa3da38fe4c2cc654bea6f47e743e455a95de58439165"
     },
     {
       "path": "assets/icon.png",
@@ -389,5 +389,5 @@
   "plugin": "roundhouse",
   "schema": "roundhouse.integrity",
   "schema_version": 1,
-  "version": "0.9.68"
+  "version": "0.9.69"
 }
