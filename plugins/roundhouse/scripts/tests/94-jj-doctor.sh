@@ -265,6 +265,39 @@ docjj_gates() {
   # invalidated, and the URL-keyed gate refuses until the new remote is
   # verified.
   "$REAL_GIT" init -q --bare -b main "$rjj/remote2.git"
+  # A browser artifact committed and deleted in history still refuses the move.
+  docjj_op=$(jj -R "$doc" op log --no-graph -n1 -T 'id.short(16)')
+  mkdir -p "$doc/findings/vireo/browser"
+  printf 'inert\n' >"$doc/findings/vireo/browser/note.txt"
+  docjj_stage 'inert browser artifact'
+  rm -r "$doc/findings/vireo/browser"
+  docjj_stage 'and it is deleted again'
+  docjj_status=0
+  docjj_out=$(docjj "$cli" fleet-set-remote "$rjj/remote2.git" 2>&1) || docjj_status=$?
+  [ "$docjj_status" -eq 65 ] ||
+    fail "fleet-set-remote moved a store whose history held a browser artifact: $docjj_out"
+  case $docjj_out in
+    *'browser-cookie artifact'*) ;;
+    *) fail "the move refusal did not name the artifact: $docjj_out" ;;
+  esac
+  jj -R "$doc" op restore "$docjj_op" >/dev/null 2>&1 ||
+    fail "could not restore the store after the artifact fixture"
+  # A prohibited path introduced by the migration commit itself (the working
+  # copy the move describes and advances main to) is swept too.
+  docjj_op=$(jj -R "$doc" op log --no-graph -n1 -T 'id.short(16)')
+  mkdir -p "$doc/findings/vireo/browser"
+  printf 'inert\n' >"$doc/findings/vireo/browser/note.txt"
+  docjj_status=0
+  docjj_out=$(docjj "$cli" fleet-set-remote "$rjj/remote2.git" 2>&1) || docjj_status=$?
+  [ "$docjj_status" -eq 65 ] ||
+    fail "fleet-set-remote moved a store whose migration commit held a browser artifact: $docjj_out"
+  case $docjj_out in
+    *'browser-cookie artifact'*) ;;
+    *) fail "the migration-commit refusal did not name the artifact: $docjj_out" ;;
+  esac
+  rm -r "$doc/findings/vireo/browser"
+  jj -R "$doc" op restore "$docjj_op" >/dev/null 2>&1 ||
+    fail "could not restore the store after the migration-commit fixture"
   docjj_status=0
   docjj_out=$(docjj "$cli" fleet-set-remote "$rjj/remote2.git" 2>&1) || docjj_status=$?
   [ "$docjj_status" -eq 0 ] ||
@@ -987,5 +1020,35 @@ EOF
         fail "the batched export of $sw_f is not byte-identical to jj file show"
     done
     [ ! -e "$sw/export/alerts" ] || fail "the export carried a non-layer path"
+
+    # --- the publish-path rejection of cookie-sync artifacts (inert fixtures) ---
+    # Inert placeholder bytes under each prohibited path, each created and then
+    # deleted in a later commit: the walk is per commit, so it must still refuse.
+    sw_pre=$(jj -R "$s" log -r @- --no-graph -T commit_id)
+    mkdir -p "$s/findings/h/keys" "$s/findings/h/browser/Default" "$s/findings/h/Default"
+    printf 'inert\n' >"$s/findings/h/keys/peer.json"
+    printf 'inert\n' >"$s/findings/h/browser/Default/note.txt"
+    printf 'inert\n' >"$s/findings/h/Default/Cookies"
+    printf 'inert\n' >"$s/findings/h/Default/Cookies-journal"
+    printf 'inert\n' >"$s/findings/h/cookies.sqlite"
+    sw_commit 'inert cookie-sync artifact fixtures'
+    rm -r "$s/findings/h/keys" "$s/findings/h/browser" "$s/findings/h/Default" \
+      "$s/findings/h/cookies.sqlite"
+    sw_commit 'and they are deleted again'
+    sw_range_art="$sw_pre..@-"
+    sw_art=$(fleet_sweep_prohibited_paths "$s" "$sw_range_art")
+    for sw_f in findings/h/keys/peer.json findings/h/browser/Default/note.txt \
+      findings/h/Default/Cookies findings/h/Default/Cookies-journal findings/h/cookies.sqlite; do
+      printf '%s\n' "$sw_art" | grep -q " $sw_f is a browser-cookie artifact" ||
+        fail "the publish gate did not refuse $sw_f"
+    done
+    # Ordinary evidence files are not refused.
+    sw_ok=$(fleet_sweep_prohibited_paths "$s" "$sw_pre")
+    [ -z "$sw_ok" ] || fail "the artifact check refused ordinary store files: $sw_ok"
+    # The gate itself refuses and says why.
+    sw_gate_rc=0
+    sw_gate_out=$(fleet_sweep_gate "$s" '@-' 2>&1) || sw_gate_rc=$?
+    [ "$sw_gate_rc" -eq 65 ] || fail "fleet_sweep_gate did not refuse a cookie artifact (rc $sw_gate_rc)"
+    case $sw_gate_out in *'browser-cookie artifact'*) ;; *) fail "the gate refusal did not name the artifact: $sw_gate_out" ;; esac
   ) || fail "real-jj batched sweep block failed (see the FAIL: real-jj: line above)"
 fi

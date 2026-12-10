@@ -1049,10 +1049,9 @@ absent or unreachable, or the work needs the Desktop app surface.
 
 For a configured `codex-remote-control` target, follow the routine-refresh
 path in `"$SKILL_DIR/../../references/codex-remote-control.md"`, using a visible
-native task and native PowerShell. Choose the task's model and reasoning
-effort per `railyard:model-routing` and pass them through the task tool's own
-controls, as that reference describes; Roundhouse keeps no model policy of its
-own. Lazy-discover the task-control app tools before declaring them
+native task and native PowerShell. Leave the task's model and reasoning
+effort to the task tool's own controls, as that reference describes; Roundhouse
+keeps no model policy of its own. Lazy-discover the task-control app tools before declaring them
 unavailable.
 
 A harness that cannot drive the Codex task surface (Claude Code) is not
@@ -1122,10 +1121,55 @@ available. Never use raw non-login SSH command execution or infer that tooling
 is absent from its restricted `PATH`. For Windows Codex tasks read and follow
 `"$SKILL_DIR/../../references/codex-remote-control.md"`; its explicit routine
 named-plugin path may run the native Claude CLI in the visible native PowerShell
-task, with model and effort chosen per `railyard:model-routing`. Outside
+task, with model and effort left to the task tool's own controls. Outside
 that narrow path, Claude reports the transport control surface as unsupported
 rather than using WSL. Re-inventory after changes and report
 unresolved provenance as unknown, not guessed.
+
+## Browser automation: Ardia and agentcookie
+
+Hosts in the `browser-agents` group on macOS and Linux declare Ardia (app, CLI,
+and skill) and a pinned `agentcookie` package, version `v1.10.0` or later, as
+ordinary desired state. Windows and WSL hosts omit all of it: no package, no
+templates, no sync. Browser cookie sync is the only thing `agentcookie` does
+here; Roundhouse plus 1Password `op://` remains the sole owner of CLI and API
+credentials (see `roundhouse:fleet-auth`).
+
+Propagate only the non-secret templates `blocklist.yaml`, `source.yaml`, and
+`sink.yaml` through the fleet store. Never put a pairing code, `keys/<peer>.json`,
+any `*/browser/*` path, or any cookie database, browser profile, or sidecar
+in the store. The publish sweep (`fleet_sweep_gate`) refuses, by path, any
+commit in the push range that touches a `keys/<peer>.json`, `browser/`
+directory, cookie or browser-storage database, or journal/WAL/SHM sidecar,
+even when a later commit deletes it.
+
+Every invocation and template enforces all of these, with no per-host override:
+
+- `--skip-secrets --skip-local-storage --skip-dbsc-suspect` on every run.
+  The Secrets Bus is never enabled.
+- IndexedDB export is explicitly disabled: `AGENTCOOKIE_SYNC_INDEXEDDB=0` in
+  the source service's process environment, where v1.10.0 reads it (not
+  `source.yaml`; an inherited `1` exports IndexedDB despite the skip flags).
+  Verify the value in that service environment, not in the template.
+- Partitioned cookies are never transferred. Upstream v1.10.0 filters by
+  host and DBSC only, and `livecdp/inject.go` omits partition keys, so a
+  partitioned cookie would be injected unpartitioned. Exclude them before
+  transfer, or keep `live_cdp` disabled for any domain that uses partitioned
+  cookies. Keep the lane disabled until partitioned-cookie exclusion is
+  verified or upstream preserves partition keys.
+- Fail-closed source-side `policy: allowlist`. A missing, empty, or broadened
+  policy stops delivery; it never falls back to sending everything. Recipients
+  with different permission sets get separate source configs, never one
+  merged allowlist. The sink's own policy is a second, independent check.
+- `live_cdp` attaches only to `127.0.0.1:9223` with `skip_chrome_sqlite: true`,
+  and only to a dedicated, isolated automation browser profile or VM. Never
+  point it at a personal or privileged native login.
+
+Cookies from sites using device-bound session credentials (DBSC) cannot be
+carried; the owner signs in natively on each host. Report drift in the
+templates or package pin as ordinary desired-state drift, and apply through
+the usual reviewed path. Verify with the synthetic allowed/denied transfer
+test and `agentcookie doctor` described in `roundhouse:fleet-auth`.
 
 ## Protected profile actions
 

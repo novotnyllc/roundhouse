@@ -67,6 +67,14 @@ credential stores remain per-machine.
 A pathless auth definition is status-only machine-local session inventory. It
 does not prove that the tool uses an OS-native credential store.
 
+Roundhouse with 1Password `op://` references is the sole owner of CLI and API
+credentials. `agentcookie` is limited to allowlisted browser-cookie sync on
+`browser-agents` hosts; its Secrets Bus is forbidden and every run keeps
+`--skip-secrets`. Its health is a pathless status-only `agentcookie-sync`
+artifact verified by `agentcookie doctor`, plus a synthetic allowed/denied
+cookie transfer check (see `fleet-auth`). Pairing codes, `keys/<peer>.json`,
+and browser or cookie databases never enter the fleet store.
+
 Official references:
 
 - <https://code.claude.com/docs/en/desktop#shared-configuration>

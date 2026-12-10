@@ -31,6 +31,18 @@ prerequisite. After the preflight, desired-state readiness is
 and is authoritative there: consume its rows, and never duplicate or
 paraphrase them here. Open alerts from any host are `roundhouse fleet-pending`.
 
+Add an optional `browser-automation` column only for hosts in the
+`browser-agents` group on macOS or Linux (never Windows or WSL): `ok` when the
+Ardia CLI is reachable, `agentcookie doctor` reports healthy, and the effective
+source and sink `policy: allowlist` lists both equal the approved domains,
+`PENDING` with the failing check otherwise. `agentcookie doctor` alone is not
+enough: it treats sync-all as informational and exits 0, so never report `ok`,
+or deliver, on its exit code without the allowlist match. Also require verified
+synthetic transfer evidence from the exact target automation browser covering
+the allowed, denied, and partitioned-cookie cases (`roundhouse:fleet-auth`);
+without all three, report `PENDING`. The column is
+omitted elsewhere, is informational, and never blocks a host that does not need browser automation.
+
 Let each routed skill retain its inventory, approval, mutation, and
 post-verification contract. Do not duplicate its commands or treat raw SSH
 command execution as a remote agent. Launching a destination-native harness

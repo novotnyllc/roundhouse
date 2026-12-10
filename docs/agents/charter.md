@@ -26,9 +26,8 @@ Administering the operator's own machines and infrastructure —
 
 Deciding what work runs and where:
 [`railyard`](https://novotnyllc.github.io/railyard/) owns routing, delivery,
-orchestration, placement, and review gates — Roundhouse defers model and
-reasoning-effort choice to `railyard:model-routing` and feeds its placement
-decisions. Craft skills are maintained outside Roundhouse.
+orchestration, placement, and review gates — Roundhouse keeps no model or
+reasoning-effort policy and feeds its placement decisions. Craft skills are maintained outside Roundhouse.
 
 Scope discipline inside the plugin follows the same rule: reuse existing
 chezmoi and package-manager commands instead of reimplementing them.
