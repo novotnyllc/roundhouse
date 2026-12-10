@@ -9,22 +9,22 @@ remote_control_reference="$script_dir/../references/codex-remote-control.md"
 fleet_agents_text=$(cat "$fleet_agents_skill")
 remote_control_text=$(cat "$remote_control_reference")
 
-# Codex task dispatch defers model and reasoning-effort choice to
-# `railyard:model-routing` and carries it through the task tool's own
-# controls. Roundhouse keeps no model constants and no retired resolver
-# ceremony (resolve/admit/claim/reconcile receipts, dispatch banners).
+# Codex task dispatch leaves model and reasoning-effort choice to the task
+# tool's own controls. Roundhouse keeps no model constants, no reference to the
+# retired `railyard` model-routing skill, and no retired resolver ceremony
+# (resolve/admit/claim/reconcile receipts, dispatch banners).
 routing_retired_pattern='model-routing/v1|contractVersion|budgetEffect|claim-dispatch|admit\(requestId\)|model_routing_capability_unavailable|visible-provider bridge|visible-task authority|senderOwnerDigest|dispatch banner|harness-model-invocation|▸ <model>|Allocation:|shared routing dispatch|admitted and claimed'
 routing_model_constant_pattern='(^|[^[:alnum:]_])((GPT|gpt)-[0-9]+[[:alnum:].-]*|Sol|Luna|Astra|Opus|Fable|Sonnet|Haiku)([^[:alnum:]_]|$)|claude-(opus|sonnet|haiku|fable)'
-for routing_consumer in fleet-agents fleet-auth fleet-inventory fleet-projects fleet-update; do
-  routing_consumer_text=$(cat "$script_dir/../skills/$routing_consumer/SKILL.md")
-  assert_contains "$routing_consumer_text" '`railyard:model-routing`'
-done
-for routing_doc in "$script_dir"/../skills/*/SKILL.md "$script_dir"/../references/*.md; do
+for routing_doc in "$script_dir"/../skills/*/SKILL.md "$script_dir"/../references/*.md \
+  "$script_dir"/../../../docs/agents/*.md; do
+  if grep -Fq 'model-routing' "$routing_doc"; then
+    fail "$(basename "$routing_doc") references the retired railyard model-routing skill"
+  fi
   if grep -Eq -- "$routing_retired_pattern" "$routing_doc"; then
     fail "$(basename "$(dirname "$routing_doc")")/$(basename "$routing_doc") still carries the retired model-routing resolver contract"
   fi
   if grep -Eq -- "$routing_model_constant_pattern" "$routing_doc"; then
-    fail "$(basename "$(dirname "$routing_doc")")/$(basename "$routing_doc") embeds a model constant instead of deferring to railyard:model-routing"
+    fail "$(basename "$(dirname "$routing_doc")")/$(basename "$routing_doc") embeds a model constant instead of using the task tool's own controls"
   fi
 done
 
@@ -71,11 +71,21 @@ assert_contains "$fleet_agents_text" 'Do not infer dependencies from the presenc
 assert_contains "$remote_control_text" '`list_projects`'
 assert_contains "$remote_control_text" '`create_thread`'
 assert_contains "$remote_control_text" '`wait_threads`'
-assert_contains "$remote_control_text" '`wait_threads`, and `set_thread_archived`'
+assert_contains "$remote_control_text" '`wait_threads` (plus
+`set_thread_archived` only when archival is explicitly authorized)'
 assert_contains "$remote_control_text" 'An absent eager tool listing is not evidence'
-assert_contains "$remote_control_text" '`railyard:model-routing`'
-assert_contains "$remote_control_text" 'Create a visible Codex task only for an operation the user explicitly
-requested'
+assert_contains "$remote_control_text" 'owner-controlled policy permits the
+destination'"'"'s provider, tenant, audience, and data class'
+assert_contains "$remote_control_text" 'Block an
+unknown destination'
+assert_contains "$remote_control_text" 'Never spawn a trial task'
+assert_contains "$remote_control_text" 'no broader than the parent'"'"'s (`child <=
+parent`)'
+case $remote_control_text in
+  *'only for an operation the user explicitly'*)
+    fail "remote-control reference still gates visible-task creation on an explicit request"
+    ;;
+esac
 assert_contains "$remote_control_text" "task tool's own model and effort controls"
 assert_contains "$remote_control_text" 'report that instead of silently
 substituting'
@@ -101,7 +111,9 @@ assert_contains "$remote_control_text" '`fork_thread`'
 assert_contains "$remote_control_text" '`handoff_thread`'
 assert_contains "$remote_control_text" 'Follow-ups are allowed only on the new task'
 assert_contains "$remote_control_text" 'The controller that creates the task owns its full lifecycle'
-assert_contains "$remote_control_text" 'Never leave a successfully completed child visible for later reuse'
+assert_contains "$remote_control_text" 'it leaves that exact new task completed and
+resumable'
+assert_contains "$remote_control_text" 'Never archive or delete a completed task'
 assert_contains "$remote_control_text" 'do not assume archive removes it'
 assert_contains "$remote_control_text" 'Never use raw filesystem deletion or force'
 assert_contains "$remote_control_text" 'client task ID'
@@ -371,3 +383,48 @@ assert_contains "$readiness_text" 'optional personal integration, not a fleet'
 assert_contains "$readiness_text" '`roundhouse fleet-doctor`, whose contract lives in'
 assert_contains "$readiness_text" 'never duplicate or'
 assert_contains "$readiness_text" 'paraphrase them here'
+
+# Browser automation (Ardia + agentcookie): non-secret cookie sync only, with
+# every guardrail present, and credentials owned by Roundhouse + 1Password.
+fleet_auth_text=$(cat "$script_dir/../skills/fleet-auth/SKILL.md")
+auth_reference_text=$(cat "$script_dir/../references/agent-settings-and-auth.md")
+for cookie_guardrail in \
+  'version `v1.10.0` or later' \
+  '--skip-secrets --skip-local-storage --skip-dbsc-suspect' \
+  'IndexedDB export is explicitly disabled' \
+  'Partitioned cookies are excluded until upstream `livecdp/inject.go`' \
+  'Fail-closed source-side `policy: allowlist`' \
+  'separate source configs' \
+  '127.0.0.1:9223' \
+  'skip_chrome_sqlite: true' \
+  'dedicated, isolated automation browser profile or VM' \
+  '`blocklist.yaml`, `source.yaml`, and' \
+  'Windows and WSL hosts omit all of it' \
+  '`keys/<peer>.json`' \
+  '`*/browser/*`'; do
+  assert_contains "$fleet_agents_text" "$cookie_guardrail"
+done
+assert_contains "$fleet_hosts_text" '`agentcookie pair`'
+assert_contains "$fleet_hosts_text" 'device-bound session credentials (DBSC)'
+assert_ordered "$fleet_hosts_skill" 'remove the host'"'"'s peer and every alias' \
+  'rotate any shared key'
+assert_ordered "$fleet_hosts_skill" 'rotate any shared key' 'reload the source'
+assert_ordered "$fleet_hosts_skill" 'reload the source' 'verify the retired identity is denied'
+assert_contains "$fleet_hosts_text" 'purge browser, sidecar, and adapter copies'
+assert_contains "$fleet_hosts_text" 'revoke its sessions at each issuing'
+assert_contains "$fleet_hosts_text" 'post-revocation rotation'
+assert_contains "$fleet_hosts_text" '`needs-rotation`'
+for auth_doc_text in "$fleet_auth_text" "$auth_reference_text"; do
+  assert_contains "$auth_doc_text" '1Password `op://`'
+  assert_contains "$auth_doc_text" 'Secrets'
+  assert_contains "$auth_doc_text" '`agentcookie-sync`'
+  assert_contains "$auth_doc_text" '`agentcookie doctor`'
+  assert_contains "$auth_doc_text" '`--skip-secrets`'
+done
+assert_contains "$fleet_auth_text" 'A denied-case pass is mandatory'
+assert_contains "$readiness_text" '`browser-automation`'
+jq -e '.auth_artifacts["agentcookie-sync"] |
+  (has("path") or has("paths") or has("secret_ref") | not) and
+  .strategy == "ignore" and .verify == ["agentcookie","doctor"]' \
+  "$script_dir/../config.example.json" >/dev/null ||
+  fail "config.example.json agentcookie-sync entry is not pathless and status-only"

@@ -40,8 +40,8 @@ For `codex-remote-control` with a `wsl_interop_via` sibling,
 from any harness; `executor_update_required` means the installed Windows
 Roundhouse does not match this controller. Otherwise, or when WSL is
 unreachable, Codex must read and follow
-`"$SKILL_DIR/../../references/codex-remote-control.md"`, which defers the
-task's model and effort choice to `railyard:model-routing`, and Claude must
+`"$SKILL_DIR/../../references/codex-remote-control.md"`, which leaves the
+task's model and effort to the task tool's own controls, and Claude must
 report that transport as unsupported. Never substitute WSL-side execution for
 native Windows evidence.
 

@@ -70,7 +70,15 @@ lane. Validation requires that sibling to be a configured `platform: wsl`,
    grant or queue no longer matches its identity record: run
    `privilege-enroll` again (one more approval) rather than editing the
    protected tree.
-7. **Verify** — finish with `roundhouse:fleet-readiness` for the new host and
+7. **Browser automation** (consent; macOS and Linux hosts in the
+   `browser-agents` group only) — after `roundhouse:fleet-agents` applies
+   Ardia and the pinned `agentcookie`, pair out of band: run
+   `agentcookie pair` on both ends yourself and compare the code through a
+   separate channel. Never relay a pairing code through a task, the fleet
+   store, or logs. Then have the owner sign in natively on the host to every
+   site that uses device-bound session credentials (DBSC); those cookies do not
+   sync. Keep the automation browser profile isolated from personal logins.
+8. **Verify** — finish with `roundhouse:fleet-readiness` for the new host and
    report the go/no-go table. A host is not "added" until readiness reports
    it.
 
@@ -109,6 +117,21 @@ Order matters: clean up over SSH while access still works, revoke second.
    delete the host's deploy key or token at the remote in the same step, so
    a decommissioned machine loses store write access exactly when it loses
    SSH trust.
+   **Browser-agents revocation** (host ran `agentcookie`), in this order:
+   - remove the host's peer and every alias from each source and sink;
+   - rotate any shared key;
+   - reload the source;
+   - verify the retired identity is denied with a synthetic transfer that must
+     fail;
+   - purge browser, sidecar, and adapter copies of the host's cookies and keys
+     on every reachable host;
+   - if the host was lost or compromised, revoke its sessions at each issuing
+     service.
+
+   Then emit a post-revocation rotation ledger listing every 1Password item or
+   other auth artifact previously synced to the retired host as
+   `needs-rotation`, and keep each entry open until the owner confirms it is
+   rotated. List names only, never values.
 3. **Config removal** — delete the machine entry, re-run
    `"$CLI" validate-config`, and drop the host from any groups.
 4. **Report** — if the entry shares a `physical_host` with others, say so

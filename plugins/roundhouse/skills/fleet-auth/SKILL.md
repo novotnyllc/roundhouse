@@ -59,10 +59,29 @@ chooses `encrypted-install`; otherwise keep Codex authentication per-machine.
 Matching SHA-256 proves identical bytes, not valid authentication. Prefer
 per-machine least-privilege credentials for unattended work. For Windows,
 Codex uses a visible saved-project task as described in
-`"$SKILL_DIR/../../references/codex-remote-control.md"`, which defers the
-task's model and effort choice to `railyard:model-routing`; Claude reports
+`"$SKILL_DIR/../../references/codex-remote-control.md"`, which leaves the
+task's model and effort to the task tool's own controls; Claude reports
 unsupported. Never route secrets
 through WSL or another machine as a bridge.
+
+## Browser sessions (agentcookie)
+
+Roundhouse and 1Password `op://` references are the only owner of CLI and API
+credentials. `agentcookie` syncs allowlisted browser cookies only; its Secrets
+Bus is forbidden, and every run keeps `--skip-secrets`. Never route a token,
+key, or `op://` value through it. Template and guardrail details live in
+`roundhouse:fleet-agents`.
+
+Check it with a pathless status-only `agentcookie-sync` auth artifact whose
+`verify` command is `agentcookie doctor`: strategy `ignore`, portability
+`per-machine`, no `path`. The artifact is not group-filtered, so hosts outside
+the `browser-agents` group report it `partial`; that is expected, so do not
+install the package to clear it. Beyond status,
+validate a `browser-agents` host with a synthetic transfer test: send one
+throwaway cookie on an allowlisted test domain and require it to arrive, then
+send one on a non-allowlisted domain and require it to be denied. Remove both
+test cookies afterwards. A denied-case pass is mandatory; an allowed-only pass
+means the policy fails open and the host is not ready.
 
 Privilege-lane records are status-only for this skill. Use
 `"$CLI" privilege-status HOST SNAPSHOT` and the shared Codex/Claude vocabulary

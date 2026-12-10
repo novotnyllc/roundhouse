@@ -53,7 +53,8 @@ and `invalid_worker_result`.
 
 Task-control tools may be loaded lazily. Only when the selected targets include
 a `codex-remote-control` machine, discover and check the app tools, including
-`list_projects`, `create_thread`, `wait_threads`, and `set_thread_archived`;
+`list_projects`, `create_thread`, and `wait_threads` (plus
+`set_thread_archived` only when archival is explicitly authorized);
 reuse that capability
 result for the bounded operation. Reuse only the tool-availability result,
 never a `list_projects` response or project ID. An absent eager tool listing is not evidence
@@ -69,7 +70,7 @@ that a tool is unavailable. Classify failure precisely:
   native Windows target;
 - `task_creation_failed`: `create_thread` fails for the matched project or its
   client task never resolves through `wait_threads`;
-- `task_cleanup_failed`: the completed task cannot be archived, or unexpected
+- `task_cleanup_failed`: an explicitly authorized archive fails, or unexpected
   task-owned worktree cleanup cannot finish safely;
 - `executor_mismatch`: the task runs but the installed executor version or
   integrity hashes do not match; or
@@ -78,17 +79,26 @@ that a tool is unavailable. Classify failure precisely:
 
 Do not collapse these states into a generic task-control failure.
 
+## Task creation boundary
+
+Create a visible Codex task only when an owner-controlled policy permits the
+destination's provider, tenant, audience, and data class for everything the
+task will carry: title, brief, attachments, and inherited history. Block an
+unknown destination. A config or catalog entry alone is not that policy.
+Never spawn a trial task to probe a destination, and never start a second task
+for work an existing task or PR/CI watcher already covers.
+
+A remote delegated task never exceeds its parent: the child's sandbox, tool
+set, and permissions must each be no broader than the parent's (`child <=
+parent`). Never raise an approval, network, or filesystem bound for the child,
+and never pass a secret or credential in its brief.
+
 ## Task model and effort
 
-Create a visible Codex task only for an operation the user explicitly
-requested. A config or catalog entry, prior task, or standing policy is not
-that request.
-
 Before creating the task, and before any follow-up that starts or expands
-work, choose the model and reasoning effort per `railyard:model-routing` when
-it is installed; otherwise choose deliberately from what the task tool offers.
-Pass the pair through the task tool's own model and effort controls. If the
-tool cannot accept the chosen pair, report that instead of silently
+work, choose the model and reasoning effort deliberately from what the task
+tool offers. Pass the pair through the task tool's own model and effort controls.
+If the tool cannot accept the chosen pair, report that instead of silently
 substituting another model or effort. Do not copy model names, effort
 defaults, or routing tables into Roundhouse.
 
@@ -104,8 +114,9 @@ unarchive, or send a follow-up to an older task as a recovery path, even when
 that task used the same host, project, or operation type.
 
 Do not use `list_threads`, `read_thread`, `set_thread_archived`, `fork_thread`,
-`handoff_thread`, or `send_message_to_thread` to select or recover the task.
-Follow-ups are allowed only on the new task created for the current operation.
+`handoff_thread`, or `send_message_to_thread` to select or recover the task
+for a remote-control operation. Follow-ups are allowed only on the new task
+created for the current operation.
 
 Call `list_projects` immediately before creation and select exactly one object
 whose `hostDisplayName` matches the configured `codex_host` and whose
@@ -131,17 +142,19 @@ new task.
 
 The controller that creates the task owns its full lifecycle. After it captures
 and validates the terminal result, deletes any task temporary payload, and
-needs no further follow-up, it archives that exact new task in the same
-operation. Never leave a successfully completed child visible for later reuse.
+needs no further follow-up, it leaves that exact new task completed and
+resumable. Never archive or delete a completed task, or its worktree, without
+separate explicit authorization to do so; authorization to create or run a task
+is not authorization to archive it.
 
 `environment: { type: "local" }` uses the saved checkout and normally creates
 no task worktree. If a task nevertheless reports an owned worktree, do not assume archive removes it: verify its changes are integrated or explicitly
 handed off, then use the host's supported handoff or worktree cleanup and wait
 for success before archiving. Never use raw filesystem deletion or force
 cleanup of dirty or unintegrated work. Leave the task and worktree visible and
-record `task_cleanup_failed` on conflict or cleanup failure. Archive failure
-also records `task_cleanup_failed`; it never authorizes reuse or unarchiving of
-an older task.
+record `task_cleanup_failed` on conflict or cleanup failure. When archival was
+explicitly authorized and fails, that also records `task_cleanup_failed`; it
+never authorizes reuse or unarchiving of an older task.
 
 ## Routine marketplace refresh
 

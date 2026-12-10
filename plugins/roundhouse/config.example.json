@@ -34,7 +34,8 @@
       "expected_hostname": "configured-linux-hostname",
       "expected_user": "configured-linux-user",
       "groups": [
-        "development"
+        "development",
+        "browser-agents"
       ],
       "package_managers": [
         "apt"
@@ -372,6 +373,14 @@
         "xurl",
         "auth",
         "status"
+      ]
+    },
+    "agentcookie-sync": {
+      "strategy": "ignore",
+      "portability": "per-machine",
+      "verify": [
+        "agentcookie",
+        "doctor"
       ]
     }
   },
