@@ -648,8 +648,10 @@ fleet_set_remote_command() (
   jj -R "$move_store" describe -r @ -m "move the store remote to $move_url
 
 $(fleet_vcs_trailers "$move_host" migration 'store remote moved' -)" >/dev/null
-  jj -R "$move_store" bookmark set main \
-    -r "$(jj -R "$move_store" log -r @ --no-graph -T 'commit_id')" >/dev/null
+  # Capture the migration commit ONCE, before main or origin change: a later
+  # `jj log` failing under set -e must not exit after the mutation, before rollback.
+  move_tip=$(jj -R "$move_store" log -r @ --no-graph -T 'commit_id')
+  jj -R "$move_store" bookmark set main -r "$move_tip" >/dev/null
 
   if [ -n "$move_old" ]; then
     jj -R "$move_store" git remote set-url origin "$move_url" >/dev/null
@@ -665,7 +667,6 @@ $(fleet_vcs_trailers "$move_host" migration 'store remote moved' -)" >/dev/null
   move_sweep_rc=0
   # Sweep the NEW tip (the migration commit), not the old base: a prohibited
   # path or secret introduced by the migration commit itself must not escape.
-  move_tip=$(jj -R "$move_store" log -r main --no-graph -T 'commit_id')
   move_sweep=$(fleet_sweep_range "$move_store" "::$move_tip") || move_sweep_rc=$?
   # Same path gate as the publish gate: historical browser/peer-key files never
   # reach a new remote, even when a later commit deleted them.

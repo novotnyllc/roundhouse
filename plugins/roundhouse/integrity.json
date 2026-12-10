@@ -122,7 +122,7 @@
     },
     {
       "path": "scripts/lib/fleet-doctor.sh",
-      "sha256": "7e1f3400ae5797ee3e1d19a683ffae701f7d280f6c75a255c8521e8c3dd1908b"
+      "sha256": "bbddfd1dff31a98ec449c330a94d206543006348a1e98c2c032137bf5e9cdf97"
     },
     {
       "path": "scripts/lib/fleet-fold.sh",
