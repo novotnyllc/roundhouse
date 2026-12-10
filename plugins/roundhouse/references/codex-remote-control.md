@@ -143,12 +143,13 @@ new task.
 The controller that creates the task owns its full lifecycle. After it captures
 and validates the terminal result, deletes any task temporary payload, and
 needs no further follow-up, it leaves that exact new task completed and
-resumable. Never archive a completed task, or delete its worktree, without
-separate explicit authorization for that exact action; authorization to create
-or run a task is authorization for neither. Task archival and worktree cleanup
-are separate grants: an archive-only grant never deletes a worktree, and a
-cleanup-only grant never archives the task. Check each grant before its own
-action.
+resumable. Never archive a completed task, delete its worktree, or delete the
+task itself without separate explicit authorization for that exact action;
+authorization to create or run a task is authorization for none of them. Task
+archival, worktree cleanup, and task deletion are independent grants: an
+archive-only grant never deletes a worktree or the task, a cleanup-only grant
+never archives or deletes the task, and a deletion-only grant never archives
+the task or cleans its worktree. Check each grant before its own action.
 
 `environment: { type: "local" }` uses the saved checkout and normally creates
 no task worktree. If a task nevertheless reports an owned worktree, leave it

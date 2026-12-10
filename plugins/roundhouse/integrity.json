@@ -22,7 +22,7 @@
     },
     {
       "path": "references/codex-remote-control.md",
-      "sha256": "0be830f716c8cfbceac640ec2f8892fad90cfbd50fdc8e08a76dfbebe0d1d8e7"
+      "sha256": "bc18a92375f2a4bf2980bbf3c1af653bec94100743e2bc8498ba79189fdcb8b6"
     },
     {
       "path": "references/privilege-policy.default",
@@ -122,7 +122,7 @@
     },
     {
       "path": "scripts/lib/fleet-doctor.sh",
-      "sha256": "491e68b3732c48b7aeff9bf1119b648633f94475931b3e797e658c86023e1ec2"
+      "sha256": "7e1f3400ae5797ee3e1d19a683ffae701f7d280f6c75a255c8521e8c3dd1908b"
     },
     {
       "path": "scripts/lib/fleet-fold.sh",

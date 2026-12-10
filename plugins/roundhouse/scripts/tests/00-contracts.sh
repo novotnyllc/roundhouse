@@ -113,9 +113,13 @@ assert_contains "$remote_control_text" 'Follow-ups are allowed only on the new t
 assert_contains "$remote_control_text" 'The controller that creates the task owns its full lifecycle'
 assert_contains "$remote_control_text" 'it leaves that exact new task completed and
 resumable'
-assert_contains "$remote_control_text" 'Never archive a completed task, or delete its worktree'
-assert_contains "$remote_control_text" 'an archive-only grant never deletes a worktree'
-assert_contains "$remote_control_text" 'cleanup-only grant never archives the task'
+assert_contains "$remote_control_text" 'Never archive a completed task, delete its worktree, or delete the
+task itself without'
+assert_contains "$remote_control_text" 'archival, worktree cleanup, and task deletion are independent grants'
+assert_contains "$remote_control_text" 'archive-only grant never deletes a worktree or the task'
+assert_contains "$remote_control_text" 'never archives or deletes the task'
+assert_contains "$remote_control_text" 'deletion-only grant never archives
+the task or cleans its worktree'
 assert_contains "$remote_control_text" 'Only when worktree cleanup was explicitly'
 assert_contains "$remote_control_text" 'Only when
 archival was explicitly authorized'

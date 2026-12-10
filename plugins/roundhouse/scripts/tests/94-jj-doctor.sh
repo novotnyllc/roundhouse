@@ -282,6 +282,22 @@ docjj_gates() {
   esac
   jj -R "$doc" op restore "$docjj_op" >/dev/null 2>&1 ||
     fail "could not restore the store after the artifact fixture"
+  # A prohibited path introduced by the migration commit itself (the working
+  # copy the move describes and advances main to) is swept too.
+  docjj_op=$(jj -R "$doc" op log --no-graph -n1 -T 'id.short(16)')
+  mkdir -p "$doc/findings/vireo/browser"
+  printf 'inert\n' >"$doc/findings/vireo/browser/note.txt"
+  docjj_status=0
+  docjj_out=$(docjj "$cli" fleet-set-remote "$rjj/remote2.git" 2>&1) || docjj_status=$?
+  [ "$docjj_status" -eq 65 ] ||
+    fail "fleet-set-remote moved a store whose migration commit held a browser artifact: $docjj_out"
+  case $docjj_out in
+    *'browser-cookie artifact'*) ;;
+    *) fail "the migration-commit refusal did not name the artifact: $docjj_out" ;;
+  esac
+  rm -r "$doc/findings/vireo/browser"
+  jj -R "$doc" op restore "$docjj_op" >/dev/null 2>&1 ||
+    fail "could not restore the store after the migration-commit fixture"
   docjj_status=0
   docjj_out=$(docjj "$cli" fleet-set-remote "$rjj/remote2.git" 2>&1) || docjj_status=$?
   [ "$docjj_status" -eq 0 ] ||
