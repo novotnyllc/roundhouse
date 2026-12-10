@@ -1138,13 +1138,19 @@ credentials (see `roundhouse:fleet-auth`).
 Propagate only the non-secret templates `blocklist.yaml`, `source.yaml`, and
 `sink.yaml` through the fleet store. Never put a pairing code, `keys/<peer>.json`,
 any `*/browser/*` path, or any cookie database, browser profile, or sidecar
-in the store; the store's secret-redaction push gate must keep rejecting them.
+in the store. The publish sweep (`fleet_sweep_gate`) refuses, by path, any
+commit in the push range that touches a `keys/<peer>.json`, `browser/`
+directory, cookie or browser-storage database, or journal/WAL/SHM sidecar,
+even when a later commit deletes it.
 
 Every invocation and template enforces all of these, with no per-host override:
 
 - `--skip-secrets --skip-local-storage --skip-dbsc-suspect` on every run.
   The Secrets Bus is never enabled.
-- IndexedDB export is explicitly disabled in `source.yaml`.
+- IndexedDB export is explicitly disabled: `AGENTCOOKIE_SYNC_INDEXEDDB=0` in
+  the source service's process environment, where v1.10.0 reads it (not
+  `source.yaml`; an inherited `1` exports IndexedDB despite the skip flags).
+  Verify the value in that service environment, not in the template.
 - Partitioned cookies are excluded until upstream `livecdp/inject.go`
   preserves partition keys.
 - Fail-closed source-side `policy: allowlist`. A missing, empty, or broadened

@@ -76,12 +76,17 @@ Check it with a pathless status-only `agentcookie-sync` auth artifact whose
 `verify` command is `agentcookie doctor`: strategy `ignore`, portability
 `per-machine`, no `path`. The artifact is not group-filtered, so hosts outside
 the `browser-agents` group report it `partial`; that is expected, so do not
-install the package to clear it. Beyond status,
-validate a `browser-agents` host with a synthetic transfer test: send one
-throwaway cookie on an allowlisted test domain and require it to arrive, then
-send one on a non-allowlisted domain and require it to be denied. Remove both
-test cookies afterwards. A denied-case pass is mandatory; an allowed-only pass
-means the policy fails open and the host is not ready.
+install the package to clear it. `agentcookie doctor`
+treats sync-all as informational and exits 0, so its health is never enough:
+before delivery and before reporting `ok`, require the effective source and
+sink `policy: allowlist` lists both to equal the approved domains. Beyond
+status, validate a `browser-agents` host with a synthetic transfer test: send
+one throwaway cookie on an allowlisted test domain and require it to arrive,
+send one on a non-allowlisted domain and require it to be denied, and send one
+allowlisted partitioned cookie and require it to be absent from the exact
+target browser. Remove all test cookies afterwards.
+A denied-case pass is mandatory; an allowed-only pass means the policy fails
+open and the host is not ready.
 
 Privilege-lane records are status-only for this skill. Use
 `"$CLI" privilege-status HOST SNAPSHOT` and the shared Codex/Claude vocabulary

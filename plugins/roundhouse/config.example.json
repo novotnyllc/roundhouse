@@ -81,7 +81,6 @@
           ]
         }
       },
-      "wsl_interop_via": "<name-of-the-wsl-machine-on-the-same-host>",
       "physical_host": "<shared-hardware-name>"
     }
   },

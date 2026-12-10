@@ -33,9 +33,12 @@ paraphrase them here. Open alerts from any host are `roundhouse fleet-pending`.
 
 Add an optional `browser-automation` column only for hosts in the
 `browser-agents` group on macOS or Linux (never Windows or WSL): `ok` when the
-Ardia CLI is reachable and `agentcookie doctor` reports healthy, `PENDING`
-with the failing check otherwise, and omitted elsewhere. It is informational
-and never blocks a host that does not need browser automation.
+Ardia CLI is reachable, `agentcookie doctor` reports healthy, and the effective
+source and sink `policy: allowlist` lists both equal the approved domains,
+`PENDING` with the failing check otherwise. `agentcookie doctor` alone is not
+enough: it treats sync-all as informational and exits 0, so never report `ok`,
+or deliver, on its exit code without the allowlist match. The column is
+omitted elsewhere, is informational, and never blocks a host that does not need browser automation.
 
 Let each routed skill retain its inventory, approval, mutation, and
 post-verification contract. Do not duplicate its commands or treat raw SSH

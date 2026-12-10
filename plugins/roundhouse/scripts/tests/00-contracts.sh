@@ -401,10 +401,15 @@ for cookie_guardrail in \
   '`blocklist.yaml`, `source.yaml`, and' \
   'Windows and WSL hosts omit all of it' \
   '`keys/<peer>.json`' \
-  '`*/browser/*`'; do
+  '`*/browser/*`' \
+  'AGENTCOOKIE_SYNC_INDEXEDDB=0' \
+  'fleet_sweep_gate'; do
   assert_contains "$fleet_agents_text" "$cookie_guardrail"
 done
 assert_contains "$fleet_hosts_text" '`agentcookie pair`'
+assert_contains "$fleet_hosts_text" 'exits with an error'
+assert_contains "$fleet_hosts_text" 'generate the one-time code'
+assert_contains "$fleet_hosts_text" 'pairing URL, and code'
 assert_contains "$fleet_hosts_text" 'device-bound session credentials (DBSC)'
 assert_ordered "$fleet_hosts_skill" 'remove the host'"'"'s peer and every alias' \
   'rotate any shared key'
@@ -422,7 +427,13 @@ for auth_doc_text in "$fleet_auth_text" "$auth_reference_text"; do
   assert_contains "$auth_doc_text" '`--skip-secrets`'
 done
 assert_contains "$fleet_auth_text" 'A denied-case pass is mandatory'
+assert_contains "$fleet_auth_text" 'treats sync-all as informational and exits 0'
+assert_contains "$fleet_auth_text" 'partitioned cookie and require it to be absent from the exact'
+assert_contains "$readiness_text" 'lists both equal the approved domains'
+assert_contains "$remote_control_text" 'Only when worktree cleanup (or archival) was'
 assert_contains "$readiness_text" '`browser-automation`'
+ROUNDHOUSE_CONFIG="$script_dir/../config.example.json" "$cli" validate-config >/dev/null ||
+  fail "config.example.json does not pass validate-config"
 jq -e '.auth_artifacts["agentcookie-sync"] |
   (has("path") or has("paths") or has("secret_ref") | not) and
   .strategy == "ignore" and .verify == ["agentcookie","doctor"]' \

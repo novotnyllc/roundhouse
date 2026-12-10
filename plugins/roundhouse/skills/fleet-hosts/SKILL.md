@@ -72,10 +72,12 @@ lane. Validation requires that sibling to be a configured `platform: wsl`,
    protected tree.
 7. **Browser automation** (consent; macOS and Linux hosts in the
    `browser-agents` group only) — after `roundhouse:fleet-agents` applies
-   Ardia and the pinned `agentcookie`, pair out of band: run
-   `agentcookie pair` on both ends yourself and compare the code through a
-   separate channel. Never relay a pairing code through a task, the fleet
-   store, or logs. Then have the owner sign in natively on the host to every
+   Ardia and the pinned `agentcookie`, pair out of band, and note that
+   a bare `agentcookie pair` exits with an error: on the source host select
+   the source role and generate the one-time code; on the sink host select the
+   sink role and supply the source identity, pairing URL, and code, which the
+   owner hands over through a separate channel. Never relay a pairing code
+   through a task, the fleet store, or logs. Then have the owner sign in natively on the host to every
    site that uses device-bound session credentials (DBSC); those cookies do not
    sync. Keep the automation browser profile isolated from personal logins.
 8. **Verify** — finish with `roundhouse:fleet-readiness` for the new host and

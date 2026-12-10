@@ -375,11 +375,39 @@ fleet_sweep_batch() {
   LC_ALL=C sort -u "$sb_dir/dirty.raw" >"$sb_dir/dirty" || return 1
 }
 
+fleet_sweep_prohibited_paths() {
+  # fleet_sweep_prohibited_paths STORE REVSET — one line per commit-path that
+  # is browser-cookie-sync material, which never belongs in the store whatever
+  # its content: a peer key (keys/<peer>.json), anything under a browser/
+  # profile directory, a cookie or browser-storage database and its sidecars.
+  # Per commit like the sweep (a create-then-delete is still published), and
+  # fail closed: an unreadable range prints a refusal, not silence. Deletions
+  # are skipped; what they held was caught where it was written.
+  pp_out=$(cd "$1" && jj --ignore-working-copy log -r "$2" --no-graph --summary \
+    -T '"\x1e" ++ commit_id ++ "\n"' 2>/dev/null) || {
+    printf 'the sweep could not read the changed paths of %s; refusing rather than publishing unchecked\n' "$2"
+    return 0
+  }
+  printf '%s\n' "$pp_out" | LC_ALL=C awk -v rs="$(printf '\036')" '
+    index($0, rs) == 1 { c = substr($0, 2); next }
+    /^D / { next }
+    {
+      p = $0; sub(/^[A-Z] /, "", p); b = p; sub(/.*\//, "", b)
+      if (p ~ /(^|\/)keys\/[^\/]*\.json/ || p ~ /(^|\/)browser(\/|$)/ ||
+          p ~ /(^|\/)(IndexedDB|Local Storage)(\/|$)/ ||
+          b ~ /^(Cookies|cookies\.sqlite)/ ||
+          b ~ /\.(sqlite|sqlite3|db)$/ || b ~ /-(wal|shm|journal)$/)
+        printf "%s %s is a browser-cookie artifact and never enters the store\n", c, p
+    }'
+}
+
 fleet_sweep_gate() {
   # fleet_sweep_gate STORE TARGET — the publish-path half. A match REFUSES the
   # push (§10.4's remedy cannot un-publish, so before the wire is the only
   # workable moment) and names the recovery.
   sweep_found=$(fleet_sweep_range "$1" "$(fleet_push_range "$2")")
+  sweep_paths=$(fleet_sweep_prohibited_paths "$1" "$(fleet_push_range "$2")")
+  [ -z "$sweep_paths" ] || sweep_found=$(printf '%s\n%s' "$sweep_found" "$sweep_paths" | grep .)
   [ -n "$sweep_found" ] || return 0
   printf 'roundhouse: refusing to publish; the redaction sweep matched (§10.4):\n' >&2
   printf '%s\n' "$sweep_found" >&2

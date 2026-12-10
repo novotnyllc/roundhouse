@@ -14,7 +14,7 @@
     },
     {
       "path": "config.example.json",
-      "sha256": "0b7c56cba27acf9fbbbece79f33ea66be2aaff55bcef40e0ac53afd7acdc7390"
+      "sha256": "f756cc08dcb84d1a6bdbf64d8629b83cd136fc71a39bc49614459b6551411490"
     },
     {
       "path": "references/agent-settings-and-auth.md",
@@ -22,7 +22,7 @@
     },
     {
       "path": "references/codex-remote-control.md",
-      "sha256": "e7fdf164c2b5c2d15cd9495e331b40b4a2806eb52a5acd97748c6c7a00858fa1"
+      "sha256": "d2d7e4eba14d941e12fc0ec3c0b2db19bed2dc2e9e9a872acf3fa9dfe758141c"
     },
     {
       "path": "references/privilege-policy.default",
@@ -122,7 +122,7 @@
     },
     {
       "path": "scripts/lib/fleet-doctor.sh",
-      "sha256": "0066023d03d92457c9721e25f304514e0029b4612824729579b72708cd22c220"
+      "sha256": "11dd6e8aaf602ee396774d6d3342ae9688cf9668e0c19e930135babf12c20ac4"
     },
     {
       "path": "scripts/lib/fleet-fold.sh",
@@ -310,7 +310,7 @@
     },
     {
       "path": "skills/fleet-agents/SKILL.md",
-      "sha256": "2f7321efbadbf4b2e43c5309dfdba2765d39127d1fb8fed032b7675a93e80f21"
+      "sha256": "047fcdc7a4457065a505dfd1a484f7cc542a7dedcb47d6ec6dd506e7e5f9b1c4"
     },
     {
       "path": "skills/fleet-agents/agents/openai.yaml",
@@ -318,7 +318,7 @@
     },
     {
       "path": "skills/fleet-auth/SKILL.md",
-      "sha256": "321b71605b590a46abaa95148473459a5a0f30df1b4ecedb8656fc4913e32e8b"
+      "sha256": "ec996e72a330c2f24c989db0304eec28a86d8aa72ba3648a180856572eb9fb82"
     },
     {
       "path": "skills/fleet-auth/agents/openai.yaml",
@@ -326,7 +326,7 @@
     },
     {
       "path": "skills/fleet-hosts/SKILL.md",
-      "sha256": "a06562edfb89682f8763e2299a3365e0512ff0bd3c161b6b467da7e3dfe90364"
+      "sha256": "6569d0bd835cdcac6e43f0fed4f7220844da83a7c458af227401595c37f51e3b"
     },
     {
       "path": "skills/fleet-inventory/SKILL.md",
@@ -346,7 +346,7 @@
     },
     {
       "path": "skills/fleet-readiness/SKILL.md",
-      "sha256": "0e8f9e7cab6efefa192f12423a7d8200da024e7b0cf971ce7cb14812a8380e45"
+      "sha256": "51ea894af696e831201e1741f88a96af8664b339f8251dd8babdf286cacc85ad"
     },
     {
       "path": "skills/fleet-readiness/agents/openai.yaml",

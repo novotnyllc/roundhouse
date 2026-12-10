@@ -148,9 +148,11 @@ separate explicit authorization to do so; authorization to create or run a task
 is not authorization to archive it.
 
 `environment: { type: "local" }` uses the saved checkout and normally creates
-no task worktree. If a task nevertheless reports an owned worktree, do not assume archive removes it: verify its changes are integrated or explicitly
-handed off, then use the host's supported handoff or worktree cleanup and wait
-for success before archiving. Never use raw filesystem deletion or force
+no task worktree. If a task nevertheless reports an owned worktree, leave it
+in place with the completed task. Only when worktree cleanup (or archival) was
+explicitly authorized: do not assume archive removes it; verify its changes are
+integrated or explicitly handed off, then use the host's supported handoff or
+worktree cleanup and wait for success before archiving. Never use raw filesystem deletion or force
 cleanup of dirty or unintegrated work. Leave the task and worktree visible and
 record `task_cleanup_failed` on conflict or cleanup failure. When archival was
 explicitly authorized and fails, that also records `task_cleanup_failed`; it

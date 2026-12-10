@@ -987,5 +987,35 @@ EOF
         fail "the batched export of $sw_f is not byte-identical to jj file show"
     done
     [ ! -e "$sw/export/alerts" ] || fail "the export carried a non-layer path"
+
+    # --- the publish-path rejection of cookie-sync artifacts (inert fixtures) ---
+    # Inert placeholder bytes under each prohibited path, each created and then
+    # deleted in a later commit: the walk is per commit, so it must still refuse.
+    sw_pre=$(jj -R "$s" log -r @- --no-graph -T commit_id)
+    mkdir -p "$s/findings/h/keys" "$s/findings/h/browser/Default" "$s/findings/h/Default"
+    printf 'inert\n' >"$s/findings/h/keys/peer.json"
+    printf 'inert\n' >"$s/findings/h/browser/Default/note.txt"
+    printf 'inert\n' >"$s/findings/h/Default/Cookies"
+    printf 'inert\n' >"$s/findings/h/Default/Cookies-journal"
+    printf 'inert\n' >"$s/findings/h/cookies.sqlite"
+    sw_commit 'inert cookie-sync artifact fixtures'
+    rm -r "$s/findings/h/keys" "$s/findings/h/browser" "$s/findings/h/Default" \
+      "$s/findings/h/cookies.sqlite"
+    sw_commit 'and they are deleted again'
+    sw_range_art="$sw_pre..@-"
+    sw_art=$(fleet_sweep_prohibited_paths "$s" "$sw_range_art")
+    for sw_f in findings/h/keys/peer.json findings/h/browser/Default/note.txt \
+      findings/h/Default/Cookies findings/h/Default/Cookies-journal findings/h/cookies.sqlite; do
+      printf '%s\n' "$sw_art" | grep -q " $sw_f is a browser-cookie artifact" ||
+        fail "the publish gate did not refuse $sw_f"
+    done
+    # Ordinary evidence files are not refused.
+    sw_ok=$(fleet_sweep_prohibited_paths "$s" "$sw_pre")
+    [ -z "$sw_ok" ] || fail "the artifact check refused ordinary store files: $sw_ok"
+    # The gate itself refuses and says why.
+    sw_gate_rc=0
+    sw_gate_out=$(fleet_sweep_gate "$s" '@-' 2>&1) || sw_gate_rc=$?
+    [ "$sw_gate_rc" -eq 65 ] || fail "fleet_sweep_gate did not refuse a cookie artifact (rc $sw_gate_rc)"
+    case $sw_gate_out in *'browser-cookie artifact'*) ;; *) fail "the gate refusal did not name the artifact: $sw_gate_out" ;; esac
   ) || fail "real-jj batched sweep block failed (see the FAIL: real-jj: line above)"
 fi
