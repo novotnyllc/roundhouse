@@ -113,7 +113,14 @@ assert_contains "$remote_control_text" 'Follow-ups are allowed only on the new t
 assert_contains "$remote_control_text" 'The controller that creates the task owns its full lifecycle'
 assert_contains "$remote_control_text" 'it leaves that exact new task completed and
 resumable'
-assert_contains "$remote_control_text" 'Never archive or delete a completed task'
+assert_contains "$remote_control_text" 'Never archive a completed task, or delete its worktree'
+assert_contains "$remote_control_text" 'an archive-only grant never deletes a worktree'
+assert_contains "$remote_control_text" 'cleanup-only grant never archives the task'
+assert_contains "$remote_control_text" 'Only when worktree cleanup was explicitly'
+assert_contains "$remote_control_text" 'Only when
+archival was explicitly authorized'
+assert_contains "$remote_control_text" 'task title, brief, attachment, inherited
+history, or follow-up'
 assert_contains "$remote_control_text" 'do not assume archive removes it'
 assert_contains "$remote_control_text" 'Never use raw filesystem deletion or force'
 assert_contains "$remote_control_text" 'client task ID'
@@ -392,7 +399,7 @@ for cookie_guardrail in \
   'version `v1.10.0` or later' \
   '--skip-secrets --skip-local-storage --skip-dbsc-suspect' \
   'IndexedDB export is explicitly disabled' \
-  'Partitioned cookies are excluded until upstream `livecdp/inject.go`' \
+  'Partitioned cookies are never transferred.' \
   'Fail-closed source-side `policy: allowlist`' \
   'separate source configs' \
   '127.0.0.1:9223' \
@@ -430,8 +437,8 @@ assert_contains "$fleet_auth_text" 'A denied-case pass is mandatory'
 assert_contains "$fleet_auth_text" 'treats sync-all as informational and exits 0'
 assert_contains "$fleet_auth_text" 'partitioned cookie and require it to be absent from the exact'
 assert_contains "$readiness_text" 'lists both equal the approved domains'
-assert_contains "$remote_control_text" 'Only when worktree cleanup (or archival) was'
 assert_contains "$readiness_text" '`browser-automation`'
+assert_contains "$readiness_text" 'allowed, denied, and partitioned-cookie cases'
 ROUNDHOUSE_CONFIG="$script_dir/../config.example.json" "$cli" validate-config >/dev/null ||
   fail "config.example.json does not pass validate-config"
 jq -e '.auth_artifacts["agentcookie-sync"] |

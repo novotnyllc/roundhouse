@@ -514,7 +514,7 @@ The existing `fleet_removal_cap` becomes one pure `fleet_change_cap`:
 
 - **Roundhouse replicates, it doesn't choose.** Roundhouse replicates the harness default values
   the owner set on one machine. It never chooses a model or reasoning effort, so it doesn't
-  overlap `railyard:model-routing`, which still picks the model and effort for each dispatch
+  overlap `railyard:orchestrate`, which still picks the model and effort for each dispatch
   (`docs/agents/charter.md`). Model defaults are harness configuration, like `theme`, and syncing
   them is a Baselines concern.
 - **How it's declared.** Preferences reuse V2's `config_files` managed-key mechanism rather than
@@ -845,7 +845,7 @@ verbs, the token check and the task.
 | PR review (Codex) | Re-root adopted a node-written root on a checkpoint signature | §4.1 owner signature over the new root's owner-tree hash |
 | PR review (Codex) | Rendering overwrote a locally entered secret | §5.2 hold rendering until captured |
 | PR review (Codex) | A paced publisher evaded the receiver cap | §4.2 cumulative 24 h arrival window |
-| PR review (Codex) | Model defaults vs `railyard:model-routing` | §5.1 replication, not choice |
+| PR review (Codex) | Model defaults vs `railyard:orchestrate` | §5.1 replication, not choice |
 | PR review (Codex) | Origin of a hand-made change has no `applied` to verify | §3.3 step 5 `satisfied` at publish; §3.6 |
 | PR review (Codex) | A positive soak left `verified` forever early | §3.6 verification at the soak boundary |
 | PR review (Codex) | A secret rotation behind an unchanged `op://` reference hit the no-op exit | §5.2 resolution on full passes; §6.4 |

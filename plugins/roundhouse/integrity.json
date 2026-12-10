@@ -22,7 +22,7 @@
     },
     {
       "path": "references/codex-remote-control.md",
-      "sha256": "d2d7e4eba14d941e12fc0ec3c0b2db19bed2dc2e9e9a872acf3fa9dfe758141c"
+      "sha256": "0be830f716c8cfbceac640ec2f8892fad90cfbd50fdc8e08a76dfbebe0d1d8e7"
     },
     {
       "path": "references/privilege-policy.default",
@@ -122,7 +122,7 @@
     },
     {
       "path": "scripts/lib/fleet-doctor.sh",
-      "sha256": "11dd6e8aaf602ee396774d6d3342ae9688cf9668e0c19e930135babf12c20ac4"
+      "sha256": "491e68b3732c48b7aeff9bf1119b648633f94475931b3e797e658c86023e1ec2"
     },
     {
       "path": "scripts/lib/fleet-fold.sh",
@@ -310,7 +310,7 @@
     },
     {
       "path": "skills/fleet-agents/SKILL.md",
-      "sha256": "047fcdc7a4457065a505dfd1a484f7cc542a7dedcb47d6ec6dd506e7e5f9b1c4"
+      "sha256": "35a7daeca5985cab1ad2325cf856f19c0d675fd7ad3fa28302230972d6d3a994"
     },
     {
       "path": "skills/fleet-agents/agents/openai.yaml",
@@ -346,7 +346,7 @@
     },
     {
       "path": "skills/fleet-readiness/SKILL.md",
-      "sha256": "51ea894af696e831201e1741f88a96af8664b339f8251dd8babdf286cacc85ad"
+      "sha256": "ef85caca221490d23a82175ba9b211a29907bc70bcf863a3bd6e9c966ce0d116"
     },
     {
       "path": "skills/fleet-readiness/agents/openai.yaml",

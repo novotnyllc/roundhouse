@@ -143,20 +143,29 @@ new task.
 The controller that creates the task owns its full lifecycle. After it captures
 and validates the terminal result, deletes any task temporary payload, and
 needs no further follow-up, it leaves that exact new task completed and
-resumable. Never archive or delete a completed task, or its worktree, without
-separate explicit authorization to do so; authorization to create or run a task
-is not authorization to archive it.
+resumable. Never archive a completed task, or delete its worktree, without
+separate explicit authorization for that exact action; authorization to create
+or run a task is authorization for neither. Task archival and worktree cleanup
+are separate grants: an archive-only grant never deletes a worktree, and a
+cleanup-only grant never archives the task. Check each grant before its own
+action.
 
 `environment: { type: "local" }` uses the saved checkout and normally creates
 no task worktree. If a task nevertheless reports an owned worktree, leave it
-in place with the completed task. Only when worktree cleanup (or archival) was
-explicitly authorized: do not assume archive removes it; verify its changes are
+in place with the completed task. Only when worktree cleanup was explicitly
+authorized: do not assume archive removes it; verify its changes are
 integrated or explicitly handed off, then use the host's supported handoff or
-worktree cleanup and wait for success before archiving. Never use raw filesystem deletion or force
+worktree cleanup and wait for success. Never use raw filesystem deletion or force
 cleanup of dirty or unintegrated work. Leave the task and worktree visible and
-record `task_cleanup_failed` on conflict or cleanup failure. When archival was
-explicitly authorized and fails, that also records `task_cleanup_failed`; it
-never authorizes reuse or unarchiving of an older task.
+record `task_cleanup_failed` on conflict or cleanup failure. Only when
+archival was explicitly authorized, archive the task, after any authorized
+cleanup has succeeded. A failed archive also records `task_cleanup_failed`;
+it never authorizes reuse or unarchiving of an older task.
+
+Handoffs and follow-ups stay secret-free. Never put a secret, token, cookie,
+credential, or private key in a task title, brief, attachment, inherited
+history, or follow-up; a handoff or fork carries its source task's history, so
+do not hand off or fork from a task whose history held one.
 
 ## Routine marketplace refresh
 

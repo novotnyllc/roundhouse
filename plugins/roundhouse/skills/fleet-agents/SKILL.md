@@ -1151,8 +1151,12 @@ Every invocation and template enforces all of these, with no per-host override:
   the source service's process environment, where v1.10.0 reads it (not
   `source.yaml`; an inherited `1` exports IndexedDB despite the skip flags).
   Verify the value in that service environment, not in the template.
-- Partitioned cookies are excluded until upstream `livecdp/inject.go`
-  preserves partition keys.
+- Partitioned cookies are never transferred. Upstream v1.10.0 filters by
+  host and DBSC only, and `livecdp/inject.go` omits partition keys, so a
+  partitioned cookie would be injected unpartitioned. Exclude them before
+  transfer, or keep `live_cdp` disabled for any domain that uses partitioned
+  cookies. Keep the lane disabled until partitioned-cookie exclusion is
+  verified or upstream preserves partition keys.
 - Fail-closed source-side `policy: allowlist`. A missing, empty, or broadened
   policy stops delivery; it never falls back to sending everything. Recipients
   with different permission sets get separate source configs, never one

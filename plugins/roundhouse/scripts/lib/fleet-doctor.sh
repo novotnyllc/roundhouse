@@ -664,6 +664,10 @@ $(fleet_vcs_trailers "$move_host" migration 'store remote moved' -)" >/dev/null
   # be swept clean is not a store to re-point.
   move_sweep_rc=0
   move_sweep=$(fleet_sweep_range "$move_store" "::$move_base") || move_sweep_rc=$?
+  # Same path gate as the publish gate: historical browser/peer-key files never
+  # reach a new remote, even when a later commit deleted them.
+  move_paths=$(fleet_sweep_prohibited_paths "$move_store" "::$move_base")
+  [ -z "$move_paths" ] || move_sweep=$(printf '%s\n%s' "$move_sweep" "$move_paths" | grep .)
   if [ "$move_sweep_rc" -ne 0 ] || [ -n "$move_sweep" ]; then
     printf 'roundhouse: refusing the move; the redaction sweep matched or could not read the history this remote has never seen (§10.4):\n' >&2
     printf '%s\n' "$move_sweep" >&2

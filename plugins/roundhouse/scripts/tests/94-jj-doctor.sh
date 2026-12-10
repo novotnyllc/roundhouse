@@ -265,6 +265,23 @@ docjj_gates() {
   # invalidated, and the URL-keyed gate refuses until the new remote is
   # verified.
   "$REAL_GIT" init -q --bare -b main "$rjj/remote2.git"
+  # A browser artifact committed and deleted in history still refuses the move.
+  docjj_op=$(jj -R "$doc" op log --no-graph -n1 -T 'id.short(16)')
+  mkdir -p "$doc/findings/vireo/browser"
+  printf 'inert\n' >"$doc/findings/vireo/browser/note.txt"
+  docjj_stage 'inert browser artifact'
+  rm -r "$doc/findings/vireo/browser"
+  docjj_stage 'and it is deleted again'
+  docjj_status=0
+  docjj_out=$(docjj "$cli" fleet-set-remote "$rjj/remote2.git" 2>&1) || docjj_status=$?
+  [ "$docjj_status" -eq 65 ] ||
+    fail "fleet-set-remote moved a store whose history held a browser artifact: $docjj_out"
+  case $docjj_out in
+    *'browser-cookie artifact'*) ;;
+    *) fail "the move refusal did not name the artifact: $docjj_out" ;;
+  esac
+  jj -R "$doc" op restore "$docjj_op" >/dev/null 2>&1 ||
+    fail "could not restore the store after the artifact fixture"
   docjj_status=0
   docjj_out=$(docjj "$cli" fleet-set-remote "$rjj/remote2.git" 2>&1) || docjj_status=$?
   [ "$docjj_status" -eq 0 ] ||
