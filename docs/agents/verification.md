@@ -141,21 +141,27 @@ plugin changes.
 Linux helper and section jobs install `openssh-server` only if `sshd`
 is absent, with bounded retries.
 
-The `sections` jobs install pinned `jj` 0.44.0 and `yq` 4.44.3 and set
-`ROUNDHOUSE_REQUIRE_REAL_JJ=true`. `tests/90-jj-bootstrap.sh` requires usable
-`jj >= 0.43` and `yq` when that flag is set; CI therefore fails rather than
-skipping real-jj coverage. Local runs without the flag print a NOTICE and
-skip those fixtures when dependencies are unavailable. Set the flag when
-validating sync changes locally, for example:
+The regular `sections` shards use `jj` 0.44.0 and `yq` 4.44.3. When CI
+selects section 93, the shards run all eight parts, including the authorization
+checks in part 8. An extra Ubuntu job repeats part 2 with `jj` 0.48.0. Both
+versions must preserve unpublished local commits even when `jj` permits a
+sideways bookmark move. All section jobs set `ROUNDHOUSE_REQUIRE_REAL_JJ=true`.
+With that flag, `tests/90-jj-bootstrap.sh` fails if `jj >= 0.43` or `yq` is
+unavailable. Without it, local runs print a NOTICE and skip those fixtures
+when dependencies are missing. Set the flag for local sync checks.
 
 ```sh
 ROUNDHOUSE_TEST_TIER=jj ROUNDHOUSE_REQUIRE_REAL_JJ=true \
   plugins/roundhouse/scripts/test-roundhouse
 ```
 
-To reproduce CI locally, put the pinned binaries first on `PATH` for the test
-process. The bookmark regression fixture expects `jj` to refuse a sideways
-move. Version 0.48 allows it with a warning, so that test fails there.
+To reproduce the extra publication job, put `jj` 0.48.0 and the pinned `yq`
+first on `PATH` and run
+
+```sh
+ROUNDHOUSE_TEST_ONLY=93 ROUNDHOUSE_TEST_PART=2/8 ROUNDHOUSE_TEST_JOBS=1 \
+  ROUNDHOUSE_REQUIRE_REAL_JJ=true plugins/roundhouse/scripts/test-roundhouse
+```
 
 The Windows collector, executor and scheduler fixtures run under `pwsh`
 wherever it is on PATH, as it is on both runner images, and skip silently

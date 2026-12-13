@@ -26,6 +26,15 @@ user, pinned host-key fingerprint, and management networks. They do not accept
 SSH aliases, options, proxy or local commands, control sockets, or credential
 bytes. The automation client must bypass ordinary SSH configuration and agents.
 
+For both POSIX SSH and Windows SFTP, pin one raw server key in the dedicated
+known-hosts file. Use the lowercase route host alone for port 22, for example
+`node.example.invalid`. Neither an SSH alias nor a legacy
+`[node.example.invalid]:22` entry satisfies that lookup. For other ports use
+`[node.example.invalid]:2222` with the actual port. Hashed entries must match
+the same lookup name. Verify the key fingerprint independently against
+`pinned_host_key_fingerprint` before replacing an old entry. Conflicting keys,
+revocations, CA markers and server certificates cannot authorize the route.
+
 Enrollment and protected policy activation remain human operations. Editing a
 portable `policy_proposal` only prepares a candidate; it never changes the
 root- or Administrator-owned active generation.

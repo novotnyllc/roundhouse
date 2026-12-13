@@ -33,7 +33,9 @@ update request do not authorize persistent elevation.
   request the fixed apt actions without further prompts until revoked. The
   [privilege lane](../specs/2026-10-01-hands-off-privilege-lane.md) records results.
   Set `privilege_lane: "disabled"` to opt out. This does not revoke an
-  installed grant. Verify that scheduled apt work also stays off.
+  installed grant. Both scheduled apt passes honor the disabled and legacy
+  routes in the host's own inventory. A controller-only opt-out cannot
+  disable a separately scheduled host without that configuration.
 - **Certificate broker** — configuring `privilege_broker.automation_transport`
   selects the `legacy` route exclusively. Set its `mode` to `posix-ssh` on Linux
   or macOS and `windows-sftp` on native Windows. WSL cannot use this broker. Obtain

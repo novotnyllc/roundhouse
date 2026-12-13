@@ -31,10 +31,12 @@ policy.
   with `apt-get --simulate upgrade`. Use only the supported sealed actions
   below. Autoremove requires its own explicit request.
 - WinGet — ordinary upgrades require fresh inventory proving
-  `install_scope: "user"` for each exact package. Require `--scope user`
-  in the sealed command. Hold if the executor cannot enforce the requested
-  scope, package ID and candidate version. Never use `--all` or prompt
-  for elevation. Hold unknown or ambiguous scope. Machine upgrades require
+  `install_scope: "user"` for each exact package. Require a non-elevated
+  Windows session and `--scope user` in the sealed command. Hold if the
+  executor cannot verify the token, scope, package ID or candidate version.
+  Scheduled installs and upgrades also require a non-elevated token and
+  user scope. A fresh install requires confirmed absence and `--no-upgrade`.
+  Never use `--all` or prompt for elevation. Machine upgrades require
   the separately authorized `winget.upgrade-machine-package.v1` action
   advertised by the Windows SFTP broker for that channel.
 - npm (global scope, any platform; list `npm` in the host's
@@ -477,9 +479,11 @@ exits 75 when the lock is already held.
 Check the host's route before scheduled apt work. An explicit
 `privilege_lane: "disabled"` or a `legacy` route selected by
 `privilege_broker.automation_transport` opts out of scheduled apt actions
-on both cadences. Hold installs, metadata refreshes and upgrades. If a local
-helper is still enrolled, verify that the runner honors the opt-out before
-enabling either schedule. Never switch routes or prompt for enrollment.
+on both cadences. The scheduler reads the inventory on the scheduled host.
+An invalid inventory or a missing machine entry holds local apt work. A host
+without an inventory can still use its enrolled lane, so record any opt-out
+on that host. Neither opt-out revokes an existing grant. Never switch routes
+or prompt for enrollment during a scheduled run.
 
 On the local lane, require `ready` before the fast pass installs a missing
 apt package or the full pass refreshes metadata and upgrades unpinned
@@ -493,6 +497,16 @@ On Linux and WSL, the local **privilege lane** uses a root-owned helper and
 an owner-only queue. Before `roundhouse privilege-enroll HOST`, obtain
 explicit consent for persistent passwordless dispatch by the verified user
 on that host. See `roundhouse:fleet-hosts` for enrollment and revocation.
+
+After an upgrade, hold privileged work if the controller reports
+`incompatible_request_helper` or the lane reports `drifted` because the
+enrolled helper lacks request binding. Update the target plugin and
+launcher first. If the protected helper is incompatible or enrollment was
+interrupted, verify the host and user again and obtain fresh consent before
+re-running `roundhouse privilege-enroll HOST` from a terminal. Never clear a
+pending marker by hand. Require `privilege-lane-status` to report `ready`,
+then refresh inventory and seal a new plan for unsubmitted work.
+
 The catalog is closed. A request carries a package token and a
 version, never argv, an executable, an installer selector, an environment, a
 shell, or an elevation control:
