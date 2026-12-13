@@ -234,6 +234,68 @@ prepare_u2_completed_request_fixture() {
 
 }
 
+# Feed the actual signed broker response and its authenticated lookup through
+# the same parser used by dispatch, apply and recovery.
+test_u2_terminal_evidence() (
+  {
+    cli_function_body posix_broker_terminal_result
+    cli_function_body sha256_file
+  } >"$tmp/u2-terminal-parser.sh"
+  # shellcheck source=/dev/null
+  . "$tmp/u2-terminal-parser.sh"
+  u2_parse_terminal() {
+    posix_broker_terminal_result "$1" request-00000000000000000000000000000001 \
+      plan-0123456789abcdef "$2" "$3" 1
+  }
+  grep -Fqx "pre-state-sha256|$u2_metadata_digest" "$tmp/u2-happy" ||
+    fail "metadata update did not preserve its preflight snapshot"
+  u2_digest=$(u2_sha256 "$tmp/u2-happy")
+  u2_expected="completed|post_state_verified|posix-journal-sha256|$u2_digest|$u2_digest"
+  [ "$(u2_parse_terminal "$tmp/u2-happy" apt.update-metadata.v1 true)" = "$u2_expected" ] &&
+    [ "$(u2_parse_terminal "$tmp/u2-query-v1" apt.update-metadata.v1 false)" = "$u2_expected" ] ||
+    fail "U4 did not recognize the signed U2 completion and its lookup"
+
+  # Exercise the other action shapes without launching package or OS tools.
+  for u2_action in apt.update-metadata.v1 apt.autoremove.v1 apt.install-package-version.v1 \
+      apt.upgrade-package.v1 macos.install-signed-pkg.v1 macos.apply-system-setting.v1; do
+    u2_required='metadata-sha256 pre-state-sha256 post-state-sha256 action-evidence-sha256'
+    u2_artifact=-
+    u2_closure=-
+    case $u2_action in
+      apt.install-package-version.v1|macos.install-signed-pkg.v1)
+        u2_artifact=$u2_digest
+        u2_required="$u2_required artifact-sha256" ;;
+    esac
+    case $u2_action in
+      apt.install-package-version.v1|apt.upgrade-package.v1)
+        u2_closure=$u2_digest
+        u2_required="$u2_required closure-sha256 closure-members-sha256" ;;
+    esac
+    awk -F '|' -v OFS='|' -v action="$u2_action" -v artifact="$u2_artifact" -v closure="$u2_closure" '
+      $1 == "action-id" { $2=action }
+      $1 == "required-context" && action ~ /^macos\./ { $2="macos-root-v1" }
+      $1 == "platform-boundary" && action ~ /^macos\./ { $2="macos" }
+      $1 == "artifact-sha256" { $2=artifact }
+      $1 == "closure-sha256" || $1 == "closure-members-sha256" { $2=closure }
+      { print }
+    ' "$tmp/u2-happy" >"$tmp/u2-action-journal"
+    u2_parse_terminal "$tmp/u2-action-journal" "$u2_action" false >/dev/null ||
+      fail "U4 rejected the completed journal shape for $u2_action"
+    for u2_field in $u2_required native-exit closure-members-sha256; do
+      u2_replacement=-
+      case $u2_field in
+        native-exit) u2_replacement=1 ;;
+        closure-members-sha256) u2_replacement=$u2_metadata_digest ;;
+      esac
+      awk -F '|' -v OFS='|' -v field="$u2_field" -v replacement="$u2_replacement" \
+        '$1 == field { $2=replacement } { print }' "$tmp/u2-action-journal" >"$tmp/u2-incomplete"
+      if u2_parse_terminal "$tmp/u2-incomplete" "$u2_action" false >/dev/null; then
+        fail "U4 accepted invalid $u2_field for completed $u2_action"
+      fi
+    done
+  done
+)
+
 test_u2_collector_contracts() {
   test_u2_collector_primitive_contracts
   prepare_u2_completed_request_fixture
@@ -244,6 +306,7 @@ test_u2_collector_contracts() {
   ROUNDHOUSE_U2_FIXTURE_ROOT="$u2_root" "$broker" <"$u2_query" >"$tmp/u2-query-v1" ||
     fail "U2 authenticated v1 result query failed"
   grep -Fqx 'state|completed' "$tmp/u2-query-v1" || fail "U2 v1 query lost the terminal result"
+  test_u2_terminal_evidence
 
   cp -p "$u2_canonical" "$tmp/u2-current-version-journal"
   awk -F '|' -v OFS='|' '$1=="broker-version"{$2="0.9.0"}{print}' \

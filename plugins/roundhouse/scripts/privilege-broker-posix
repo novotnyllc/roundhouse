@@ -453,9 +453,8 @@ load_homebrew_bridge_authority() {
   local active_target caller_uid actual_policy_digest policy_group_digest identity_type identity_version
   local protected_host_id protected_domain protected_ca_fingerprint protected_ca_generation
   local protected_host_fingerprint endpoint_principals identity_extra
-  [ "$broker_platform" = macos ] || homebrew_bridge_fail bridge_requires_native_macos
-  protected_directory "$config_root" && protected_directory "$generations_root" &&
-    protected_directory "$state_root" || homebrew_bridge_fail protected_path_drift 65
+  protected_directory "$config_root" && protected_directory "$generations_root" ||
+    homebrew_bridge_fail protected_path_drift 65
   [ -L "$active_link" ] || homebrew_bridge_fail active_generation_missing 65
   active_target=$(/usr/bin/readlink "$active_link") || homebrew_bridge_fail active_generation_unreadable 65
   [[ $active_target =~ ^generations/([1-9][0-9]{0,9})$ ]] ||
@@ -546,6 +545,7 @@ EOF
     END{if(found!=1)exit 1}' "$homebrew_macos_context") || homebrew_bridge_fail invalid_macos_context 65
   protected_file "$chown_path" 33554432 && [ -x "$chown_path" ] &&
     [ "$(sha256_file "$chown_path")" = "$chown_digest" ] || homebrew_bridge_fail macos_dependency_drift 65
+  homebrew_bridge_effect_ready
   /usr/bin/env -i HOME=/var/root LC_ALL=C LANG=C TZ=UTC PATH=/usr/sbin:/usr/bin:/sbin:/bin \
     "$chown_path" -R -P -h -- "$protected_uid" "$target_path" ||
     homebrew_bridge_fail app_target_prepare_failed 70
@@ -634,6 +634,7 @@ EOF
     homebrew_bridge_fail package_pre_state_unavailable 70
   /bin/rm -f "$scratch.receipt"
   [ "$current_version" != "$receipt_version" ] || return 0
+  homebrew_bridge_effect_ready
   "$installer_path" -pkg "$protected_artifact" -target / ${verbose:+"$verbose"} ||
     homebrew_bridge_fail package_installer_failed 70
   current_version=$(macos_receipt_version "$pkgutil_path" "$receipt_id" "$scratch.receipt") ||
@@ -641,11 +642,6 @@ EOF
   /bin/rm -f "$scratch.receipt"
   [ "$current_version" = "$receipt_version" ] || homebrew_bridge_fail package_post_state_mismatch 70
 }
-
-if [ "$homebrew_bridge" = true ]; then
-  run_homebrew_bridge "$@"
-  exit 0
-fi
 
 fixture_pause() {
   local phase=$1 marker pause_ticks pause_limit pause_max
@@ -673,6 +669,34 @@ fixture_pause() {
     pause_ticks=$((pause_ticks + 1))
   done
 }
+
+homebrew_bridge_check_drain() {
+  [ ! -e "$state_root/draining" ] && [ ! -L "$state_root/draining" ] ||
+    homebrew_bridge_fail broker_draining 75
+}
+
+homebrew_bridge_effect_ready() {
+  fixture_pause homebrew-before-effect || homebrew_bridge_fail fixture_pause_failed 74
+  homebrew_bridge_check_drain
+  [ "$(/usr/bin/readlink "$active_link")" = "generations/$homebrew_active_epoch" ] ||
+    homebrew_bridge_fail active_generation_changed 65
+}
+
+if [ "$homebrew_bridge" = true ]; then
+  # Share the lifecycle drain barrier through native exit and verification.
+  # An interrupted bridge has no signed claim to reconcile. Preserve an
+  # orphaned lock for operator recovery if the broker dies before cleanup.
+  [ "$broker_platform" = macos ] || homebrew_bridge_fail bridge_requires_native_macos
+  protected_directory "$state_root" && protected_directory "$lock_root" && exact_mode "$lock_root" 700 ||
+    homebrew_bridge_fail protected_path_drift 65
+  /bin/mkdir "$lock_root/active" 2>/dev/null || homebrew_bridge_fail broker_busy 75
+  trap '/bin/rm -f "$lock_root/active/homebrew" && /bin/rmdir "$lock_root/active"' EXIT
+  trap 'exit 143' HUP INT TERM
+  : >"$lock_root/active/homebrew" || homebrew_bridge_fail admission_record_failed 74
+  homebrew_bridge_check_drain
+  run_homebrew_bridge "$@"
+  exit 0
+fi
 
 internal_process_start_identity() {
   local inspected_pid=$1 observed_start
@@ -1394,8 +1418,12 @@ reconcile_admission() {
   admission_broker_live=false
   admission_group_live=false
   [ -d "$lock_root/active" ] || return 0
-  protected_directory "$lock_root/active" &&
-    protected_file "$lock_root/active/admission" 4096 || reject admission_state_drift
+  protected_directory "$lock_root/active" || reject admission_state_drift
+  if [ "$broker_platform" = macos ] && protected_file "$lock_root/active/homebrew" 0; then
+    [ "$reconcile_mode" = query ] && return 0
+    reject broker_busy 75
+  fi
+  protected_file "$lock_root/active/admission" 4096 || reject admission_state_drift
   IFS='|' read -r admission_kind admission_version admission_request broker_pid broker_start \
     native_pid native_pgid native_start admission_boot admission_state admission_effect admission_epoch \
     admission_launch_digest admission_extra \
@@ -2279,7 +2307,6 @@ observed_architecture=$("${clean_env[@]}" "$dpkg_path" --print-architecture 2>/d
 metadata_digest=-
 pre_state_digest=-
 post_state_digest=-
-autoremove_pre_digest=-
 autoremove_post_digest=-
 artifact_path=-
 fresh_precondition_digest=-
@@ -2422,18 +2449,21 @@ compute_preflight() {
   case $action_id in
     apt.update-metadata.v1)
       metadata_digest=$(metadata_snapshot "$policy_group_tmp/metadata") || return 1
+      pre_state_digest=$metadata_digest
       fresh_precondition_digest=$(printf 'metadata|%s\n' "$metadata_digest" | sha256_stream)
       ;;
     apt.autoremove.v1)
       "${clean_env[@]}" "$apt_get_path" --quiet=2 --simulate autoremove \
         >"$policy_group_tmp/autoremove.pre" 2>/dev/null || return 1
-      autoremove_pre_digest=$(sha256_file "$policy_group_tmp/autoremove.pre") || return 1
+      metadata_digest=$(sha256_file "$policy_group_tmp/autoremove.pre") || return 1
       pre_state_digest=$(installed_state_snapshot "$policy_group_tmp/installed.pre") || return 1
       fresh_precondition_digest=$(printf 'autoremove|%s|%s\n' \
-        "$autoremove_pre_digest" "$pre_state_digest" | sha256_stream)
+        "$metadata_digest" "$pre_state_digest" | sha256_stream)
       ;;
     apt.install-package-version.v1)
       installed_before=$(installed_version "$package_id") || return 1
+      pre_state_digest=$(printf 'package-state|1|%s|%s\n' "$package_id" "$installed_before" |
+        sha256_stream) || return 1
       [ "$installed_before" = - ] || return 1
       candidate_snapshot "$package_id" || return 1
       metadata_digest=$candidate_metadata_digest
@@ -2458,6 +2488,8 @@ Architecture: $apt_architecture" ] || return 1
       ;;
     apt.upgrade-package.v1)
       installed_before=$(installed_version "$package_id") || return 1
+      pre_state_digest=$(printf 'package-state|1|%s|%s\n' "$package_id" "$installed_before" |
+        sha256_stream) || return 1
       [ "$installed_before" != - ] || return 1
       candidate_snapshot "$package_id" || return 1
       metadata_digest=$candidate_metadata_digest
@@ -2557,7 +2589,6 @@ else
   metadata_digest=-
   pre_state_digest=-
   post_state_digest=-
-  autoremove_pre_digest=-
   autoremove_post_digest=-
   artifact_path=-
   fresh_precondition_digest=-
@@ -2587,6 +2618,7 @@ else
       macos.apply-system-setting.v1)
         macos_current_value=$(macos_setting_snapshot "$systemsetup_path" "$setting_id" \
           "$policy_group_tmp/macos.setting") || return 1
+        metadata_digest=$(printf '%s\n' "$selected_constraint" | sha256_stream) || return 1
         pre_state_digest=$(printf 'macos-setting-state|1|%s|%s\n' "$setting_id" "$macos_current_value" |
           sha256_stream) || return 1
         fresh_precondition_digest=$(printf 'macos-setting|1|%s|%s|%s\n' "$setting_id" \
@@ -3142,6 +3174,9 @@ esac
 if [ "$post_reason" != post_state_verified ]; then
   claim_failure "$post_reason" 70
 fi
+
+digest "$metadata_digest" && digest "$pre_state_digest" && digest "$post_state_digest" ||
+  claim_failure terminal_evidence_missing 74
 
 effect_phase=verified
 update_admission verifying verified "$native_pid" "$native_pgid" "$native_start" "$launch_record_digest" ||

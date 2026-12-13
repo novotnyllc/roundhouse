@@ -739,6 +739,19 @@ posix_broker_terminal_result() {
     function fail() { exit 1 }
     function digest(value) { return value ~ /^[0-9a-f]{64}$/ }
     function dash_digest(value) { return value == "-" || digest(value) }
+    function action_evidence_valid(    artifact, closure, members) {
+      artifact=value["artifact-sha256"]
+      closure=value["closure-sha256"]
+      members=value["closure-members-sha256"]
+      if (action == "apt.install-package-version.v1" || action == "macos.install-signed-pkg.v1") {
+        if (!digest(artifact)) return 0
+      } else if (artifact != "-") return 0
+      if (action == "apt.install-package-version.v1" || action == "apt.upgrade-package.v1")
+        return digest(closure) && ("x" closure) == ("x" members)
+      return (action == "apt.update-metadata.v1" || action == "apt.autoremove.v1" ||
+              action == "macos.apply-system-setting.v1" || action == "macos.install-signed-pkg.v1") &&
+             closure == "-" && members == "-"
+    }
     function uint(value) { return value ~ /^(0|[1-9][0-9]{0,19})$/ }
     NR == 1 {
       if ($0 == "result|1") mode="result"
@@ -801,10 +814,14 @@ posix_broker_terminal_result() {
       if (mode == "result" && NR == 5) print state "|" reason
       else if (mode == "journal" && NR == 55) {
         if ((state == "completed" &&
-             (value["effect-phase"] != "verified" || value["launch-record-sha256"] == "-" ||
-              value["native-pid"] == "-" || value["native-pgid"] == "-" ||
+             (reason != "post_state_verified" || value["effect-phase"] != "verified" ||
+              value["broker-sha256"] == "-" || value["policy-sha256"] == "-" ||
+              value["constraints-sha256"] == "-" || value["precondition-sha256"] == "-" ||
+              value["context-canary-sha256"] == "-" || value["source-addresses-sha256"] == "-" ||
+              value["launch-record-sha256"] == "-" || !action_evidence_valid() ||
+              value["native-pid"] !~ /^[1-9]/ || value["native-pgid"] !~ /^[1-9]/ ||
               value["native-process-start"] == "-" || value["native-boot"] == "-" ||
-              value["native-exit"] == "-" || value["request-sha256"] == "-" ||
+              value["native-exit"] != "0" || value["request-sha256"] == "-" ||
               value["certificate-sha256"] == "-" || value["signature-sha256"] == "-" ||
               value["action-evidence-sha256"] == "-" || value["metadata-sha256"] == "-" ||
               value["pre-state-sha256"] == "-" || value["post-state-sha256"] == "-")) ||

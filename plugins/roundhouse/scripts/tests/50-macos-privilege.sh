@@ -252,9 +252,10 @@ SH
 
   macos_bridge_root=$tmp/macos-app-bridge
   macos_bridge_generation=$macos_bridge_root/etc/roundhouse/generations/1
+  macos_bridge_state=$macos_bridge_root/var/lib/roundhouse
   macos_bridge_broker=$macos_bridge_root/usr/local/libexec/roundhouse/posix-broker
   mkdir -p "$macos_bridge_generation" "$macos_bridge_root/etc/roundhouse/generations" \
-    "$macos_bridge_root/var/lib/roundhouse" "$macos_bridge_root/usr/local/libexec/roundhouse" \
+    "$macos_bridge_state/lock" "$macos_bridge_root/usr/local/libexec/roundhouse" \
     "$macos_bridge_root/usr/sbin" "$macos_bridge_root/Applications/Visual Studio Code.app/Contents"
   chmod 755 "$macos_bridge_root" "$macos_bridge_root/etc" "$macos_bridge_root/etc/roundhouse" \
     "$macos_bridge_root/etc/roundhouse/generations" "$macos_bridge_generation" \
@@ -263,9 +264,10 @@ SH
     "$macos_bridge_root/Applications" "$macos_bridge_root/Applications/Visual Studio Code.app" \
     "$macos_bridge_root/Applications/Visual Studio Code.app/Contents"
   chmod 700 "$macos_bridge_root/var" "$macos_bridge_root/var/lib" \
-    "$macos_bridge_root/var/lib/roundhouse"
+    "$macos_bridge_state" "$macos_bridge_state/lock"
   cat >"$macos_bridge_root/usr/sbin/chown" <<SH
 #!/bin/sh
+[ -f '$macos_bridge_state/lock/active/homebrew' ] || exit 70
 printf '%s\n' "\$@" >'$tmp/macos-app-chown.log'
 SH
   chmod 755 "$macos_bridge_root/usr/sbin/chown"
@@ -296,14 +298,50 @@ EOF
     >"$macos_bridge_generation/broker.sha256"
   chmod 644 "$macos_bridge_generation"/*
   ln -s generations/1 "$macos_bridge_root/etc/roundhouse/active"
-  ROUNDHOUSE_U2_FIXTURE_ROOT="$macos_bridge_root" ROUNDHOUSE_U2_FIXTURE_PLATFORM=macos \
-    SUDO_UID="$(id -u)" SUDO_USER=roundhouse \
-    "$macos_bridge_broker" --homebrew-bridge-v1 prepare-app visual-studio-code ||
-    fail "typed app-target bridge rejected the exact protected cask target"
+  macos_bridge_prepare() {
+    ROUNDHOUSE_U2_FIXTURE_ROOT="$macos_bridge_root" ROUNDHOUSE_U2_FIXTURE_PLATFORM=macos \
+      SUDO_UID="$(id -u)" SUDO_USER=roundhouse \
+      "$macos_bridge_broker" --homebrew-bridge-v1 prepare-app visual-studio-code
+  }
+  macos_bridge_prepare || fail "typed app-target bridge rejected the exact protected cask target"
+  [ ! -e "$macos_bridge_state/lock/active" ] || fail "Homebrew retained admission after success"
   printf '%s\n' -R -P -h -- "$(id -u)" \
     "$macos_bridge_root/Applications/Visual Studio Code.app" >"$tmp/macos-app-chown.expected"
   cmp -s "$tmp/macos-app-chown.expected" "$tmp/macos-app-chown.log" ||
     fail "typed app-target bridge did not derive the fixed non-following chown invocation"
+  rm "$tmp/macos-app-chown.log"
+  printf 'draining|2|operation=install\n' >"$macos_bridge_state/draining"
+  macos_bridge_rc=0
+  macos_bridge_prepare 2>"$tmp/macos-draining" || macos_bridge_rc=$?
+  [ "$macos_bridge_rc" = 75 ] && grep -Fq broker_draining "$tmp/macos-draining" &&
+    [ ! -e "$macos_bridge_state/lock/active" ] && [ ! -e "$tmp/macos-app-chown.log" ] ||
+    fail "Homebrew admitted a request while re-enrollment was draining"
+  rm "$macos_bridge_state/draining"
+
+  # A drain can start while the admitted bridge is checking protected files.
+  macos_pause=$tmp/macos-bridge-pause
+  ROUNDHOUSE_U2_PAUSE_AT=homebrew-before-effect ROUNDHOUSE_U2_PAUSE_MARKER="$macos_pause" \
+    ROUNDHOUSE_U2_PAUSE_TIMEOUT=15 macos_bridge_prepare 2>"$tmp/macos-paused" &
+  macos_bridge_job=$!
+  for _ in $(seq 1 200); do
+    [ ! -e "$macos_pause" ] && kill -0 "$macos_bridge_job" 2>/dev/null || break
+    sleep 0.05
+  done
+  [ -f "$macos_pause" ] && [ -f "$macos_bridge_state/lock/active/homebrew" ] &&
+    [ "$(test_file_mode "$macos_bridge_state/lock/active")" = 700 ] ||
+    fail "Homebrew was not visible to the lifecycle drain barrier"
+  macos_bridge_rc=0
+  macos_bridge_prepare 2>"$tmp/macos-busy" || macos_bridge_rc=$?
+  [ "$macos_bridge_rc" = 75 ] && grep -Fq broker_busy "$tmp/macos-busy" ||
+    fail "a second Homebrew bridge acquired busy admission"
+  printf 'draining|2|operation=revoke\n' >"$macos_bridge_state/draining"
+  touch "$macos_pause.continue"
+  macos_bridge_rc=0
+  wait "$macos_bridge_job" || macos_bridge_rc=$?
+  [ "$macos_bridge_rc" = 75 ] && grep -Fq broker_draining "$tmp/macos-paused" &&
+    [ ! -e "$macos_bridge_state/lock/active" ] && [ ! -e "$tmp/macos-app-chown.log" ] ||
+    fail "Homebrew missed revocation during preflight or did not release admission"
+  rm "$macos_bridge_state/draining"
   for macos_bad_bridge_args in \
       'prepare-app ../visual-studio-code' \
       'prepare-app visual-studio-code-insiders' \
