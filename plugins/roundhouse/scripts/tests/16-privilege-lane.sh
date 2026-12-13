@@ -18,7 +18,10 @@ cat >"$lane_tmp/bin/apt-get" <<SH
 #!/bin/sh
 printf 'apt-get %s\n' "\$*" >>"$lane_tmp/apt.log"
 case "\$*" in
-  "-q update") [ ! -e "$lane_tmp/apt-update-fail" ] || exit 100 ;;
+  "-q update")
+    [ ! -e "$lane_tmp/apt-update-fail" ] || exit 100
+    [ ! -f "$lane_tmp/next-candidate" ] || mv "$lane_tmp/next-candidate" "$lane_tmp/candidate" ;;
+  *"install curl=8.3.0-1"*) printf '8.3.0-1\n' >"$lane_tmp/state-curl" ;;
   *"install curl=8.2.0-1"*) printf '8.2.0-1\n' >"$lane_tmp/state-curl" ;;
 esac
 exit 0
@@ -26,7 +29,8 @@ SH
 cat >"$lane_tmp/bin/apt-cache" <<SH
 #!/bin/sh
 case "\$1 \$2" in
-  "policy curl") printf 'curl:\n  Installed: %s\n  Candidate: 8.2.0-1\n' "\$(cat "$lane_tmp/state-curl" 2>/dev/null || printf '8.1.0-1')" ;;
+  "policy curl") printf 'curl:\n  Installed: %s\n  Candidate: %s\n' "\$(cat "$lane_tmp/state-curl" 2>/dev/null || printf '8.1.0-1')" \
+    "\$(cat "$lane_tmp/candidate" 2>/dev/null || printf '8.2.0-1')" ;;
   "policy ") printf 'curl:\n  Installed: 8.1.0-1\n' ;;
   *) exit 100 ;;
 esac
@@ -132,6 +136,38 @@ grep -Eq '^ok       test-apt +privilege-lane +enrolled, lane [0-9.]+$' "$lane_tm
 lane_env "$cli" prepare-privilege-enrollment test-apt "$lane_tmp/prep.json" >/dev/null 2>&1 || :
 jq -e '.state == "ready" and .reason == "lane_enrolled" and .next_command == "-"' "$lane_tmp/prep.json" >/dev/null ||
   fail 'prepare-privilege-enrollment did not report the enrolled lane'
+
+# A contradictory record cannot establish readiness or successful enrollment.
+(
+  ROUNDHOUSE_LIB_ONLY=1 . "$cli"
+  fleet_doctor_findings=$lane_tmp/doctor-findings
+  lane_env "$script_dir/privilege-lane-posix" status >"$lane_tmp/canonical" || fail 'fixture status'
+  lane_remote_sh() { cat "$lane_tmp/probe"; return "$probe_rc"; }
+  for defect in state owner missing trailer exit; do
+    probe_rc=0
+    case $defect in
+      state) awk '{print} /^state\|/ {print "state|drifted"}' ;;
+      owner) awk '{print} /^owner-uid\|/ {print "owner-uid|9999"}' ;;
+      missing) sed '/^lane-sha256|/d' ;;
+      trailer) sed 's/end-status|/end-enrollment|/' ;;
+      exit) probe_rc=255; cat ;;
+    esac <"$lane_tmp/canonical" >"$lane_tmp/probe"
+    lane_status_command test-apt "$lane_tmp/ambiguous.json" >/dev/null 2>&1 && fail "status accepted $defect"
+    jq -e '.state == "unreachable"' "$lane_tmp/ambiguous.json" >/dev/null &&
+      [ "$(lane_local_state test-apt)" = unreachable ] &&
+      fleet_doctor_lane_row | grep -q '^FINDING .*privilege-lane' || fail "inconsistent $defect status handling"
+  done
+  lane_eic_expected_user=$(id -un)
+  for conflict in 'host-id|other' 'owner-name|other' 'state|failed'; do
+    {
+      printf '%s\n' 'lane-enrollment|1' 'state|enrolled' 'reason|one_time_approval_complete' 'platform|linux'
+      sed -n '4,9p' "$lane_tmp/canonical"
+      printf '%s\n' "$conflict" 'canary|dispatch-grant,negative-argument:isolated,probe-completed' 'end-enrollment|'
+    } >"$lane_tmp/ambiguous"
+    lane_report_enrollment test-apt "$lane_tmp/ambiguous" /dev/null 0 >"$lane_tmp/report" && fail "enrollment accepted $conflict"
+    jq -e '.state == "failed"' "$lane_tmp/report" >/dev/null || fail 'malformed enrollment report'
+  done
+) || exit 1
 
 # --- the sealed lane plan ------------------------------------------------------
 lane_env "$cli" privilege-status test-apt "$lane_tmp/readiness.jsonl" >/dev/null 2>&1 || fail 'privilege-status after enrollment'
@@ -310,6 +346,9 @@ lane_rc=0
   lane_draft_valid "$lane_tmp/arch-bad-draft.json" && fail 'a malformed architecture suffix was accepted in a lane draft'
   : >"$lane_tmp/apt.log"
   fleet_host_name() { printf 'test-apt\n'; }
+  lane_env fleet_install_package apt curl- false 8.2.0-1 2>"$lane_tmp/invalid.err" && fail 'scheduled invalid package accepted'
+  grep -q invalid_request "$lane_tmp/invalid.err" && [ ! -e "$(fleet_run_state_dir)/lane-pending.json" ] &&
+    [ ! -s "$lane_tmp/apt.log" ] || fail 'pre-publication refusal left pending work or dispatched apt'
   lane_env fleet_install_package apt curl false 8.2.0-1 || fail "fleet_install_package apt through the lane failed"
   grep -Fqx 'apt-get -q -y -o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold --no-remove --no-install-recommends install curl=8.2.0-1' "$lane_tmp/apt.log" ||
     fail "fleet_install_package did not route apt through the lane: $(cat "$lane_tmp/apt.log")"
@@ -322,7 +361,7 @@ lane_rc=0
   grep -Eq '^plan-sha256\|[0-9a-f]{64}$' "$lane_last_result" || fail 'host-local install carried no plan digest'
   # A host that runs scheduled passes may carry no controller config.json.
   : >"$lane_tmp/apt.log"
-  ROUNDHOUSE_CONFIG="$lane_tmp/absent-config.json" lane_env fleet_install_package apt curl false 8.2.0-1 ||
+  (unset ROUNDHOUSE_CONFIG; XDG_CONFIG_HOME="$lane_tmp/empty" lane_env fleet_install_package apt curl false 8.2.0-1) ||
     fail 'the host-local lane path required a controller config.json'
   grep -q 'install curl=8.2.0-1' "$lane_tmp/apt.log" || fail 'the host-local install without config.json did not reach apt-get'
   # An unpinned install carries the `-` sentinel, never an empty version.
@@ -422,9 +461,19 @@ ROUNDHOUSE_CONFIG="$lane_tmp/config-legacy.json" "$cli" privilege-enroll test-ap
   ROUNDHOUSE_LIB_ONLY=1 . "$cli"
   fleet_host_name() { printf 'test-apt\n'; }
   : >"$lane_tmp/apt.log"
-  for lane_policy in disabled legacy bad; do
+  mkdir "$lane_tmp/locked"
+  cp "$lane_tmp/config-disabled.json" "$lane_tmp/locked/config.json"
+  chmod 000 "$lane_tmp/locked"
+  for lane_policy in disabled legacy bad missing inaccessible; do
     export ROUNDHOUSE_CONFIG="$lane_tmp/config-$lane_policy.json"
-    lane_managers=$(fleet_run_package_managers '{}' test-apt)
+    case $lane_policy in
+      missing|inaccessible)
+        [ "$lane_policy" != inaccessible ] || export ROUNDHOUSE_CONFIG="$lane_tmp/locked/config.json"
+        lane_managers=$(fleet_run_package_managers '{"package_managers":["apt"]}' test-apt)
+        [ "$(lane_scheduled_route test-apt)" = invalid_config ] || fail "scheduled route accepted $lane_policy policy"
+        ;;
+      *) lane_managers=$(fleet_run_package_managers '{}' test-apt) ;;
+    esac
     [ "$lane_managers" = apt ] || fail 'scheduled fixture did not read the local manager list'
     lane_rc=0
     lane_env fleet_run_apply_item "$tmp/store" test-apt '{}' packages.curl '"enabled"' "$lane_managers" enabled || lane_rc=$?
@@ -434,6 +483,7 @@ ROUNDHOUSE_CONFIG="$lane_tmp/config-legacy.json" "$cli" privilege-enroll test-ap
     grep -q 'local privilege lane unavailable' "$lane_tmp/policy-hold" || fail "full pass ignored $lane_policy"
     [ ! -s "$lane_tmp/apt.log" ] || fail "scheduled apt ran for $lane_policy"
   done
+  chmod 700 "$lane_tmp/locked"
 ) || exit 1
 
 # A second session can reach a different, already trusted machine. Its
@@ -464,8 +514,31 @@ ROUNDHOUSE_CONFIG="$lane_tmp/config-legacy.json" "$cli" privilege-enroll test-ap
   lane_rc=0
   ROUNDHOUSE_CONFIG="$lane_tmp/wrong-endpoint.json" lane_env "$cli" submit-privilege-plan "$lane_tmp/single.json" "$single_id" \
     "$lane_tmp/wrong-endpoint.jsonl" >/dev/null 2>"$lane_tmp/wrong-endpoint.err" || lane_rc=$?
-  [ "$lane_rc" -eq 75 ] && jq -e '.data.reason == "identity_mismatch"' "$lane_tmp/wrong-endpoint.jsonl" >/dev/null &&
-    [ ! -s "$lane_tmp/apt.log" ] || fail "wrong SSH endpoint was not refused (rc $lane_rc): $(cat "$lane_tmp/wrong-endpoint.err")"
+  [ "$lane_rc" -eq 65 ] && grep -q 'endpoint drifted' "$lane_tmp/wrong-endpoint.err" &&
+    [ ! -s "$lane_tmp/apt.log" ] || fail "reassigned endpoint was not refused (rc $lane_rc): $(cat "$lane_tmp/wrong-endpoint.err")"
+  # A plan sealed for that SSH alias still has to verify the native identity
+  # in the actual submission session, even when the enrollment matches.
+  (
+    export ROUNDHOUSE_CONFIG="$lane_tmp/wrong-endpoint.json"
+    lane_env "$cli" privilege-status test-apt "$lane_tmp/ssh-ready.jsonl" >/dev/null || fail 'SSH fixture status'
+    lane_env "$cli" seal-plan "$lane_tmp/single-draft.json" "$lane_tmp/ssh-ready.jsonl" "$lane_tmp/ssh-plan.json" >/dev/null ||
+      fail 'SSH fixture seal'
+    lane_rc=0
+    lane_env "$cli" submit-privilege-plan "$lane_tmp/ssh-plan.json" "$(jq -r .plan_id "$lane_tmp/ssh-plan.json")" \
+      "$lane_tmp/ssh-refusal.jsonl" >/dev/null 2>&1 || lane_rc=$?
+    [ "$lane_rc" -eq 75 ] && jq -e '.data.reason == "identity_mismatch"' "$lane_tmp/ssh-refusal.jsonl" >/dev/null &&
+      [ ! -s "$lane_tmp/apt.log" ] || fail "wrong SSH session was not refused (rc $lane_rc)"
+  ) || exit 1
+  # Even a replacement with matching helper bytes, host id and UID cannot
+  # take over an approved SSH plan when both alias and hostname change.
+  jq --arg hostname "$(hostname)" '.machines["test-apt"] += {ssh_alias:"replacement",expected_hostname:$hostname}' \
+    "$lane_tmp/wrong-endpoint.json" >"$lane_tmp/reassigned.json"
+  chmod 600 "$lane_tmp/reassigned.json"
+  lane_rc=0
+  ROUNDHOUSE_CONFIG="$lane_tmp/reassigned.json" lane_env "$cli" submit-privilege-plan "$lane_tmp/ssh-plan.json" \
+    "$(jq -r .plan_id "$lane_tmp/ssh-plan.json")" "$lane_tmp/reassigned.jsonl" >/dev/null 2>"$lane_tmp/reassigned.err" || lane_rc=$?
+  [ "$lane_rc" -eq 65 ] && grep -q 'endpoint drifted' "$lane_tmp/reassigned.err" &&
+    [ ! -s "$lane_tmp/apt.log" ] || fail "sealed plan followed SSH reassignment (rc $lane_rc)"
   # The SSH enrollment script itself must refuse the wrong machine even
   # after the preliminary identity check passed. No real sudo on PATH.
   mkdir "$lane_tmp/guard"
@@ -482,6 +555,21 @@ ROUNDHOUSE_CONFIG="$lane_tmp/config-legacy.json" "$cli" privilege-enroll test-ap
   PATH="$lane_tmp/guard" /bin/sh -c "$lane_program" >"$lane_tmp/guard-output" || lane_rc=$?
   [ "$lane_rc" -eq 65 ] && grep -Fqx 'reason|identity_mismatch' "$lane_tmp/guard-output" ||
     fail 'enrollment did not recheck the actual login'
+  # A previous launcher cannot guarantee a probe-only canary. Check its
+  # capability before even invoking the approval command.
+  printf '#!/bin/sh\nprintf "%%s\\n" "%s/guard/legacy"\n' "$lane_tmp" >"$lane_tmp/guard/roundhouse"
+  printf '#!/bin/sh\n[ "$*" = "request --check-binding" ] || exit 99\nexit 64\n' >"$lane_tmp/guard/legacy"
+  printf '#!/bin/sh\n: >"%s/unexpected-approval"\n' "$lane_tmp" >"$lane_tmp/guard/sudo"
+  chmod +x "$lane_tmp/guard/"*
+  lane_program=$(lane_enroll_ssh_program test-apt other-host fixture-user)
+  lane_rc=0
+  PATH="$lane_tmp/guard" /bin/sh -c "$lane_program" >"$lane_tmp/guard-output" || lane_rc=$?
+  [ "$lane_rc" -eq 69 ] && grep -Fqx 'reason|helper_upgrade_required' "$lane_tmp/guard-output" &&
+    [ ! -e "$lane_tmp/unexpected-approval" ] || fail 'legacy remote enrollment reached approval'
+  lane_rc=0
+  lane_report_enrollment test-apt "$lane_tmp/guard-output" /dev/null 69 >"$lane_tmp/guard-report" || lane_rc=$?
+  [ "$lane_rc" -eq 69 ] && jq -e '.state == "failed" and .reason == "helper_upgrade_required"' "$lane_tmp/guard-report" >/dev/null ||
+    fail 'remote compatibility refusal lost its reason'
   # A complete status record without a successful exit cannot authorize
   # a new request, even if the same helper reported ready at sealing.
   lane_remote_sh() {
@@ -518,6 +606,26 @@ ROUNDHOUSE_CONFIG="$lane_tmp/config-legacy.json" "$cli" privilege-enroll test-ap
   lane_digest=$(sha256_file "$lane_tmp/bad-receipt")
   printf 'result-sha256|%s\n' "$lane_digest" >>"$lane_tmp/bad-receipt"
   lane_result_valid "$lane_tmp/single.json" 0 "$lane_tmp/bad-receipt" 0 && fail 'receipt for another host accepted'
+  # Recovery must refuse a retargeted inventory and a changed session
+  # even if both still have access to the same historical receipt.
+  (
+    ROUNDHOUSE_CONFIG="$lane_tmp/wrong-endpoint.json" lane_env lookup_lane_result "$lane_tmp/single.json" 0 "$lane_tmp/prior.result" &&
+      fail 'lookup followed reassigned transport'
+    lane_remote_sh() { PATH="$session_bin:$PATH" sh -c "$2"; }
+    for command in hostname id; do
+      session_bin="$lane_tmp/session-$command"
+      mkdir "$session_bin"
+      if [ "$command" = id ]; then
+        printf '#!/bin/sh\n[ "$1" = -un ] || exec /usr/bin/id "$@"\nprintf "fixture-user\\n"\n' >"$session_bin/id"
+        chmod +x "$session_bin/id"
+      else
+        cp "$lane_tmp/guard/hostname" "$session_bin/hostname"
+      fi
+      lane_env lookup_lane_result "$lane_tmp/single.json" 0 "$lane_tmp/prior.result" 2>/dev/null &&
+        fail "lookup accepted changed $command"
+      grep -Fxq 'prior output' "$lane_tmp/prior.result" || fail 'bad lookup replaced prior output'
+    done
+  ) || exit 1
   # A scheduled retry must recover its sealed request, even across a pass
   # with no reachable result, before allowing a fresh submission.
   fleet_host_name() { printf 'test-apt\n'; }
@@ -527,9 +635,57 @@ ROUNDHOUSE_CONFIG="$lane_tmp/config-legacy.json" "$cli" privilege-enroll test-ap
   : >"$lane_tmp/block-lookup"
   lane_env fleet_install_package apt curl false 8.2.0-1 2>/dev/null && fail 'missing receipt became success'
   rm -f "$lane_tmp/block-lookup"
+  (
+    pending=$(fleet_run_state_dir)/lane-pending.json
+    sed -e "s/^lane-sha256|.*/lane-sha256|$(printf '%064d' 0)/" -e '$d' "$lane_tmp/dropped" >"$lane_tmp/changed-helper"
+    lane_digest=$(sha256_file "$lane_tmp/changed-helper")
+    printf 'result-sha256|%s\n' "$lane_digest" >>"$lane_tmp/changed-helper"
+    lane_remote_sh() {
+      case $2 in
+        *' result '*) cat "$lane_tmp/changed-helper" ;;
+        *) sh -c "$2" ;;
+      esac
+    }
+    lane_env fleet_install_package apt curl false 8.2.0-1 2>/dev/null && fail 'recovery accepted another helper digest'
+    [ -s "$pending" ] || fail 'ambiguous helper transition cleared the pending request'
+    lane_env lookup_lane_result "$pending" 0 "$lane_tmp/prior.result" 2>/dev/null && fail 'lookup accepted another helper digest'
+    grep -Fxq 'prior output' "$lane_tmp/prior.result" || fail 'wrong helper receipt replaced prior output'
+  ) || exit 1
   lane_env fleet_install_package apt curl false 8.2.0-1 || fail 'scheduled retry did not recover the existing receipt'
   [ "$(wc -l <"$lane_tmp/apt.log")" -eq 1 ] && [ ! -e "$(fleet_run_state_dir)/lane-pending.json" ] ||
     fail 'scheduled retry repeated a completed request or left a pending plan'
+  # A missing binding on an older pending plan never authorizes a retry.
+  (
+    pending=$(fleet_run_state_dir)/lane-pending.json
+    jq 'del(.lane_binding,.plan_id,.plan_digest)' "$lane_tmp/single.json" >"$lane_tmp/legacy"
+    digest=$(jq -cS . "$lane_tmp/legacy" | sha256_stream)
+    jq --arg id "plan-${digest:0:16}" --arg d "$digest" '. + {plan_id:$id,plan_digest:{algorithm:"sha256",value:$d}}' \
+      "$lane_tmp/legacy" >"$pending"
+    chmod 600 "$pending"
+    lane_env fleet_install_package apt curl false 8.2.0-1 2>/dev/null && fail 'unbound recovery authorized a retry'
+    [ -s "$pending" ] && [ "$(wc -l <"$lane_tmp/apt.log")" -eq 1 ] || fail 'unbound pending request was lost'
+    rm -f "$pending"
+  ) || exit 1
+  # Lose a refresh reply in one pass. Only a new update in the next pass
+  # exposes its changed candidate, which must be chosen for the upgrade.
+  : >"$lane_tmp/apt.log"
+  lane_env lane_host_apply test-apt "[$(lane_operation_json apt.update-metadata.v1)]" 2>/dev/null &&
+    fail 'lost metadata reply became success'
+  printf '8.3.0-1\n' >"$lane_tmp/next-candidate"
+  lane_remote_sh() { sh -c "$2"; }
+  lane_env lane_fleet_run_apt "$tmp/store" test-apt curl curl "" >/dev/null || fail 'pass after lost metadata reply'
+  [ "$(grep -c '^apt-get -q update$' "$lane_tmp/apt.log")" -eq 2 ] &&
+    grep -q 'only-upgrade install curl=8.3.0-1' "$lane_tmp/apt.log" || fail 'recovery reused stale metadata'
+  # A real upgrade need not invalidate a previous receipt. Lookup compares
+  # with the historical binding without probing the newly installed helper.
+  mkdir -p "$lane_tmp/upgrade/scripts" "$lane_tmp/upgrade/.codex-plugin"
+  cp "$script_dir/../.codex-plugin/plugin.json" "$lane_tmp/upgrade/.codex-plugin/"
+  cp "$script_dir/privilege-lane-posix" "$lane_tmp/upgrade/scripts/helper"
+  printf '\n# fixture upgrade\n' >>"$lane_tmp/upgrade/scripts/helper"
+  lane_env "$lane_tmp/upgrade/scripts/helper" enroll --host-id test-apt --owner "$(id -un)" >/dev/null ||
+    fail 'fixture upgrade failed'
+  lane_env lookup_lane_result "$lane_tmp/single.json" 0 "$lane_tmp/historical" &&
+    cmp "$lane_tmp/recovered" "$lane_tmp/historical" || fail 'upgrade invalidated historical receipt'
 ) || exit 1
 
 # --- an externally scheduled host with no expected_hostname, lane off ---

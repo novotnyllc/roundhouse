@@ -238,10 +238,8 @@ valid_abs_dir() { [[ $1 =~ ^/[A-Za-z0-9._/@-]+$ ]] && [[ $1 != *'/../'* ]] && [[
 platform_actions() {
   # The closed catalog. Every action takes at most a package and a version;
   # `source` and `payload-sha256` stay `-` on every one of them. The fields
-  # exist now because the owner-side copy that writes requests is updated
-  # with the plugin while root's copy, which parses them, stays at the
-  # enrolled version until re-enrollment: the record shape must not move
-  # between the two.
+  # stay reserved across versions. The owner and protected copies negotiate
+  # the queue format through request --check-binding before writing work.
   case $1 in
     linux|wsl) record apt.update-metadata.v1 apt.upgrade-package.v1 \
       apt.install-package-version.v1 apt.autoremove.v1 lane.probe.v1 ;;
@@ -296,13 +294,22 @@ render_identity() {
 }
 
 # --- request record -----------------------------------------------------------
-rq_id=; rq_host=; rq_owner=; rq_plan=; rq_plan_sha=; rq_index=; rq_action=
+# Exclude the enrollment time so a refresh of the same authority preserves
+# pending work. Use the identity already checked by the requester, even if
+# enrollment changes before the atomic rename into ingress.
+enrollment_digest() {
+  sha256_text "$id_host|$id_owner_uid|$id_owner_name|$id_platform|$id_sha256"
+}
+rq_id=; rq_host=; rq_owner=; rq_plan=; rq_plan_sha=; rq_index=; rq_action=; rq_enrollment=
 rq_package=; rq_version=; rq_source=; rq_payload_sha=; rq_created=; rq_expires=; rq_sha=
 render_request_body() {
   # render_request_body ID HOST OWNER PLAN PLAN-SHA INDEX ACTION PACKAGE VERSION SOURCE PAYLOAD CREATED EXPIRES
-  record 'lane-request|1' "request-id|$1" "host-id|$2" "owner|$3" "plan-id|$4" \
+  local binding
+  binding=$(enrollment_digest) || return 1
+  record 'lane-request|2' "request-id|$1" "host-id|$2" "owner|$3" "plan-id|$4" \
     "plan-sha256|$5" "operation-index|$6" "action-id|$7" "package|$8" "version|$9" \
-    "source|${10}" "payload-sha256|${11}" "created-at|${12}" "expires-at|${13}" 'end-request|'
+    "source|${10}" "payload-sha256|${11}" "created-at|${12}" "expires-at|${13}" \
+    "enrollment-sha256|$binding" 'end-request|'
 }
 render_request() {
   local body digest
@@ -316,8 +323,13 @@ parse_request() {
   local file=$1 lines digest expected
   ascii_record "$file" "$max_request_bytes" || return 1
   lines=$(wc -l <"$file" | tr -d ' ')
-  [ "$lines" = 16 ] && [ "$(sed -n 1p "$file")" = 'lane-request|1' ] &&
-    [ "$(sed -n 15p "$file")" = 'end-request|' ] || return 1
+  case "$lines:$(sed -n 1p "$file")" in
+    '17:lane-request|2')
+      rq_enrollment=$(field "$file" 15 enrollment-sha256) && valid_digest "$rq_enrollment" || return 1 ;;
+    '16:lane-request|1') rq_enrollment=- ;; # parse for refusal and legacy probes
+    *) return 1 ;;
+  esac
+  [ "$(sed -n "$((lines - 1))p" "$file")" = 'end-request|' ] || return 1
   rq_id=$(field "$file" 2 request-id) || return 1
   rq_host=$(field "$file" 3 host-id) || return 1
   rq_owner=$(field "$file" 4 owner) || return 1
@@ -331,7 +343,7 @@ parse_request() {
   rq_payload_sha=$(field "$file" 12 payload-sha256) || return 1
   rq_created=$(field "$file" 13 created-at) || return 1
   rq_expires=$(field "$file" 14 expires-at) || return 1
-  rq_sha=$(field "$file" 16 request-sha256) || return 1
+  rq_sha=$(field "$file" "$lines" request-sha256) || return 1
   valid_request_id "$rq_id" && valid_token "$rq_host" && valid_uint "$rq_owner" &&
     valid_plan_id "$rq_plan" && valid_digest_or_dash "$rq_plan_sha" && valid_uint_or_dash "$rq_index" &&
     valid_token "$rq_action" && valid_version_or_dash "$rq_version" &&
@@ -339,7 +351,7 @@ parse_request() {
     valid_digest "$rq_sha" || return 1
   [ "$rq_package" = - ] || [[ $rq_package =~ ^[A-Za-z0-9][A-Za-z0-9._+-]{0,255}(:[a-z0-9-]{1,16})?$ ]] || return 1
   [ "$rq_source" = - ] || valid_token "$rq_source" || return 1
-  expected=$(head -n 15 "$file" | sha256_stream) || return 1
+  expected=$(head -n "$((lines - 1))" "$file" | sha256_stream) || return 1
   digest=$rq_sha
   [ "$digest" = "$expected" ]
 }
@@ -458,7 +470,7 @@ lane_state() {
   fi
   # The plugin can be newer than the protected copy. Check the enrolled
   # helper's protocol too, before reporting the lane ready.
-  if ! binding=$("$installed_script" request --check-binding 2>/dev/null) || [ "$binding" != 'lane-binding|1' ]; then
+  if ! binding=$("$installed_script" request --check-binding 2>/dev/null) || [ "$binding" != 'lane-binding|2' ]; then
     st_detail='enrolled helper lacks request binding; re-enrollment required'
     return 0
   fi
@@ -947,6 +959,7 @@ dispatch_one() {
   elif ! action_known "$id_platform" "$rq_action"; then reason=unknown_action_for_platform
   elif ! validate_action_parameters; then reason=invalid_action_parameters
   elif ! sealed_mutation; then reason=unsealed_mutation_request
+  elif [ "$rq_action" != lane.probe.v1 ] && [ "$rq_enrollment" != "$(enrollment_digest)" ]; then reason=enrollment_mismatch
   elif ! request_fresh; then reason=stale_request
   elif [ "$(requests_in_last_hour)" -ge "$max_requests_per_hour" ]; then reason=rate_limited
   else reason=
@@ -1125,11 +1138,17 @@ action_apt_autoremove() {
   state=completed; reason=autoremove_completed
 }
 # --- request (owner side) -----------------------------------------------------
+invalid_request() {
+  # Only a refusal before publication proves that no receipt will follow.
+  rm -f "$ingress_dir/.$id.tmp"
+  [ -z "$expected_lane" ] || record 'lane-not-submitted|invalid_request'
+  die 64 "$1"
+}
 request_command() {
   local action='' package=- version=- source=- payload_sha=- plan_id=- plan_sha=- index=- wait_seconds=600
   local positional=0 id='' created expires request_file result_file deadline rc=0 state platform
   local request_digest timeout_state timeout_reason timeout_rc expected_lane='' expected_endpoint=''
-  if [ "$#" -eq 1 ] && [ "$1" = --check-binding ]; then record 'lane-binding|1'; return; fi
+  if [ "$#" -eq 1 ] && [ "$1" = --check-binding ]; then record 'lane-binding|2'; return; fi
   while [ "$#" -gt 0 ]; do
     case $1 in
       --expect-lane) expected_lane=${2:?missing lane identity}; shift 2 ;;
@@ -1187,10 +1206,10 @@ request_command() {
   render_request "$id" "$id_host" "$id_owner_uid" "$plan_id" "$plan_sha" "$index" "$action" "$package" \
     "$version" "$source" "$payload_sha" "$created" "$expires" >"$ingress_dir/.$id.tmp"
   chmod 600 "$ingress_dir/.$id.tmp"
-  parse_request "$ingress_dir/.$id.tmp" || { rm -f "$ingress_dir/.$id.tmp"; die 64 'request: arguments do not form a valid request'; }
-  action_known "$platform" "$action" || { rm -f "$ingress_dir/.$id.tmp"; die 64 "request: $action is not an action on $platform"; }
-  validate_action_parameters || { rm -f "$ingress_dir/.$id.tmp"; die 64 "request: invalid parameters for $action"; }
-  sealed_mutation || { rm -f "$ingress_dir/.$id.tmp"; die 64 "request: $action needs the sealed plan it came from (--plan-id plan-<16 hex> --plan-sha256 DIGEST --operation-index N); only lane.probe.v1 is ad hoc"; }
+  parse_request "$ingress_dir/.$id.tmp" || invalid_request 'request: arguments do not form a valid request'
+  action_known "$platform" "$action" || invalid_request "request: $action is not an action on $platform"
+  validate_action_parameters || invalid_request "request: invalid parameters for $action"
+  sealed_mutation || invalid_request "request: $action needs the sealed plan it came from (--plan-id plan-<16 hex> --plan-sha256 DIGEST --operation-index N); only lane.probe.v1 is ad hoc"
   request_file=$ingress_dir/$id.request
   mv -f "$ingress_dir/.$id.tmp" "$request_file"
   # Trigger, in the background. The grant permits exactly this; a refusal
@@ -1222,7 +1241,7 @@ request_command() {
       # so a root claim that lands in the same instant takes the file first
       # and this branch is not reached (root's own rename would then fail,
       # and it publishes nothing for a request it never read).
-      request_digest=$(head -n 15 "$ingress_dir/.$id.withdrawn" | sha256_stream) || request_digest=-
+      request_digest=$rq_sha
       rm -f "$ingress_dir/.$id.withdrawn"
       timeout_state=rejected; timeout_reason=lane_dispatch_unavailable; timeout_rc=75
     else
@@ -1336,6 +1355,7 @@ self_test() {
   [ "$(file_mode "$root/fixture$lane_state/ingress")" = 700 ] || self_fail 'ingress mode'
   grep -Fq "$(id -un) ALL=(root) NOPASSWD:NOSETENV: $lane_libexec/$lane_name dispatch" "$root/fixture$lane_sudoers" ||
     self_fail 'sudoers grant text'
+  fixture_root=$ROUNDHOUSE_LANE_FIXTURE_ROOT parse_identity "${installed%/*}/lane.identity" || self_fail 'fixture identity'
   check_enrollment_and_locks "$lane" "$root"
   # Every mutating request below carries the sealed plan it (notionally)
   # came from; only the probe is ad hoc.
@@ -1627,6 +1647,41 @@ check_enrollment_and_locks() (
   "$installed" dispatch >/dev/null
   grep -Fqx 'reason|metadata_refreshed' "$fixture_state/results/$id.result" && [ "$(cat "$root/apt.log")" = 'apt-get -q update' ] ||
     self_fail 'ordinary dispatch did not execute the preserved request exactly once'
+  : >"$root/apt.log"
+  # A different protected build on the same host and account must refuse
+  # queued work, including a writer paused just before the ingress rename.
+  local replacement=$lane.next paused legacy
+  cp "$lane" "$replacement"
+  printf '\n# fixture replacement\n' >>"$replacement"
+  id=request-$(random_hex 32)
+  paused=request-$(random_hex 32)
+  legacy=request-$(random_hex 32)
+  for operation in "$id" "$paused" "$legacy"; do
+    render_request "$operation" test-host "$(id -u)" plan-0123456789abcdef "$(sha256_text plan)" 3 apt.update-metadata.v1 - - - - \
+      "$(now)" "$(( $(now) + 600 ))" >"$fixture_state/ingress/.$operation.tmp"
+  done
+  mv "$fixture_state/ingress/.$id.tmp" "$fixture_state/ingress/$id.request"
+  sed -e '1s/|2$/|1/' -e '/^enrollment-sha256|/d' -e '$d' "$fixture_state/ingress/.$legacy.tmp" >"$root/legacy"
+  cat "$root/legacy" >"$fixture_state/ingress/$legacy.request"
+  printf 'request-sha256|%s\n' "$(sha256_file "$root/legacy")" >>"$fixture_state/ingress/$legacy.request"
+  "$replacement" enroll --host-id test-host --owner "$(id -un)" >/dev/null || self_fail 'helper upgrade'
+  mv "$fixture_state/ingress/.$paused.tmp" "$fixture_state/ingress/$paused.request"
+  "$installed" dispatch >/dev/null
+  for operation in "$id" "$paused" "$legacy"; do
+    grep -Fqx 'reason|enrollment_mismatch' "$fixture_state/results/$operation.result" ||
+      self_fail 'old mutation survived a helper upgrade'
+  done
+  # A queued request naming a future host cannot inherit that enrollment.
+  id=request-$(random_hex 32)
+  fixture_root=$ROUNDHOUSE_LANE_FIXTURE_ROOT parse_identity "${installed%/*}/lane.identity" || self_fail 'replacement identity'
+  render_request "$id" new-host "$(id -u)" plan-0123456789abcdef "$(sha256_text plan)" 3 apt.update-metadata.v1 - - - - \
+    "$(now)" "$(( $(now) + 600 ))" >"$fixture_state/ingress/$id.request"
+  "$replacement" enroll --host-id new-host --owner "$(id -un)" >/dev/null || self_fail 'host change'
+  "$installed" dispatch >/dev/null
+  grep -Fqx 'reason|enrollment_mismatch' "$fixture_state/results/$id.result" && [ ! -s "$root/apt.log" ] ||
+    self_fail 'pre-existing mutation ran after the authority changed'
+  "$installed" request apt.update-metadata.v1 --plan-id plan-0123456789abcdef --plan-sha256 "$(sha256_text plan)" \
+    --operation-index 3 >/dev/null && [ "$(cat "$root/apt.log")" = 'apt-get -q update' ] || self_fail 'new authority request'
   : >"$root/apt.log"
   # Even the reserved filename cannot turn an enrollment probe into apt.
   mkdir "$lock_dir"
