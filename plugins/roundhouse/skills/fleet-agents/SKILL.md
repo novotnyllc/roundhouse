@@ -613,6 +613,25 @@ force an abandoned reviewed ref. For a host that already carries a same-genesis
 store, a re-add reuses it only after exact identity checks and still requires
 the fetched enrollment ancestry before seeding.
 
+**Unconfirmed enrollment or incomplete rollback.** If the sponsor reports
+`enrollment pending` (exit 75), pause runs and publication on that instance.
+A lost reply can leave a grant on the remote. Keep the sponsor's
+`store.local/enrollment-pending` marker and any reported rollback files.
+Use the marker's `host` and `starting_operation` to compare the working copy,
+local `main` and `main@origin` with the verified remote history. A cached
+bookmark alone cannot establish whether the grant landed.
+
+- If the approved host and key were published, reconcile the sponsor with
+  that enrollment. For a durable host, finish the fetch and seed recovery
+  above without issuing a second grant.
+- If the grant never landed, restore only this attempt's changes to the
+  working copy and local history. Check the roster, host and join files
+  against the starting operation and preserve unrelated edits. A later
+  push must have no stranded grant to publish.
+- If the outcome or key is uncertain, leave the hold in place. Only after
+  reconciliation may the operator remove the reported sponsor marker and
+  resume runs. Retry enrollment only for a confirmed unpublished grant.
+
 `roundhouse fleet-join REMOTE` is a fallback for a newcomer with a cloned,
 initialized store. It checks genesis against `store_id` and writes a local
 `joins/<host>.yaml` request. The full pass can enroll a new member
