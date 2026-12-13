@@ -1130,10 +1130,65 @@ fleet_winget_user_context() (
   exit 75
 )
 
+# Parse only complete WinGet upgrade tables. Normalize the identity and
+# version columns so an exact query can confirm the same candidate even
+# when column widths differ. The summary includes the explicit-target table.
+fleet_winget_upgrade_rows() {
+  LC_ALL=C awk -v mode="$1" '
+    function invalid() { bad = 1; exit 1 }
+    function field(start, stop,    value) {
+      value = substr($0, start, stop - start)
+      if (value ~ /^ / || !sub(/ +$/, "", value) || value ~ /[^ -~]|\.\.\./) invalid()
+      return value
+    }
+    BEGIN { header = 1 }
+    { sub(/\r$/, ""); sub(/ +$/, "") }
+    !length { next }
+    /^(No installed package found matching input criteria|No applicable upgrade found)\.?$/ {
+      if (mode != "inventory" || !header || targeted || empty) invalid()
+      empty = 1; next
+    }
+    empty { invalid() }
+    header {
+      if ($0 !~ /^Name +Id +Version +Available +Source$/) invalid()
+      id = index($0, "Id"); ver = index($0, "Version")
+      avail = index($0, "Available"); src = index($0, "Source")
+      if (getline <= 0) invalid()
+      sub(/ *\r?$/, "")
+      if ($0 !~ /^---+( +-+ +-+ +-+ +-+)?$/ || length < src + 5) invalid()
+      header = 0; rows = 0; next
+    }
+    /^[0-9]+ upgrades? available\.$/ {
+      if (mode != "inventory" || summary || !rows || !$1) invalid()
+      summary = $1; next
+    }
+    summary && !targeted {
+      if ($0 != "The following packages have an upgrade available, but require explicit targeting for upgrade:") invalid()
+      targeted = header = 1; next
+    }
+    {
+      # Anchor at Source to allow non-ASCII display names.
+      if (!match($0, /[^ ]+$/)) invalid()
+      shift = RSTART - src
+      if (id + shift <= 1 || substr($0, id + shift - 1, 1) != " ") invalid()
+      name = field(id + shift, ver + shift)
+      installed = field(ver + shift, avail + shift)
+      candidate = field(avail + shift, src + shift)
+      source = substr($0, src + shift)
+      if (name !~ /^[A-Za-z0-9._+-]+$/ || source !~ /^[!-~]+$/ || source ~ /\.\.\./ ||
+          seen[tolower(name)]++) invalid()
+      print name "\t" installed "\t" candidate "\t" source
+      rows++; total++
+    }
+    END {
+      if (bad || (!empty && (header || !rows || total != (mode == "inventory" ? summary : 1)))) exit 1
+    }'
+}
+
 fleet_winget_change() (
   # install can implicitly upgrade. Only a proven absence may skip the
   # existing-package checks, and then forbid that implicit upgrade.
-  verb=$1 name=$2 version=${3:-}
+  verb=$1 name=$2 version=${3:-} candidates=${4:-}
   fleet_winget_user_context || exit 75
   set -- --id "$name" --exact --accept-source-agreements --disable-interactivity
   installed=$(bounded_query winget list "$@" 2>&1 </dev/null) || exit 75
@@ -1155,6 +1210,10 @@ fleet_winget_change() (
         match_id = sub(/ +$/, "", field) && field == id && substr($0, start + width, 1) ~ /[^ ]/
       }
       END { exit !(NR == 3 && separator && match_id) }' || exit 75
+    if [ "$verb" = upgrade ]; then
+      row=$(printf '%s\n' "$installed" | fleet_winget_upgrade_rows exact) || exit 75
+      case $candidates in *$'\n'"$row"$'\n'*) ;; *) exit 75 ;; esac
+    fi
     user=$(bounded_query winget list "$@" --scope user 2>&1 </dev/null) || exit 75
     [ "$user" = "$installed" ] || exit 75
     machine=$(bounded_query winget list "$@" --scope machine 2>&1 </dev/null) || exit 75

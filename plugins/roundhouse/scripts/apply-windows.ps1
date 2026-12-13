@@ -560,16 +560,16 @@ function Get-ChezmoiTargets([object]$Operation) {
 }
 
 function Assert-ChezmoiTargetsWithinHome([string[]]$Targets) {
-    $Home = [IO.Path]::GetFullPath([Environment]::GetFolderPath([Environment+SpecialFolder]::UserProfile))
-    $Prefix = $Home.TrimEnd([IO.Path]::DirectorySeparatorChar, [IO.Path]::AltDirectorySeparatorChar) +
+    $ProfileRoot = [IO.Path]::GetFullPath([Environment]::GetFolderPath([Environment+SpecialFolder]::UserProfile))
+    $Prefix = $ProfileRoot.TrimEnd([IO.Path]::DirectorySeparatorChar, [IO.Path]::AltDirectorySeparatorChar) +
         [IO.Path]::DirectorySeparatorChar
     foreach ($Target in $Targets) {
         $FullPath = [IO.Path]::GetFullPath($Target)
         if (-not $FullPath.StartsWith($Prefix, [StringComparison]::OrdinalIgnoreCase)) {
             throw "Chezmoi target escapes the current user profile"
         }
-        $Relative = [IO.Path]::GetRelativePath($Home, $FullPath)
-        $Current = $Home
+        $Relative = [IO.Path]::GetRelativePath($ProfileRoot, $FullPath)
+        $Current = $ProfileRoot
         foreach ($Segment in @($Relative -split "[\\/]")) {
             if ([string]::IsNullOrWhiteSpace($Segment) -or $Segment -eq ".") { continue }
             $Current = Join-Path $Current $Segment
@@ -2906,6 +2906,16 @@ if ($SelfTest) {
         $SavedPath = $env:PATH
         try {
             $env:PATH = $FakeBin + [IO.Path]::PathSeparator + $SavedPath
+            $ProfileRoot = [Environment]::GetFolderPath([Environment+SpecialFolder]::UserProfile)
+            $Targeted = [pscustomobject]@{ targets = @(Join-Path $ProfileRoot ([Guid]::NewGuid().ToString("N"))) }
+            Assert-ChezmoiTargetStatus $Targeted $true
+            Assert-NodeSelfTestThrows {
+                Assert-ChezmoiTargetStatus ([pscustomobject]@{ targets = @([IO.Path]::GetPathRoot($ProfileRoot)) }) $true
+            } "*escapes the current user profile*" "outside chezmoi target"
+            Assert-NodeSelfTestThrows {
+                function Get-Item { [pscustomobject]@{ Attributes = [IO.FileAttributes]::ReparsePoint } }
+                Assert-ChezmoiTargetStatus $Targeted $true
+            } "*traverses a reparse point*" "reparse chezmoi target"
             $DriftOperation = [pscustomobject]@{ type = "chezmoi-apply"; kind = "chezmoi_state"; id = "live" }
             $DriftAfter = @([pscustomobject]@{
                 kind = "chezmoi_state"; id = "live"; status = "present"; data = [pscustomobject]@{ drift_count = 1 }

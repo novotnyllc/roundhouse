@@ -5168,6 +5168,7 @@ fleet_run_full_pass() (
   # alert raised earlier clears on the first pass after the approval even
   # when no apt package remains to route.
   [ -z "$full_hold_dir" ] || fleet_alert_checked "$full_hold_dir/alert-ledger" privilege-lane '*'
+  full_winget_queried=false
   full_npm_queried=false
   full_npm_outdated='{}'
   # The per-package questions — held?, pinned?, how does it resolve? — asked
@@ -5219,7 +5220,22 @@ EOF
           printf '%s\n' "$full_name" >>"$full_pkg_tmp/brew"
           ;;
         winget)
-          if ! fleet_winget_change upgrade "$full_name"; then
+          # Discovery only. Recheck token, package, source and scope immediately
+          # before each change. A partial or unrecognized table holds the pass.
+          if [ "$full_winget_queried" = false ]; then
+            if bounded_query winget list --upgrade-available --accept-source-agreements \
+                --disable-interactivity >"$full_pkg_tmp/winget" 2>&1 </dev/null &&
+              full_winget_rows=$(fleet_winget_upgrade_rows inventory <"$full_pkg_tmp/winget"); then
+              full_winget_rows=$'\n'"$full_winget_rows"$'\n'
+              full_winget_queried=true
+            else
+              full_winget_queried=failed
+              printf '  hold  packages (winget) — upgrade inventory unavailable or unverified\n'
+            fi
+          fi
+          [ "$full_winget_queried" = true ] || continue
+          case $full_winget_rows in *$'\n'"$full_name"$'\t'*) ;; *) continue ;; esac
+          if ! fleet_winget_change upgrade "$full_name" "" "$full_winget_rows"; then
             printf '  hold  packages.%s — WinGet could not verify or perform a non-elevated user upgrade\n' "$full_package"
           fi
           ;;

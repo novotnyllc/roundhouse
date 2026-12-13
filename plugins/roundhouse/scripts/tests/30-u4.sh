@@ -623,6 +623,10 @@ EOF
         "$tmp/u4-schema3-base-$u4_schema3_number.json" >"$tmp/u4-schema3-$u4_schema3_number.json"
       validate_privileged_plan_file "$tmp/u4-schema3-$u4_schema3_number.json" ||
         fail "U4 did not retain a valid standalone schema-3 contract for $u4_schema3_action"
+      if [ "$u4_schema3_action" = winget.inventory-machine.v1 ]; then
+        cp "$tmp/u4-schema3-$u4_schema3_number.json" "$tmp/u4-windows-standalone.json"
+        chmod 600 "$tmp/u4-windows-standalone.json"
+      fi
       if [ "$u4_schema3_boundary" = windows ]; then
         u4_schema3_observed_token=$u4_schema3_policy_token
         [ "$u4_schema3_observed_token" != null ] || u4_schema3_observed_token=-
@@ -1033,22 +1037,53 @@ EOF
       u4_lookup_local=$(awk -F '"' 'NR == 1 { print $4 }' "$3")
       {
         printf '%s\n' 'windows-broker-public|1' 'state|completed' 'reason|post_state_verified'
-        printf 'request-id|%s\n' "$(jq -r '.operations[1].privilege.request.id' "$u4_windows_plan_path")"
-        printf 'plan-id|%s\n' "$u4_windows_plan_id"
+        printf 'request-id|%s\n' "$(jq -r '(.privilege // .operations[1].privilege).request.id' "$u4_windows_plan_path")"
+        printf 'plan-id|%s\n' "$(jq -r '.plan_id' "$u4_windows_plan_path")"
         printf '%s\n' 'action-id|winget.inventory-machine.v1' 'enrollment-epoch|1'
         printf 'protected-result-sha256|%s\n' "$(printf '8%.0s' {1..64})"
         printf '%s\n' 'end-public|'
       } >"$u4_lookup_local"
       cp "$3" "$u4_windows_fixture_root/u4-windows-expired-lookup.batch"
     }
-    lookup_privilege_result_command "$tmp/u4-windows-plan.json" 1 \
-      "$tmp/u4-windows-expired-lookup-outcome"
+    # Unrelated inventory edits and client renewal preserve the server binding.
+    jq '.machines["test-host"].expected_hostname="unrelated"' "$tmp/config.json" >"$tmp/u4-other-host.json"
+    chmod 600 "$tmp/u4-other-host.json"
+    ROUNDHOUSE_CONFIG="$tmp/u4-other-host.json" ROUNDHOUSE_IDENTITY="$tmp/identity-a-renewed.json" \
+      lookup_privilege_result_command "$tmp/u4-windows-plan.json" 1 "$tmp/u4-windows-expired-lookup-outcome"
     [ "$(cut -d '|' -f 1 "$tmp/u4-windows-expired-lookup-outcome")" = completed ] &&
       [ "$(wc -l <"$tmp/u4-windows-expired-lookup.batch" | tr -d ' ')" -eq 1 ] &&
       grep -Eq '^get "/results/request-[0-9a-f]{32}[.]result" "[^"]+"$' \
         "$tmp/u4-windows-expired-lookup.batch" &&
       ! grep -Eq '(^|[[:space:]])put([[:space:]]|$)' "$tmp/u4-windows-expired-lookup.batch" ||
       fail "U4 expired Windows result lookup did not remain a bounded result-only poll"
+    u4_windows_plan_path=$tmp/u4-windows-standalone.json
+    lookup_privilege_result_command "$u4_windows_plan_path" 0 "$tmp/u4-standalone-outcome"
+    [ "$(cut -d '|' -f 1 "$tmp/u4-standalone-outcome")" = completed ] ||
+      fail "U4 could not recover the standalone Windows result on the sealed route"
+
+    # Rotate the route and known-hosts together. The replacement authenticates
+    # against current inventory, but cannot attest either historical plan.
+    awk '{print "linux.example.invalid " $0}' "$tmp/route-host-key.pub" >"$tmp/u4-rotated-hosts"
+    awk '{print "windows.example.invalid " $0}' "$tmp/identity-b/node-key.pub" >>"$tmp/u4-rotated-hosts"
+    jq --arg hosts "$tmp/u4-rotated-hosts" '.known_hosts_path=$hosts' "$tmp/identity-a.json" \
+      >"$tmp/u4-rotated-identity.json"
+    jq --arg pin "$(jq -r '.node_key_fingerprint' "$tmp/identity-b.json")" \
+      '.machines["test-windows"].privilege_broker.automation_transport.pinned_host_key_fingerprint=$pin' \
+      "$tmp/config.json" >"$tmp/u4-rotated-config.json"
+    chmod 600 "$tmp/u4-rotated-hosts" "$tmp/u4-rotated-identity.json" "$tmp/u4-rotated-config.json"
+    export ROUNDHOUSE_CONFIG="$tmp/u4-rotated-config.json" ROUNDHOUSE_IDENTITY="$tmp/u4-rotated-identity.json"
+    validate_node_identity_file "$ROUNDHOUSE_IDENTITY" "$ROUNDHOUSE_CONFIG"
+    invoke_windows_sftp_batch() { : >"$u4_windows_fixture_root/u4-rotated-contacted"; return 1; }
+    for u4_lookup_index in 0 1; do
+      u4_lookup_plan=$tmp/u4-windows-plan.json
+      [ "$u4_lookup_index" != 0 ] || u4_lookup_plan=$tmp/u4-windows-standalone.json
+      u4_lookup_outcome=$tmp/u4-rotated-result-$u4_lookup_index
+      u4_lookup_rc=0
+      errexit_capture u4_lookup_rc lookup_privilege_result_command "$u4_lookup_plan" "$u4_lookup_index" "$u4_lookup_outcome"
+      [ "$u4_lookup_rc" -eq 70 ] && [ ! -e "$tmp/u4-rotated-contacted" ] &&
+        [ "$(cat "$u4_lookup_outcome")" = 'stale|windows_result_route_mismatch|-|-|-' ] ||
+        fail "U4 Windows result lookup trusted a replacement server at index $u4_lookup_index"
+    done
   )
 
   (

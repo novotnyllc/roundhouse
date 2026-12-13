@@ -537,6 +537,13 @@ winget_row() {
 winget_state_version=
 [ -z "${WINGET_STATE_FILE:-}" ] || [ ! -s "$WINGET_STATE_FILE" ] ||
   winget_state_version=$(cat "$WINGET_STATE_FILE")
+if [ "${1:-}" = list ] && [ -n "${WINGET_QUERY_LOG:-}" ]; then
+  printf '%s\n' "$*" >>"$WINGET_QUERY_LOG"
+fi
+if [ "$*" = 'list --upgrade-available --accept-source-agreements --disable-interactivity' ]; then
+  [ "${WINGET_MODE:-valid}" != failed ] || exit 1
+  set -- upgrade
+fi
 if [ "${1:-}" = list ] && [ "${2:-}" = --id ]; then
   [ "$3 $4" = 'Example.Package --exact' ] || exit 64
   case " $* " in

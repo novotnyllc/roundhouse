@@ -13,6 +13,7 @@
   cat >"$tmp/win-schedule/pwsh.exe" <<'SH'
 #!/usr/bin/env bash
 case "$*" in *WindowsIdentity*IsInRole*Administrator*) ;; *) exit 64 ;; esac
+[ -z "${WIN_TOKEN_LOG:-}" ] || printf 'check\n' >>"$WIN_TOKEN_LOG"
 case ${WIN_TOKEN:-user} in
   user) printf 'unelevated\r\n' ;;
   elevated) exit 1 ;;
@@ -30,8 +31,9 @@ SH
   fleet_doctor_command() { :; }
   win_full() {
     fleet_run_full_pass "$tmp/win-schedule" test-windows \
-      '{"packages":{"example":"enabled"},"package_managers":["winget"]}' \
-      '{"packages":{"example":{"winget":"Example.Package"}}}' "$tmp" "" >"$tmp/win-schedule/output"
+      '{"packages":{"alpha":"enabled","example":"enabled","zulu":"enabled"},"package_managers":["winget"]}' \
+      '{"packages":{"alpha":{"winget":"Current.One"},"example":{"winget":"Example.Package"},"zulu":{"winget":"Current.Two"}}}' \
+      "$tmp" "" >"$tmp/win-schedule/output"
   }
   for failure in WINGET_SCOPE=machine WINGET_SCOPE=both WINGET_SCOPE=unknown WINGET_SCOPE=failed \
     WIN_TOKEN=elevated WIN_TOKEN=unknown; do
@@ -42,13 +44,36 @@ SH
       assert_contains "$(cat "$tmp/win-schedule/output")" "hold  packages.example"
     )
   done
+  export WINGET_QUERY_LOG="$tmp/win-schedule/queries" WIN_TOKEN_LOG="$tmp/win-schedule/tokens"
+  for mode in failed invalid native-source-warning native-count-mismatch native-case-duplicate none; do
+    : >"$WINGET_QUERY_LOG"
+    WINGET_MODE=$mode win_full
+    if [ "$mode" = none ]; then
+      ! grep -q 'hold  packages' "$tmp/win-schedule/output" || fail "empty WinGet inventory held current packages"
+    else
+      assert_contains "$(cat "$tmp/win-schedule/output")" "hold  packages (winget)"
+    fi
+    [ "$(wc -l <"$WINGET_QUERY_LOG")" -eq 1 ] && [ ! -s "$WIN_TOKEN_LOG" ] ||
+      fail "scheduled WinGet probed individual packages after $mode inventory"
+  done
+  for mode in native-source-mismatch native-installed-mismatch; do
+    WINGET_MODE=$mode win_full
+    assert_contains "$(cat "$tmp/win-schedule/output")" "hold  packages.example"
+  done
   [ ! -s "$WINGET_CHANGE_LOG" ] || fail "scheduled WinGet mutated without scope or token proof"
   WINGET_SCOPE=absent fleet_install_package winget Example.Package false 2.0.0 ||
     fail "fresh scoped WinGet install was held"
-  win_full
+  : >"$WINGET_QUERY_LOG"
+  : >"$WIN_TOKEN_LOG"
+  WINGET_MODE=native win_full
+  [ "$(wc -l <"$WIN_TOKEN_LOG")" -eq 1 ] &&
+    [ "$(wc -l <"$WINGET_QUERY_LOG")" -eq 4 ] &&
+    [ "$(grep -c '^list --upgrade-available ' "$WINGET_QUERY_LOG")" -eq 1 ] &&
+    [ "$(grep -c '^list --id Example.Package --exact ' "$WINGET_QUERY_LOG")" -eq 3 ] ||
+    fail "scheduled WinGet did not restrict preflight to the one upgrade candidate"
   [ "$(wc -l <"$WINGET_CHANGE_LOG")" -eq 2 ] &&
     grep -q '^install --id Example.Package --exact .*--no-upgrade --version 2.0.0 --scope user ' "$WINGET_CHANGE_LOG" &&
-    grep -q '^upgrade --id Example.Package --exact .*--scope user ' "$WINGET_CHANGE_LOG" ||
+    grep -Fqx 'upgrade --id Example.Package --exact --accept-source-agreements --disable-interactivity --scope user --silent --accept-package-agreements' "$WINGET_CHANGE_LOG" ||
     fail "scheduled WinGet lost its exact scope, pin or fresh-install guard"
 )
 

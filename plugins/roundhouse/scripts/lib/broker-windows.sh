@@ -807,10 +807,23 @@ windows_sftp_poll_result() (
   epoch=$(jq -r --argjson index "$index" '.operations[$index].privilege.enrollment.epoch' "$plan")
   expires_at=$(jq -r --argjson index "$index" \
     '.operations[$index].privilege.request.expires_at | fromdateiso8601' "$plan")
-  route=$(jq -ce --arg target "$target" '.machines[$target].privilege_broker.automation_transport |
-    select(.mode == "windows-sftp")' "$config") || exit 64
-  tmp=$(mktemp -d "${TMPDIR:-/tmp}/roundhouse-windows-poll.XXXXXX")
+  tmp=$(mktemp -d "${TMPDIR:-/tmp}/roundhouse-windows-poll.XXXXXX") || exit 70
   trap 'rm -rf "$tmp"' EXIT HUP INT TERM
+  # A fresh client certificate can recover an old request. Its public result
+  # must still come from the sealed server and request account. Standalone
+  # lookup projects a dash for the SID, which schema 3 did not seal.
+  route=$(jq -ce --arg target "$target" --argjson index "$index" --slurpfile plan "$plan" '
+    $plan[0].operations[$index].privilege as $p |
+    .machines[$target].privilege_broker.automation_transport |
+    select($target == $plan[0].target and .mode == "windows-sftp" and
+      .pinned_host_key_fingerprint == $p.enrollment.pinned_host_key_fingerprint and
+      .request_user == $p.request.principal and
+      ($p.request.request_sid == "-" or .request_sid == $p.request.request_sid))
+  ' "$config") || {
+    printf 'stale|windows_result_route_mismatch|-|-|-\n' >"$tmp/outcome"
+    safe_output "$tmp/outcome" "$destination"
+    exit 70
+  }
   printf 'get "/results/%s.result" "%s"\n' "$request_id" "$tmp/result" >"$tmp/poll.batch"
   misses=0
   while [ "$misses" -lt 5 ]; do
