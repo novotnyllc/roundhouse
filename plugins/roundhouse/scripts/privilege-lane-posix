@@ -1104,9 +1104,12 @@ action_apt_autoremove() {
 request_command() {
   local action='' package=- version=- source=- payload_sha=- plan_id=- plan_sha=- index=- wait_seconds=600
   local positional=0 id='' created expires request_file result_file deadline rc=0 state platform
-  local request_digest timeout_state timeout_reason timeout_rc
+  local request_digest timeout_state timeout_reason timeout_rc expected_lane='' expected_endpoint=''
+  if [ "$#" -eq 1 ] && [ "$1" = --check-binding ]; then record 'lane-binding|1'; return; fi
   while [ "$#" -gt 0 ]; do
     case $1 in
+      --expect-lane) expected_lane=${2:?missing lane identity}; shift 2 ;;
+      --expect-endpoint) expected_endpoint=${2?missing endpoint}; shift 2 ;;
       --request-id) id=${2-}; shift 2 ;;
       --plan-id) plan_id=${2-}; shift 2 ;;
       --plan-sha256) plan_sha=${2-}; shift 2 ;;
@@ -1126,6 +1129,16 @@ request_command() {
   platform=$(platform_boundary)
   lane_state
   state=$st_state
+  # Check the actual session before writing to ingress. A scheduled host
+  # without an inventory has only the enrolled identity to compare.
+  if [ -n "$expected_lane" ] || [ -n "$expected_endpoint" ]; then
+    if [ "$state" != ready ] || [ "$expected_lane" != "$id_host|$id_owner_uid|$id_platform|$id_sha256" ] ||
+      [ "$(id -un)" != "$id_owner_name" ] ||
+      { [ -n "$expected_endpoint" ] && [ "$expected_endpoint" != "$(hostname)|$id_owner_name" ]; }; then
+      record 'lane-not-submitted|identity_mismatch'
+      return 75
+    fi
+  fi
   [ "$state" = ready ] || {
     record 'lane-result|1' "request-id|-" "host-id|${id_host:--}" 'plan-id|-' 'plan-sha256|-' 'operation-index|-' \
       "action-id|$action" "package|$package" "version|$version" 'state|rejected' "reason|lane_$state" \
@@ -1203,6 +1216,8 @@ request_command() {
   fi
   parse_result "$result_file" || die 74 'request: the published result is malformed'
   [ "$rs_request_id" = "$id" ] || die 74 'request: the published result answers a different request'
+  [ "$(field "$result_file" 19 request-sha256)" = "$rq_sha" ] ||
+    die 74 'request: the published result answers different request bytes'
   cat "$result_file"
   case $rs_state in
     completed) return 0 ;;

@@ -220,19 +220,35 @@ lane_env "$cli" lookup-privilege-result "$lane_tmp/plan.json" 1 "$lane_tmp/looku
   fail 'lookup-privilege-result failed for a completed lane operation'
 grep -Fqx 'reason|package_upgraded' "$lane_tmp/lookup.result" || fail "lookup result: $(cat "$lane_tmp/lookup.result")"
 [ ! -s "$lane_tmp/apt.log" ] || fail 'lookup-privilege-result executed something'
-# An expired plan still answers a lookup (the host keeps results for seven
-# days) but never a submission.
-jq -S '.expires_at = "2000-01-01T00:00:00Z" | del(.plan_id, .plan_digest)' "$lane_tmp/plan.json" >"$lane_tmp/expired-unsealed.json"
-lane_expired_digest=$(jq -cS . "$lane_tmp/expired-unsealed.json" | shasum -a 256 | awk '{print $1}')
-jq -S --arg id "plan-${lane_expired_digest:0:16}" --arg d "$lane_expired_digest" \
-  '. + {plan_id:$id, plan_digest:{algorithm:"sha256", value:$d}}' "$lane_tmp/expired-unsealed.json" >"$lane_tmp/expired-plan.json"
-chmod 600 "$lane_tmp/expired-plan.json"
-lane_env "$cli" lookup-privilege-result "$lane_tmp/expired-plan.json" 1 "$lane_tmp/expired-lookup.result" >/dev/null 2>"$lane_tmp/expired-lookup.err" ||
-  fail "lookup refused an expired plan: $(cat "$lane_tmp/expired-lookup.err")"
-grep -Fqx 'reason|package_upgraded' "$lane_tmp/expired-lookup.result" || fail 'lookup through an expired plan returned the wrong result'
+# Expiry blocks submission but lookup must still accept the original plan.
+# Advance the controller clock without changing the digest of the request.
+mkdir "$lane_tmp/later"
+cat >"$lane_tmp/later/date" <<'SH'
+#!/bin/sh
+if [ "$*" = "-u +%s" ]; then printf '4102444800\n'; else PATH=/usr/bin:/bin exec date "$@"; fi
+SH
+chmod +x "$lane_tmp/later/date"
+PATH="$lane_tmp/later:$PATH" lane_env "$cli" lookup-privilege-result "$lane_tmp/plan.json" 1 "$lane_tmp/expired-lookup.result" >/dev/null ||
+  fail 'lookup refused an expired plan'
+cmp "$lane_tmp/lookup.result" "$lane_tmp/expired-lookup.result" || fail 'lookup after expiry changed the receipt'
 lane_rc=0
-lane_env "$cli" submit-privilege-plan "$lane_tmp/expired-plan.json" "plan-${lane_expired_digest:0:16}" "$lane_tmp/expired-apply.jsonl" >/dev/null 2>"$lane_tmp/expired-apply.err" || lane_rc=$?
+PATH="$lane_tmp/later:$PATH" lane_env "$cli" submit-privilege-plan "$lane_tmp/plan.json" "$lane_plan_id" "$lane_tmp/expired-apply.jsonl" >/dev/null 2>"$lane_tmp/expired-apply.err" || lane_rc=$?
 [ "$lane_rc" -eq 65 ] && grep -q 'expired' "$lane_tmp/expired-apply.err" || fail "an expired plan was submitted (rc $lane_rc)"
+# A different, internally consistent plan using the same request id must
+# not inherit the original receipt, nor overwrite an existing output.
+jq -S '.expires_at = "2000-01-01T00:00:00Z" | del(.plan_id, .plan_digest)' "$lane_tmp/plan.json" >"$lane_tmp/other-unsealed.json"
+lane_other_digest=$(jq -cS . "$lane_tmp/other-unsealed.json" | shasum -a 256 | awk '{print $1}')
+jq -S --arg id "plan-${lane_other_digest:0:16}" --arg d "$lane_other_digest" \
+  '. + {plan_id:$id, plan_digest:{algorithm:"sha256", value:$d}}' "$lane_tmp/other-unsealed.json" >"$lane_tmp/other-plan.json"
+chmod 600 "$lane_tmp/other-plan.json"
+printf 'prior output\n' >"$lane_tmp/prior.result"
+lane_rc=0
+lane_env "$cli" lookup-privilege-result "$lane_tmp/other-plan.json" 1 "$lane_tmp/prior.result" >/dev/null 2>&1 || lane_rc=$?
+[ "$lane_rc" -eq 71 ] && grep -Fxq 'prior output' "$lane_tmp/prior.result" || fail 'unrelated lookup succeeded or clobbered output'
+ln -s "$lane_tmp/prior.result" "$lane_tmp/lookup-link"
+lane_env "$cli" lookup-privilege-result "$lane_tmp/plan.json" 1 "$lane_tmp/lookup-link" >/dev/null 2>&1 &&
+  fail 'lookup accepted a symlink output'
+grep -Fxq 'prior output' "$lane_tmp/prior.result" || fail 'lookup followed an output symlink'
 # The plan's request ids were consumed: a second submission is a replay and
 # never executes again.
 lane_rc=0
@@ -304,8 +320,7 @@ lane_rc=0
   lane_last_result=$(ls -t "$lane_tmp/fixture/var/lib/roundhouse-lane/results"/*.result | head -n 1)
   grep -Eq '^plan-id\|plan-[0-9a-f]{16}$' "$lane_last_result" || fail "host-local install did not ride a sealed plan: $(grep '^plan-id' "$lane_last_result")"
   grep -Eq '^plan-sha256\|[0-9a-f]{64}$' "$lane_last_result" || fail 'host-local install carried no plan digest'
-  # A host that runs scheduled passes may carry no controller config.json:
-  # the host-local path does not consult it.
+  # A host that runs scheduled passes may carry no controller config.json.
   : >"$lane_tmp/apt.log"
   ROUNDHOUSE_CONFIG="$lane_tmp/absent-config.json" lane_env fleet_install_package apt curl false 8.2.0-1 ||
     fail 'the host-local lane path required a controller config.json'
@@ -400,6 +415,122 @@ chmod 600 "$lane_tmp/config-legacy.json"
 lane_rc=0
 ROUNDHOUSE_CONFIG="$lane_tmp/config-legacy.json" "$cli" privilege-enroll test-apt >/dev/null 2>&1 </dev/null || lane_rc=$?
 [ "$lane_rc" -eq 69 ] || fail "privilege-enroll with a legacy route exited $lane_rc, expected 69"
+
+# The scheduled host has a real, local inventory, and the resolver can
+# read apt from it. Neither cadence can use the lane after an opt-out.
+(
+  ROUNDHOUSE_LIB_ONLY=1 . "$cli"
+  fleet_host_name() { printf 'test-apt\n'; }
+  : >"$lane_tmp/apt.log"
+  for lane_policy in disabled legacy bad; do
+    export ROUNDHOUSE_CONFIG="$lane_tmp/config-$lane_policy.json"
+    lane_managers=$(fleet_run_package_managers '{}' test-apt)
+    [ "$lane_managers" = apt ] || fail 'scheduled fixture did not read the local manager list'
+    lane_rc=0
+    lane_env fleet_run_apply_item "$tmp/store" test-apt '{}' packages.curl '"enabled"' "$lane_managers" enabled || lane_rc=$?
+    [ "$lane_rc" -eq 75 ] || fail "fast pass ignored $lane_policy (rc $lane_rc)"
+    lane_env lane_fleet_run_apt "$tmp/store" test-apt curl curl "" >"$lane_tmp/policy-hold" ||
+      fail "full pass failed for $lane_policy"
+    grep -q 'local privilege lane unavailable' "$lane_tmp/policy-hold" || fail "full pass ignored $lane_policy"
+    [ ! -s "$lane_tmp/apt.log" ] || fail "scheduled apt ran for $lane_policy"
+  done
+) || exit 1
+
+# A second session can reach a different, already trusted machine. Its
+# helper must check the expected identity before writing to its own queue.
+(
+  ROUNDHOUSE_LIB_ONLY=1 . "$cli"
+  export ROUNDHOUSE_LANE_FIXTURE_BIN="$lane_tmp/bin" ROUNDHOUSE_LANE_FIXTURE_PLATFORM=linux
+  ROUNDHOUSE_LANE_FIXTURE_ROOT="$lane_tmp/other" "$script_dir/privilege-lane-posix" enroll --host-id other-apt --owner "$(id -un)" >/dev/null ||
+    fail 'second lane fixture enrollment failed'
+  : >"$lane_tmp/apt.log"
+  lane_remote_sh() {
+    case $2 in
+      *' request '*) ROUNDHOUSE_LANE_FIXTURE_ROOT="$lane_tmp/other" sh -c "$2" ;;
+      *) sh -c "$2" ;;
+    esac
+  }
+  jq '.operations |= .[:1]' "$lane_tmp/draft.json" >"$lane_tmp/single-draft.json"
+  lane_env seal_lane_plan "$lane_tmp/single-draft.json" "$lane_tmp/readiness.jsonl" "$lane_tmp/single.json" || fail 'single plan not sealed'
+  single_id=$(jq -r .plan_id "$lane_tmp/single.json")
+  lane_rc=0
+  lane_env apply_lane_plan "$lane_tmp/single.json" "$single_id" "$lane_tmp/wrong-target.jsonl" || lane_rc=$?
+  [ "$lane_rc" -eq 75 ] && jq -e '.data.reason == "identity_mismatch"' "$lane_tmp/wrong-target.jsonl" >/dev/null &&
+    [ ! -s "$lane_tmp/apt.log" ] || fail "changed target reached apt or was not refused (rc $lane_rc)"
+  # Even a matching enrollment id, uid and helper build do not establish
+  # the configured hostname and login. Exercise the actual SSH stub.
+  jq '.machines["test-apt"] += {transport:"ssh",ssh_alias:"fake-host"}' "$lane_tmp/config-wrong-host.json" >"$lane_tmp/wrong-endpoint.json"
+  chmod 600 "$lane_tmp/wrong-endpoint.json"
+  lane_rc=0
+  ROUNDHOUSE_CONFIG="$lane_tmp/wrong-endpoint.json" lane_env "$cli" submit-privilege-plan "$lane_tmp/single.json" "$single_id" \
+    "$lane_tmp/wrong-endpoint.jsonl" >/dev/null 2>"$lane_tmp/wrong-endpoint.err" || lane_rc=$?
+  [ "$lane_rc" -eq 75 ] && jq -e '.data.reason == "identity_mismatch"' "$lane_tmp/wrong-endpoint.jsonl" >/dev/null &&
+    [ ! -s "$lane_tmp/apt.log" ] || fail "wrong SSH endpoint was not refused (rc $lane_rc): $(cat "$lane_tmp/wrong-endpoint.err")"
+  # The SSH enrollment script itself must refuse the wrong machine even
+  # after the preliminary identity check passed. No real sudo on PATH.
+  mkdir "$lane_tmp/guard"
+  printf '#!/bin/sh\nprintf "other-host\\n"\n' >"$lane_tmp/guard/hostname"
+  printf '#!/bin/sh\nprintf "fixture-user\\n"\n' >"$lane_tmp/guard/id"
+  chmod +x "$lane_tmp/guard/hostname" "$lane_tmp/guard/id"
+  lane_program=$(lane_enroll_ssh_program test-apt expected-host fixture-user)
+  lane_rc=0
+  PATH="$lane_tmp/guard" /bin/sh -c "$lane_program" >"$lane_tmp/guard-output" || lane_rc=$?
+  [ "$lane_rc" -eq 65 ] && grep -Fqx 'reason|identity_mismatch' "$lane_tmp/guard-output" ||
+    fail 'enrollment did not recheck the actual session identity'
+  lane_program=$(lane_enroll_ssh_program test-apt other-host different-user)
+  lane_rc=0
+  PATH="$lane_tmp/guard" /bin/sh -c "$lane_program" >"$lane_tmp/guard-output" || lane_rc=$?
+  [ "$lane_rc" -eq 65 ] && grep -Fqx 'reason|identity_mismatch' "$lane_tmp/guard-output" ||
+    fail 'enrollment did not recheck the actual login'
+  # A complete status record without a successful exit cannot authorize
+  # a new request, even if the same helper reported ready at sealing.
+  lane_remote_sh() {
+    case $2 in
+      *' status') sh -c "$2" || return 70 ;;
+      *) : >"$lane_tmp/unexpected-request" ;;
+    esac
+    return 255
+  }
+  lane_rc=0
+  lane_env apply_lane_plan "$lane_tmp/single.json" "$single_id" "$lane_tmp/preflight.jsonl" >/dev/null 2>&1 || lane_rc=$?
+  [ "$lane_rc" -eq 65 ] && [ ! -e "$lane_tmp/unexpected-request" ] || fail 'disconnected preflight allowed submission'
+  # Drop only the reply, after the real fixture helper has completed.
+  lane_remote_sh() {
+    case $2 in
+      *' request '*) sh -c "$2" >"$lane_tmp/dropped" || return 70; return 255 ;;
+      *' result '*) [ ! -f "$lane_tmp/block-lookup" ] || return 255; sh -c "$2" ;;
+      *) sh -c "$2" ;;
+    esac
+  }
+  lane_rc=0
+  lane_env apply_lane_plan "$lane_tmp/single.json" "$single_id" "$lane_tmp/lost.jsonl" || lane_rc=$?
+  [ "$lane_rc" -eq 71 ] && jq -e --slurpfile p "$lane_tmp/single.json" '
+    .data.operation_status == "partial" and .data.request_id == $p[0].operations[0].request_id
+    and .data.reason == "lane_outcome_unknown_use_result_lookup"' "$lane_tmp/lost.jsonl" >/dev/null ||
+    fail "missing receipt did not preserve uncertainty and request id (rc $lane_rc)"
+  lane_env lookup_lane_result "$lane_tmp/single.json" 0 "$lane_tmp/recovered" &&
+    cmp "$lane_tmp/dropped" "$lane_tmp/recovered" || fail 'failed to recover the completed request'
+  sed 's/^reason|metadata_refreshed$/reason|changed/' "$lane_tmp/recovered" >"$lane_tmp/bad-receipt"
+  lane_result_valid "$lane_tmp/single.json" 0 "$lane_tmp/bad-receipt" 0 && fail 'bad result digest accepted'
+  lane_result_valid "$lane_tmp/single.json" 0 "$lane_tmp/recovered" 255 && fail 'lost exit status accepted as completion'
+  # A valid checksum for another host is still the wrong receipt.
+  sed -e 's/^host-id|test-apt$/host-id|other-apt/' -e '$d' "$lane_tmp/recovered" >"$lane_tmp/bad-receipt"
+  lane_digest=$(sha256_file "$lane_tmp/bad-receipt")
+  printf 'result-sha256|%s\n' "$lane_digest" >>"$lane_tmp/bad-receipt"
+  lane_result_valid "$lane_tmp/single.json" 0 "$lane_tmp/bad-receipt" 0 && fail 'receipt for another host accepted'
+  # A scheduled retry must recover its sealed request, even across a pass
+  # with no reachable result, before allowing a fresh submission.
+  fleet_host_name() { printf 'test-apt\n'; }
+  export ROUNDHOUSE_FLEET_STORE="$lane_tmp/retry/store"
+  : >"$lane_tmp/apt.log"
+  lane_env fleet_install_package apt curl false 8.2.0-1 2>"$lane_tmp/lost.err" && fail 'lost reply became success'
+  : >"$lane_tmp/block-lookup"
+  lane_env fleet_install_package apt curl false 8.2.0-1 2>/dev/null && fail 'missing receipt became success'
+  rm -f "$lane_tmp/block-lookup"
+  lane_env fleet_install_package apt curl false 8.2.0-1 || fail 'scheduled retry did not recover the existing receipt'
+  [ "$(wc -l <"$lane_tmp/apt.log")" -eq 1 ] && [ ! -e "$(fleet_run_state_dir)/lane-pending.json" ] ||
+    fail 'scheduled retry repeated a completed request or left a pending plan'
+) || exit 1
 
 # --- an externally scheduled host with no expected_hostname, lane off ---
 # A box whose OS hostname changes per instance carries no expected_hostname

@@ -30,7 +30,7 @@ lane_platform_note() {
 }
 
 # lane_host_local=true makes every lane function treat TARGET as this host's
-# own helper, without consulting config.json: the scheduled run on a host
+# own helper after checking local policy: the scheduled run on a host
 # seals and applies against itself. It is set in exactly one place,
 # lane_host_apply, and only inside that function's subshell — that scoping
 # is what keeps it from leaking into any other command. Never export it.
@@ -48,6 +48,16 @@ lane_route() {
     elif ($m.platform | IN("linux","wsl")) then "local"
     else "unsupported" end' "$(config_path)"
 }
+
+# A host may run without a controller inventory. A present inventory still
+# owns the opt-out, even when the scheduler got its managers from the store.
+lane_scheduled_route() (
+  lane_host_local=false
+  config=$(config_path)
+  if [ ! -e "$config" ] && [ ! -L "$config" ]; then printf 'local\n'; exit; fi
+  (check_mutation_config) >/dev/null 2>&1 || { printf 'invalid_config\n'; exit; }
+  lane_route "$1"
+)
 
 # lane_transport TARGET -> "local" | "ssh ALIAS" | "unavailable REASON".
 lane_transport() {
@@ -150,6 +160,10 @@ lane_status_command() (
       lane_status_raw "$target" "$raw" || rc=$?
       state=$(lane_field "$raw" state)
       detail=$(lane_field "$raw" detail)
+      if [ "$state" = ready ] && [ "$rc" -ne 0 ]; then
+        state=unreachable
+        detail="lane status probe exited $rc"
+      fi
       # The host's own report wins when config has no platform for it.
       [ "$platform" != - ] || platform=$(lane_field "$raw" platform)
       # An alias that resolves to a host enrolled under another name would
@@ -222,7 +236,7 @@ lane_readiness_snapshot() (
 privilege_enroll_command() (
   target=$1
   require_jq
-  validate_config_file
+  check_mutation_config || exit $?
   route=$(lane_route "$target")
   case $route in
     local) ;;
@@ -251,7 +265,7 @@ privilege_enroll_command() (
         sh -c "$ROUNDHOUSE_LANE_ENROLL_COMMAND" "lane-enroll" "$target" >"$tmp/out" 2>"$tmp/err" || rc=$?
       elif [ -t 0 ] && [ -t 1 ]; then
         /usr/bin/sudo -p "Roundhouse one-time approval for $target (your sudo password): " \
-          "$script_dir/privilege-lane-posix" enroll --host-id "$target" --owner "$(id -un)" \
+          "$script_dir/privilege-lane-posix" enroll --host-id "$target" --owner "$lane_eic_expected_user" \
           >"$tmp/out" 2>"$tmp/err" || rc=$?
       else
         lane_report_pending "$target" needs_one_time_approval \
@@ -273,9 +287,9 @@ privilege_enroll_command() (
         # is ssh's stdout — so the output is copied to stderr for the owner
         # and kept for the record; lane_report_enrollment cuts the record
         # out from its header line. $target matches ^[A-Za-z0-9._-]+$.
-        lane_enroll_program="lane_helper=\$(roundhouse privilege-lane-path) || exit 69; sudo -p \"Roundhouse one-time approval for $target (your sudo password): \" \"\$lane_helper\" enroll --host-id $target --owner \"\$(id -un)\""
+        lane_enroll_program=$(lane_enroll_ssh_program "$target" "$lane_eic_expected_host" "$lane_eic_expected_user")
         ssh -t -o BatchMode=no -o RequestTTY=yes -o RemoteCommand=none -o ConnectTimeout=10 "$alias" \
-          "if [ -z \"\${SHELL:-}\" ] || [ ! -x \"\$SHELL\" ]; then printf 'roundhouse: configured login shell is unavailable\\n' >&2; exit 69; fi; exec \"\$SHELL\" -lc '$lane_enroll_program'" \
+          "if [ -z \"\${SHELL:-}\" ] || [ ! -x \"\$SHELL\" ]; then printf 'roundhouse: configured login shell is unavailable\\n' >&2; exit 69; fi; exec \"\$SHELL\" -lc $(lane_quote "$lane_enroll_program")" \
           2>"$tmp/err" | tee "$tmp/out" >&2 && rc=${PIPESTATUS[0]} || rc=${PIPESTATUS[0]}
       else
         lane_report_pending "$target" needs_one_time_approval \
@@ -286,6 +300,18 @@ privilege_enroll_command() (
       ;;
   esac
 )
+lane_enroll_ssh_program() {
+  # Repeat the check inside the session that would actually prompt for sudo.
+  cat <<EOF
+if ! lane_host=\$(hostname) || ! lane_user=\$(id -un) ||
+   [ "\$lane_host" != $(lane_quote "$2") ] || [ "\$lane_user" != $(lane_quote "$3") ]; then
+  printf '%s\n' 'lane-enrollment|1' 'state|failed' 'reason|identity_mismatch' 'end-enrollment|'
+  exit 65
+fi
+lane_helper=\$(roundhouse privilege-lane-path) || exit 69
+sudo -p $(lane_quote "Roundhouse one-time approval for $1 (your sudo password): ") "\$lane_helper" enroll --host-id $(lane_quote "$1") --owner $(lane_quote "$3")
+EOF
+}
 lane_enroll_identity_check() {
   # lane_enroll_identity_check TARGET TRANSPORT: the host at the other end
   # of the transport must answer as the configured expected_hostname and
@@ -301,13 +327,13 @@ lane_enroll_identity_check() {
     lane_eic_reason=identity_unverifiable
     lane_eic_detail="config.json has no expected_hostname/expected_user for $1; set both before enrolling"
   else
-    lane_eic_answer=$(lane_remote_sh "$2" 'printf "%s\n%s\n" "$(hostname)" "$(id -un)"' </dev/null 2>/dev/null | tr -d '\r') || lane_eic_answer=
+    lane_eic_answer=$(lane_remote_sh "$2" 'hostname && id -un' </dev/null 2>/dev/null) || lane_eic_answer=
     lane_eic_host=$(sed -n 1p <<<"$lane_eic_answer")
     lane_eic_user=$(sed -n 2p <<<"$lane_eic_answer")
     if [ -z "$lane_eic_host" ] || [ -z "$lane_eic_user" ]; then
       lane_eic_reason=identity_unverifiable
       lane_eic_detail="$2 did not answer the identity probe"
-    elif [ "$lane_eic_host" != "$lane_eic_expected_host" ] || [ "$lane_eic_user" != "$lane_eic_expected_user" ]; then
+    elif [ "$lane_eic_answer" != "$(printf '%s\n%s' "$lane_eic_expected_host" "$lane_eic_expected_user")" ]; then
       lane_eic_reason=identity_mismatch
       lane_eic_detail="$2 answers as $lane_eic_user@$lane_eic_host; config expects $lane_eic_expected_user@$lane_eic_expected_host"
     fi
@@ -338,6 +364,13 @@ lane_report_enrollment() {
   if lane_record_valid "$2" lane-enrollment; then
     state=$(lane_field "$2" state)
     reason=$(lane_field "$2" reason)
+    if [ "$state" = enrolled ]; then
+      if [ "$(lane_field "$2" host-id)" != "$1" ] || [ "$(lane_field "$2" owner-name)" != "$lane_eic_expected_user" ]; then
+        state=failed; reason=identity_mismatch
+      elif [ "$4" -ne 0 ]; then
+        state=failed; reason=enrollment_outcome_unknown
+      fi
+    fi
   else
     state=failed
     reason=$(tr '\n' ' ' <"$3" | cut -c1-300)
@@ -352,67 +385,92 @@ lane_report_enrollment() {
      credential_handling:"never_requests_or_relays_a_password_or_administrator_credential"}'
   case $state in
     enrolled) return 0 ;;
+    failed) [ "$reason" != identity_mismatch ] || return 65; return 74 ;;
     needs_one_time_approval) return 75 ;;
     *) return 74 ;;
   esac
 }
 
-# lane_submit TARGET ACTION PACKAGE VERSION SOURCE PAYLOAD-SHA PLAN-ID PLAN-SHA INDEX OUTPUT [REQUEST-ID]
-# One request through the host's lane; OUTPUT receives the host's
-# `lane-result|1` record. The return status mirrors the result state:
-# 0 completed, 65 rejected, 70 failed, 71 partial, 75 lane unavailable.
-lane_submit() {
-  submit_target=$1
-  submit_output=${10}
-  submit_id=${11:-}
-  submit_id_posix=
-  [ -z "$submit_id" ] || submit_id_posix=" --request-id $(lane_quote "$submit_id")"
-  submit_tr=$(lane_transport "$submit_target")
-  case $submit_tr in
-    unavailable\ *)
-      lane_unavailable_result "$submit_target" "$2" "$3" "$4" "$7" "$8" "$9" "lane_${submit_tr#* }" >"$submit_output"
-      return 75
-      ;;
-    *)
-      submit_script="$(lane_posix_helper_script "$submit_tr"); exec \"\$lane_helper\" request $(lane_quote "$2") $(lane_quote "$3") $(lane_quote "$4") $(lane_quote "$5") $(lane_quote "$6") --plan-id $(lane_quote "$7") --plan-sha256 $(lane_quote "$8") --operation-index $(lane_quote "$9")$submit_id_posix"
-      ;;
-  esac
-  submit_rc=0
-  lane_remote_sh "$submit_tr" "$submit_script" </dev/null >"$submit_output" 2>"$submit_output.err" || submit_rc=$?
-  if ! lane_record_valid "$submit_output" lane-result; then
-    lane_unavailable_result "$submit_target" "$2" "$3" "$4" "$7" "$8" "$9" \
-      "lane_unreachable:$(tr '\n' ' ' <"$submit_output.err" | cut -c1-200 | tr -d '|')" >"$submit_output"
-    rm -f "$submit_output.err"
-    return 75
-  fi
-  rm -f "$submit_output.err"
-  case $(lane_field "$submit_output" state) in
-    completed) return 0 ;;
-    rejected) [ "$submit_rc" -eq 75 ] && return 75 || return 65 ;;
-    partial) return 71 ;;
-    *) return 70 ;;
-  esac
-}
-lane_unavailable_result() {
-  # lane_unavailable_result TARGET ACTION PACKAGE VERSION PLAN PLAN-SHA INDEX REASON
-  printf '%s\n' 'lane-result|1' 'request-id|-' "host-id|$1" "plan-id|$5" "plan-sha256|$6" "operation-index|$7" \
-    "action-id|$2" "package|$3" "version|$4" 'state|rejected' "reason|$8" 'native-exit|-' \
-    'pre-state-sha256|-' 'post-state-sha256|-' "started-at|$(date -u +%s)" "finished-at|$(date -u +%s)" \
-    'lane-version|-' 'lane-sha256|-' 'request-sha256|-' 'end-result|' 'result-sha256|-'
+# lane_result_valid PLAN INDEX FILE EXIT [EXPECTED-LANE-SHA]. A live
+# requester can also report withdrawal, replay or a pending result without
+# a root receipt. A lookup always requires the complete published receipt.
+lane_result_valid() {
+  local digest
+  lane_record_valid "$3" lane-result || return 1
+  digest=$(head -n 20 "$3" | sha256_stream) || return 1
+  jq -Rse --slurpfile plans "$1" --argjson i "$2" --argjson rc "$4" \
+    --arg lane "${5:-}" --arg digest "$digest" '
+    $plans[0] as $p | $p.operations[$i] as $op |
+    def hash: test("^[0-9a-f]{64}$");
+    def optional_hash: . == "-" or hash;
+    split("\n") as $lines |
+    ($lines[:-1] | map(split("|"))) as $rows |
+    ($rows | map({key:.[0],value:.[1]}) | from_entries) as $r |
+    $lines[-1] == "" and all($rows[]; length == 2) and
+    ($rows | map(.[0])) == ["lane-result","request-id","host-id","plan-id","plan-sha256",
+      "operation-index","action-id","package","version","state","reason","native-exit",
+      "pre-state-sha256","post-state-sha256","started-at","finished-at","lane-version",
+      "lane-sha256","request-sha256","end-result","result-sha256"] and
+    $r["end-result"] == "" and $r["request-id"] == $op.request_id and
+    $r["host-id"] == $p.target and $r["plan-id"] == $p.plan_id and
+    $r["plan-sha256"] == $p.plan_digest.value and $r["operation-index"] == ($i|tostring) and
+    $r["action-id"] == $op.id and $r.package == $op.package and $r.version == $op.version and
+    ($r.reason | test("^[a-z0-9_]+$")) and ($r["native-exit"] | test("^(-|[0-9]+)$")) and
+    ([$r["started-at"],$r["finished-at"]] | all(test("^[0-9]+$"))) and
+    ([$r["pre-state-sha256"],$r["post-state-sha256"],$r["request-sha256"]] | all(optional_hash)) and
+    ($r["lane-version"] | test("^[0-9]+\\.[0-9]+\\.[0-9]+$")) and
+    ($r["lane-sha256"] | hash) and ($lane == "" or $lane == $r["lane-sha256"]) and
+    (if $r["result-sha256"] == "-" then
+       $lane != "" and ([$r.state,$rc,$r.reason] |
+         IN(["rejected",75,"lane_dispatch_unavailable"], ["rejected",65,"replayed_request"],
+            ["partial",71,"claimed_result_pending_use_result_lookup"]))
+     else
+       ($r["request-sha256"] | hash) and ($digest | hash) and $r["result-sha256"] == $digest and
+       ([$r.state,$rc] | IN(["completed",0],["rejected",65],["failed",70],["partial",71])) and
+       ($r.state != "completed" or $r["native-exit"] == "0")
+     end)' "$3" >/dev/null 2>&1
 }
 
-# lane_lookup TARGET REQUEST-ID OUTPUT: the published result for a request
-# id, without resubmitting anything.
-lane_lookup() {
-  lookup_tr=$(lane_transport "$1")
-  case $lookup_tr in
-    unavailable\ *) return 75 ;;
-    *) lookup_script="$(lane_posix_helper_script "$lookup_tr"); exec \"\$lane_helper\" result $(lane_quote "$2")" ;;
+# lane_submit PLAN INDEX OUTPUT EXPECTED-LANE EXPECTED-ENDPOINT. The request
+# helper checks the enrollment and OS identity inside the actual session.
+lane_submit() {
+  local target tr args script rc=0 reason state=rejected
+  target=$(jq -r '.target' "$1") || return 70
+  tr=$(lane_transport "$target")
+  case $tr in
+    unavailable\ *) reason="lane_${tr#* }"; rc=75 ;;
+    *)
+      args=$(jq -er --argjson i "$2" --arg lane "$4" --arg endpoint "$5" '
+        .operations[$i] as $op |
+        [$op.id, $op.package, $op.version, $op.source, "-", "--plan-id", .plan_id,
+         "--plan-sha256", .plan_digest.value, "--operation-index", ($i|tostring),
+         "--request-id", $op.request_id, "--expect-lane", $lane, "--expect-endpoint", $endpoint] | @sh' "$1") || return 70
+      script="$(lane_posix_helper_script "$tr")
+if ! capability=\$(\"\$lane_helper\" request --check-binding) || [ \"\$capability\" != 'lane-binding|1' ]; then
+  printf '%s\n' 'lane-not-submitted|incompatible_request_helper'
+  exit 75
+fi
+exec \"\$lane_helper\" request $args"
+      lane_remote_sh "$tr" "$script" </dev/null >"$3" 2>"$3.err" || rc=$?
+      if lane_result_valid "$1" "$2" "$3" "$rc" "${4##*|}"; then return "$rc"; fi
+      if [ "$rc" -eq 75 ] && printf 'lane-not-submitted|identity_mismatch\n' | cmp -s - "$3"; then
+        reason=identity_mismatch
+      elif [ "$rc" -eq 75 ] && printf 'lane-not-submitted|incompatible_request_helper\n' | cmp -s - "$3"; then
+        reason=incompatible_request_helper
+      else
+        # A lost or malformed reply cannot tell us whether root claimed the work.
+        state=partial; reason=lane_outcome_unknown_use_result_lookup; rc=71
+      fi
+      ;;
   esac
-  lookup_rc=0
-  lane_remote_sh "$lookup_tr" "$lookup_script" </dev/null >"$3" 2>/dev/null || lookup_rc=$?
-  lane_record_valid "$3" lane-result || return 70
-  return "$lookup_rc"
+  jq -r --argjson i "$2" --arg state "$state" --arg reason "$reason" '
+    .operations[$i] as $op | "lane-result|1", "request-id|\($op.request_id)", "host-id|\(.target)",
+    "plan-id|\(.plan_id)", "plan-sha256|\(.plan_digest.value)", "operation-index|\($i)",
+    "action-id|\($op.id)", "package|\($op.package)", "version|\($op.version)", "state|\($state)",
+    "reason|\($reason)", "native-exit|-", "pre-state-sha256|-", "post-state-sha256|-",
+    "started-at|\(now|floor)", "finished-at|\(now|floor)", "lane-version|-", "lane-sha256|-",
+    "request-sha256|-", "end-result|", "result-sha256|-"' "$1" >"$3" || return 70
+  return "$rc"
 }
 
 # lane_candidate TARGET PACKAGE -> "INSTALLED CANDIDATE" as the host's
@@ -425,8 +483,8 @@ lane_candidate() {
     *) return 70 ;;
   esac
   lane_cand_out=$(mktemp "${TMPDIR:-/tmp}/roundhouse-lane-candidate.XXXXXX")
-  lane_remote_sh "$lane_cand_tr" "$lane_cand_script" </dev/null >"$lane_cand_out" 2>/dev/null || :
-  if ! lane_record_valid "$lane_cand_out" lane-candidate || [ "$(lane_field "$lane_cand_out" package)" != "$2" ]; then
+  if ! lane_remote_sh "$lane_cand_tr" "$lane_cand_script" </dev/null >"$lane_cand_out" 2>/dev/null ||
+    ! lane_record_valid "$lane_cand_out" lane-candidate || [ "$(lane_field "$lane_cand_out" package)" != "$2" ]; then
     rm -f "$lane_cand_out"
     return 70
   fi
@@ -614,46 +672,69 @@ apply_lane_plan() (
   plan=$1
   confirmation=$2
   output=$3
-  # The plan file is trusted input: it must be the caller's own 0600 file
-  # (its digest is unkeyed, so a writable plan could be re-digested), and
-  # the mutation config gate applies as on every other apply path. The
-  # host-local path seals into its own 0600 temp file.
-  # The host-local path seals into the run's own 0600 temp file on a host
-  # that may carry no controller config.json at all; the gate is the
-  # controller's.
-  [ "$lane_host_local" = true ] || check_mutation_config
-  check_private_owned_file "$plan" "lane apply plan"
+  # Use one private snapshot of the plan for preflight and all requests.
+  [ "$lane_host_local" = true ] || check_mutation_config || exit $?
+  check_private_owned_file "$plan" "lane apply plan" || exit $?
+  work=$(mktemp -d "${TMPDIR:-/tmp}/roundhouse-lane-apply.XXXXXX") || exit 74
+  trap 'rm -rf "$work"' EXIT HUP INT TERM
+  cp "$plan" "$work/plan.json" || exit 74
+  plan=$work/plan.json
   lane_plan_check "$plan" || exit $?
   [ "$confirmation" = "$(jq -r '.plan_id' "$plan")" ] || {
     printf 'roundhouse: apply confirmation must equal the sealed plan ID\n' >&2
     exit 64
   }
   target=$(jq -r '.target' "$plan")
-  work=$(mktemp -d "${TMPDIR:-/tmp}/roundhouse-lane-apply.XXXXXX")
-  trap 'rm -rf "$work"' EXIT HUP INT TERM
+  endpoint=
+  if [ "$lane_host_local" != true ] || [ -e "$(config_path)" ] || [ -L "$(config_path)" ]; then
+    endpoint=$(jq -er --arg target "$target" '.machines[$target] |
+      select((.expected_hostname | length) > 0 and (.expected_user | length) > 0) |
+      [.expected_hostname, .expected_user] | join("|")' "$(config_path)") || {
+      printf 'roundhouse: cannot verify the configured hostname and user for %s\n' "$target" >&2
+      exit 65
+    }
+  fi
   # The whole sealed precondition — readiness AND every package the plan
   # depends on — observed again now, never a readiness-only shortcut.
-  lane_fresh_snapshot "$target" "$plan" "$work/fresh.jsonl" >/dev/null 2>&1 || :
+  lane_fresh_snapshot "$target" "$plan" "$work/fresh.jsonl" >/dev/null 2>&1 || exit 65
   [ -s "$work/fresh.jsonl" ] && [ "$(lane_plan_precondition "$plan" "$work/fresh.jsonl")" = "$(jq -r '.precondition.value' "$plan")" ] || {
     printf 'roundhouse: lane preconditions drifted since sealing (readiness or package versions); re-inventory and seal again\n' >&2
     exit 65
   }
   snapshot_id=$(date -u +%Y%m%dT%H%M%SZ)-$$
   run_id=$(jq -r '.plan_id' "$plan")
-  plan_sha=$(jq -r '.plan_digest.value' "$plan")
+  binding=$(jq -ser --arg target "$target" '
+    map(select(.kind == "privilege_broker" and .id == "readiness" and .data.lifecycle_status == "ready"
+      and .data.host_id == $target and (.data.owner|test("^[0-9]+$"))
+      and (.data.lane_sha256|test("^[0-9a-f]{64}$")))) | select(length == 1) |
+      .[0].data | [.host_id,.owner,.platform,.lane_sha256] | join("|")
+  ' "$work/fresh.jsonl") || exit 65
   : >"$work/records.jsonl"
   worst=0
   index=0
   count=$(jq '.operations | length' "$plan")
   while [ "$index" -lt "$count" ]; do
-    op=$(jq -c --argjson i "$index" '.operations[$i]' "$plan")
-    action=$(printf '%s\n' "$op" | jq -r '.id')
+    action=$(jq -r --argjson i "$index" '.operations[$i].id' "$plan") || exit 65
+    if [ "$lane_host_local" = true ]; then
+      # The fleet run lock serializes these single-operation requests.
+      # Persist the recovery handle before a crash could lose the reply.
+      [ "$count" -eq 1 ] && [ "$(lane_scheduled_route "$target")" = local ] || exit 75
+      safe_output "$plan" "$lane_ha_pending" || exit 74
+    else
+      [ "$(lane_route "$target")" = local ] || exit 75
+    fi
     rc=0
-    lane_submit "$target" "$action" "$(printf '%s\n' "$op" | jq -r '.package')" \
-      "$(printf '%s\n' "$op" | jq -r '.version')" "$(printf '%s\n' "$op" | jq -r '.source')" - \
-      "$run_id" "$plan_sha" "$index" "$work/result.$index" "$(printf '%s\n' "$op" | jq -r '.request_id')" || rc=$?
+    lane_submit "$plan" "$index" "$work/result.$index" "$binding" "$endpoint" || rc=$?
+    [ -s "$work/result.$index" ] || exit 71
     state=$(lane_field "$work/result.$index" state)
     reason=$(lane_field "$work/result.$index" reason)
+    if [ "$lane_host_local" = true ]; then
+      case $reason in
+        lane_outcome_unknown_use_result_lookup|claimed_result_pending_use_result_lookup)
+          printf 'roundhouse: pending result for %s in %s\n' "$(lane_field "$work/result.$index" request-id)" "$lane_ha_pending" >&2 ;;
+        *) rm -f "$lane_ha_pending" || exit 74 ;;
+      esac
+    fi
     case $state in
       completed) op_status=completed ;;
       partial) op_status=partial ;;
@@ -668,7 +749,7 @@ apply_lane_plan() (
       {schema:$schema,schema_version:$schema_version,snapshot_id:$snapshot_id,host_id:$host,kind:"operation",
        id:("lane:" + ($index | tostring) + ":" + $action),observed_at:$observed,
        status:(if $state == "completed" then "present" elif $state == "partial" then "partial" else "unavailable" end),
-       confidence:"high",
+       confidence:(if $state == "partial" then "unknown" else "high" end),
        data:{run_id:$run_id,host_id:$host,scope:["packages"],phase:"apply",operation_status:$op_status,
          transport:"local-lane",operation_index:$index,action_id:$action,request_id:$request,
          state:$state,reason:$reason,exit_status:$rc,
@@ -680,29 +761,42 @@ apply_lane_plan() (
     [ "$rc" -eq 0 ] || break
     index=$((index + 1))
   done
-  validate_file "$work/records.jsonl"
-  safe_output "$work/records.jsonl" "$output"
+  validate_file "$work/records.jsonl" || exit 74
+  safe_output "$work/records.jsonl" "$output" || exit 74
   trap - EXIT HUP INT TERM
   rm -rf "$work"
   exit "$worst"
 )
-lookup_lane_result() {
-  # lookup_lane_result PLAN INDEX OUTPUT
-  lane_plan_integrity_check "$1" || exit $?
-  request=$(jq -r --argjson i "$2" '.operations[$i].request_id // empty' "$1")
+lookup_lane_result() (
+  # Lookup is read-only and also works after expiry. Preserve any existing
+  # output on transport failure, mismatched receipt or malformed response.
+  work=$(mktemp -d "${TMPDIR:-/tmp}/roundhouse-lane-lookup.XXXXXX") || exit 74
+  trap 'rm -rf "$work"' EXIT HUP INT TERM
+  cp "$1" "$work/plan.json" || exit 74
+  lane_plan_integrity_check "$work/plan.json" || exit $?
+  request=$(jq -r --argjson i "$2" '.operations[$i].request_id // empty' "$work/plan.json")
   [ -n "$request" ] || { printf 'roundhouse: operation index %s is not in the plan\n' "$2" >&2; exit 64; }
+  tr=$(lane_transport "$(jq -r '.target' "$work/plan.json")")
+  case $tr in unavailable\ *) exit 75 ;; esac
+  script="$(lane_posix_helper_script "$tr"); exec \"\$lane_helper\" result $(lane_quote "$request")"
   rc=0
-  lane_lookup "$(jq -r '.target' "$1")" "$request" "$3" || rc=$?
+  lane_remote_sh "$tr" "$script" </dev/null >"$work/result" 2>/dev/null || rc=$?
+  lane_result_valid "$work/plan.json" "$2" "$work/result" "$rc" || {
+    printf 'roundhouse: no verified lane result for %s\n' "$request" >&2
+    exit 71
+  }
+  safe_output "$work/result" "$3" || exit 74
   exit "$rc"
-}
+)
 
 # --- fleet-run: the host-local path --------------------------------------------
 # The scheduled run calls these on the host it runs on. When the lane is
 # enrolled the work goes through it; otherwise the caller keeps its hold and
 # the run raises the one-time-approval alert exactly once per host.
 lane_local_state() {
-  # lane_local_state -> ready | needs_one_time_approval | drifted |
-  # unsupported | unreachable (the helper printed no state at all).
+  local route
+  route=$(lane_scheduled_route "${1:-$(fleet_host_name)}") || route=invalid_config
+  if [ "$route" != local ]; then printf '%s\n' "$route"; return; fi
   lane_local_raw=$("$script_dir/privilege-lane-posix" status 2>/dev/null) || :
   lane_local_value=$(awk -F '|' '$1 == "state" { print $2; exit }' <<<"$lane_local_raw")
   printf '%s\n' "${lane_local_value:-unreachable}"
@@ -720,8 +814,28 @@ lane_host_apply() {
   # an unattended log line says what happened.
   (
     lane_host_local=true
-    lane_ha_tmp=$(mktemp -d "${TMPDIR:-/tmp}/roundhouse-lane-host.XXXXXX")
+    lane_ha_tmp=$(mktemp -d "${TMPDIR:-/tmp}/roundhouse-lane-host.XXXXXX") || exit 74
     trap 'rm -rf "$lane_ha_tmp"' EXIT HUP INT TERM
+    [ "$(lane_scheduled_route "$1")" = local ] || exit 75
+    lane_ha_pending=$(fleet_run_state_dir)/lane-pending.json
+    mkdir -p "${lane_ha_pending%/*}" || exit 74
+    if [ -e "$lane_ha_pending" ] || [ -L "$lane_ha_pending" ]; then
+      check_private_owned_file "$lane_ha_pending" "pending lane plan" || exit 74
+      jq -e --arg host "$1" '.target == $host and (.operations|length) == 1' "$lane_ha_pending" >/dev/null || exit 74
+      lane_ha_rc=0
+      lookup_lane_result "$lane_ha_pending" 0 "$lane_ha_tmp/result" || lane_ha_rc=$?
+      [ -s "$lane_ha_tmp/result" ] || {
+        printf 'roundhouse: unresolved lane request in %s; holding new work\n' "$lane_ha_pending" >&2
+        exit 71
+      }
+      lane_ha_same=$(jq --argjson ops "$2" '(.operations | map(del(.request_id))) == $ops' "$lane_ha_pending") || exit 74
+      rm -f "$lane_ha_pending" || exit 74
+      if [ "$lane_ha_rc" -ne 0 ]; then
+        printf 'roundhouse: recovered lane failure: %s\n' "$(lane_field "$lane_ha_tmp/result" reason)" >&2
+        exit "$lane_ha_rc"
+      fi
+      [ "$lane_ha_same" != true ] || exit 0
+    fi
     jq -cn --arg host "$1" --argjson ops "$2" '{domain:"updates",target:$host,lane:"local",operations:$ops}' \
       >"$lane_ha_tmp/draft.json"
     lane_fresh_snapshot "$1" "$lane_ha_tmp/draft.json" "$lane_ha_tmp/snapshot.jsonl" >/dev/null 2>&1 ||
@@ -747,7 +861,12 @@ lane_package_hold_detail() {
   # would provide it and the lane is not ready; the ordinary "no manager"
   # text otherwise (an npm or Homebrew hold, or a package no manager on the
   # host resolves, is never an apt problem).
-  if [ "${3:-none}" = apt ] && command -v apt-get >/dev/null 2>&1 && [ "$(lane_local_state)" != ready ]; then
+  local state
+  if [ "${3:-none}" = apt ] && command -v apt-get >/dev/null 2>&1 && state=$(lane_local_state "$2") && [ "$state" != ready ]; then
+    case $state in
+      disabled|legacy|invalid_config|unsupported)
+        printf 'local privilege lane unavailable for %s on %s: %s\n' "$1" "$2" "$state"; return ;;
+    esac
     printf 'apt needs the local privilege lane for %s on %s: run `roundhouse privilege-enroll %s` once (a single sudo prompt); scheduled runs never prompt\n' \
       "$1" "$2" "$2"
   else
@@ -818,7 +937,14 @@ lane_fleet_run_apt() {
   lane_fra_package=$3
   lane_fra_name=$4
   lane_fra_hold_dir=$5
-  if [ "$(lane_local_state)" != ready ]; then
+  local lane_fra_state
+  lane_fra_state=$(lane_local_state "$lane_fra_host")
+  case $lane_fra_state in
+    disabled|legacy|invalid_config|unsupported)
+      printf '  hold  packages.%s — local privilege lane unavailable: %s\n' "$lane_fra_package" "$lane_fra_state"
+      return 0 ;;
+  esac
+  if [ "$lane_fra_state" != ready ]; then
     printf '  hold  packages.%s — apt needs the local privilege lane; run: roundhouse privilege-enroll %s\n' \
       "$lane_fra_package" "$lane_fra_host"
     [ "${lane_fleet_apt_alerted:-false}" = true ] && return 0
