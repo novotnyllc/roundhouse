@@ -1,67 +1,87 @@
-<img src="docs/assets/roundhouse.png" alt="Roundhouse" width="150" align="right"/>
-
 # Roundhouse
 
-**Your machines, always ready for agent work.**
+<img src="docs/assets/roundhouse.png" alt="" width="80" align="right"/>
 
-Roundhouse keeps a fleet of machines serviceable for AI agents — for both
-Codex and Claude Code. It knows what every host has installed, keeps
-harnesses, plugins, and packages in sync, enrolls new machines with
-one guided flow, and answers the only question a dispatcher cares about:
-*is this host ready to receive work?*
+**Find out which machines can run your agent work and what’s missing.**
 
-- ➕ **Add a machine in one flow.** `fleet-hosts` takes a box from SSH alias
-  to enrolled, provisioned, and readiness-verified — one OS approval for
-  the privilege lane, prerequisites, plugins — with consent at every trust
-  step and no ceremony.
-- 🔄 **Drift, found and fixed.** Inventory and parity checks across every
-  host: runtime versions, plugins, skills, auth, and packages.
-- 🔐 **Privilege, narrowly.** One OS approval per host, then a closed,
-  semantic privilege lane for the few root/SYSTEM operations the fleet
-  needs — never `sudo` sprinkled in scripts, never a recurring ceremony.
-- 🚉 **The dispatcher's go/no-go.** `fleet-readiness` is what
-  [railyard](https://github.com/novotnyllc/railyard) consults before
-  placing work on a host.
+Roundhouse is a plugin for Codex and Claude Code. Check one laptop, compare
+plugins across machines, or keep a whole fleet in sync. Use it on its own or
+with [Railyard](https://railyard.express/), which decides where
+to run the work.
+
+[Try a local inventory](docs/guide.md#check-one-machine) ·
+[Add a remote Mac](docs/guide.md#add-a-remote-mac) ·
+[Read the Roundhouse guide](https://railyard.express/roundhouse/)
+
+## Install
+
+Choose the app you use. If you already have the `novotnyllc` marketplace,
+skip the first command.
+
+**Codex**
+
+```sh
+codex plugin marketplace add novotnyllc/marketplace
+codex plugin add roundhouse@novotnyllc
+```
+
+**Claude Code**
 
 ```sh
 claude plugin marketplace add novotnyllc/marketplace
 claude plugin install roundhouse@novotnyllc
-# then: "add my laptop to the fleet"
 ```
 
-(Codex: `codex plugin add roundhouse --marketplace novotnyllc`.)
+Check `codex plugin list --json` for `roundhouse` with `installed` and
+`enabled` both true, or `claude plugin list` for an enabled
+`roundhouse@novotnyllc`. Then open a new session.
 
-**Read the [public guide](https://novotnyllc.github.io/railyard/)** — the fleet config,
-the enrollment ceremony, transports, and how readiness feeds dispatch, with
-diagrams.
+## Start with a report
 
-## What's inside
+```text
+Use Roundhouse here. List my
+plugins or show me a proposed
+config if I need one.
+Don't change anything.
+```
 
-In a rail yard, the roundhouse is where locomotives are serviced — the yard
-doesn't move a train the shop hasn't cleared:
+A first inventory needs no shared store. Once you have a second machine,
+use its configured name to ask a more specific question.
 
-| Bay | Skills |
+```text
+Can build-mac test this SHA?
+Check the repo, tools and
+login. Show me any blockers.
+Don't run tests or make edits.
+```
+
+Expect a verdict of **ready**, **not ready** or **unknown**, with evidence
+and the next step. For example, a reachable Mac might have the right tools
+and a checkout on the wrong commit. The [readiness guide](docs/guide.md#check-a-specific-task)
+explains how to tell those cases apart.
+
+## Choose a skill
+
+| I want to… | Use |
 | --- | --- |
-| Readiness | `fleet-readiness` — the go/no-go the dispatcher consults |
-| Host lifecycle | `fleet-hosts` — add/remove a machine end to end |
-| Inventory & parity | `fleet-inventory`, `fleet-agents`, `fleet-projects`, `fleet-auth` |
-| Baselines | `fleet-update` (packages/tools) |
-| Integrations | Optional chezmoi cooperation through [`agent-utilities`](https://github.com/novotnyllc/agent-utilities) |
-| Transport | `remote-mac`, `ssh-doctor`, the privilege lane, the WSL interop lane, the Codex remote-control contract; SSH certificate enrollment and the signed `windows-sftp` lane as the optional CA mode |
+| Check a host for a specific job | [fleet-readiness](plugins/roundhouse/skills/fleet-readiness/SKILL.md) |
+| Add, remove or restore a machine | [fleet-hosts](plugins/roundhouse/skills/fleet-hosts/SKILL.md) |
+| Compare snapshots across hosts | [fleet-inventory](plugins/roundhouse/skills/fleet-inventory/SKILL.md) |
+| Find missing plugins or duplicate skills | [fleet-agents](plugins/roundhouse/skills/fleet-agents/SKILL.md) |
+| Verify a checkout or saved Codex project | [fleet-projects](plugins/roundhouse/skills/fleet-projects/SKILL.md) |
+| Find sessions that need a fresh login | [fleet-auth](plugins/roundhouse/skills/fleet-auth/SKILL.md) |
+| Plan package or Node updates | [fleet-update](plugins/roundhouse/skills/fleet-update/SKILL.md) |
+| Run a check on a remote Mac | [remote-mac](plugins/roundhouse/skills/remote-mac/SKILL.md) |
+| Diagnose macOS Remote Login failures | [ssh-doctor](plugins/roundhouse/skills/ssh-doctor/SKILL.md) |
+| Reconnect to a desktop app’s MCP server after it reopens | [mcp-shim](plugins/roundhouse/skills/mcp-shim/SKILL.md) |
 
-## Standalone skill installation
+## Keep machines in sync
 
-Missing skills require npm’s `npx` to run skills.sh with an explicit skill
-selection. This applies to both single-skill repositories and collections.
-Roundhouse holds the item when that manager is unavailable; it does not
-bootstrap Node or clone a repository into skill discovery as a fallback.
-Existing skills remain in place, and their manager update metadata is preserved.
-
-## The family
-
-Work routing and delivery live in
-[`railyard`](https://novotnyllc.github.io/railyard/). The public site describes how
-the two products connect. Charter and boundaries: [AGENTS.md](AGENTS.md).
+[Set up a private store](https://railyard.express/start/fleet-bootstrap/)
+to share the tools and settings you want across machines. Each host checks
+the signed changes, applies eligible updates and records what happened.
+[Trace a held update](docs/guide.md#trace-a-held-update) to see which
+setting won and what still needs attention.
 
 ## License
 
