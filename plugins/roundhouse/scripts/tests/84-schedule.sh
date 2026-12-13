@@ -49,6 +49,7 @@ case $verb in
   print)
     case $1 in
       gui/*/*)
+        [ -e "$SCHED_STATE/gui" ] || exit 113
         [ -e "$SCHED_STATE/loaded.${1##*/}" ] || exit 113
         n=$(cat "$SCHED_STATE/running.${1##*/}" 2>/dev/null || printf 0)
         if [ "$n" -gt 0 ]; then
@@ -419,9 +420,14 @@ fleet_schedule_command "$@"'
     : >"$SCHED_STATE/loaded.com.novotnyllc.roundhouse.fleet-full"
     # A scheduler that goes away during the wait (a console logout) is not a
     # stop: the waiter takes the detached fallback, as the trigger would.
+    # Only losing the GUI domain should end the wait, so keep the job
+    # running well past the waiter's bound.
     rm -f "$SCHED_STATE/runner"
-    printf '30\n' >"$sched_running"
-    "$cli" fleet-trigger --fast >/dev/null
+    printf '999\n' >"$sched_running"
+    case $("$cli" fleet-trigger --fast) in
+      *'finishing a run that may not have seen this trigger'*) ;;
+      *) fail "the trigger did not start a waiter before console logout" ;;
+    esac
     rm -f "$SCHED_STATE/gui"
     sched_wait_runner ||
       fail "the waiter dropped the trigger when the scheduler became unreachable during its wait"
