@@ -144,7 +144,10 @@ write_mixed_apply_operation_record() {
     }' >>"$destination"
 }
 
-apply_mixed_privileged_plan_command() {
+apply_mixed_privileged_plan_command() (
+  # Keep errexit live for configuration, staging and result publication.
+  errexit_require apply_mixed_privileged_plan_command
+  set -e
   plan=$1
   confirmation=$2
   output=$3
@@ -155,15 +158,15 @@ apply_mixed_privileged_plan_command() {
   require_jq
   check_mutation_config
   check_private_owned_file "$plan" "mixed apply plan"
+  work=$(mktemp -d "${TMPDIR:-/tmp}/roundhouse-v4-apply.XXXXXX")
+  trap 'rm -rf "$work"' EXIT HUP INT TERM
+  # Execute the same bytes we verify even if the caller replaces the plan.
+  cp "$plan" "$work/plan.json"
+  plan=$work/plan.json
   [ "$(jq -r '.plan_id // empty' "$plan" 2>/dev/null || true)" = "$confirmation" ] || {
     printf 'roundhouse: apply confirmation must equal the sealed mixed plan ID\n' >&2
     return 64
   }
-  if [ "$trusted_projection" = true ]; then
-    validate_privileged_plan_file "$verification_plan"
-  else
-    validate_mixed_privileged_plan_file "$plan"
-  fi
   config=$(config_path)
   target=$(jq -r '.target' "$plan")
   transport=$(jq -r --arg target "$target" '.machines[$target].transport // empty' "$config")
@@ -192,8 +195,17 @@ apply_mixed_privileged_plan_command() {
     printf 'roundhouse: mixed Windows plans require ordinary Codex inventory; protected SFTP readiness is execution-only\n' >&2
     return 69
   fi
-  work=$(mktemp -d "${TMPDIR:-/tmp}/roundhouse-v4-apply.XXXXXX")
-  trap 'rm -rf "$work"' EXIT HUP INT TERM
+  if [ "$trusted_projection" = true ]; then
+    validate_privileged_plan_file "$verification_plan"
+  else
+    validate_mixed_privileged_plan_file "$plan"
+    mixed_plan_integrity_check "$plan"
+  fi
+  # Only semantic actions have a remote executor in the ordered broker lane.
+  if [ "$transport" = ssh ] && ! jq -e 'all(.operations[]; .type == "semantic-action")' "$plan" >/dev/null; then
+    printf 'roundhouse: submit ordinary SSH operations separately with apply-ssh-plan\n' >&2
+    return 69
+  fi
   required_section=$(jq -r '.required_section' "$plan")
   preflight_ok=true
   if [ "$standalone_windows_sftp" = true ]; then
@@ -235,7 +247,7 @@ apply_mixed_privileged_plan_command() {
       operation_ready=true
       if [ "$standalone_windows_sftp" = true ]; then
         if ! windows_sftp_readiness_snapshot "$target" "$work/pre-operation-$index.jsonl" ||
-          ! validate_file "$work/pre-operation-$index.jsonl" || ! check_mutation_config ||
+          ! validate_file "$work/pre-operation-$index.jsonl" || ! (check_mutation_config) ||
           ! verify_mixed_configuration_binding "$verification_plan" ||
           ! verify_executor_requirement "$verification_plan" >/dev/null ||
           ! verify_mixed_privilege_readiness "$plan" "$work/pre-operation-$index.jsonl" \
@@ -244,7 +256,7 @@ apply_mixed_privileged_plan_command() {
         fi
       elif ! "$script_dir/roundhouse" collect --target "$target" --section host --section "$required_section" \
           --output "$work/pre-operation-$index.jsonl" ||
-        ! validate_file "$work/pre-operation-$index.jsonl" || ! check_mutation_config; then
+        ! validate_file "$work/pre-operation-$index.jsonl" || ! (check_mutation_config); then
         operation_ready=false
       elif [ "$trusted_projection" = true ]; then
         verify_privileged_preconditions_command "$verification_plan" \
@@ -369,14 +381,14 @@ apply_mixed_privileged_plan_command() {
   trap - EXIT HUP INT TERM
   rm -rf "$work"
   [ "$apply_status" = completed ] || return 70
-}
+)
 
 normalize_privileged_plan_for_broker_execution() (
   plan=$1
   snapshot=$2
   output=$3
-  validate_privileged_plan_file "$plan"
-  validate_file "$snapshot"
+  validate_privileged_plan_file "$plan" || return
+  validate_file "$snapshot" || return
   context=$(jq -r '.privilege.context.required' "$plan")
   if [[ $context == windows-* ]]; then
     action_id=$(jq -r '.privilege.action.id' "$plan")
@@ -438,14 +450,20 @@ fresh_posix_broker_readiness_snapshot() (
 )
 
 apply_privileged_plan_command() (
+  errexit_require apply_privileged_plan_command
+  set -e
   plan=$1
   confirmation=$2
   output=$3
   native_mode=${4:-false}
-  require_jq || exit $?
-  check_mutation_config || exit $?
-  check_private_owned_file "$plan" "privileged apply plan" || exit $?
-  validate_privileged_plan_file "$plan" || exit $?
+  require_jq
+  check_mutation_config
+  check_private_owned_file "$plan" "privileged apply plan"
+  tmp=$(mktemp -d "${TMPDIR:-/tmp}/roundhouse-v3-execution.XXXXXX")
+  trap 'rm -rf "$tmp"' EXIT HUP INT TERM
+  cp "$plan" "$tmp/plan.json"
+  plan=$tmp/plan.json
+  validate_privileged_plan_file "$plan"
   [ "$(jq -r '.plan_id' "$plan")" = "$confirmation" ] || {
     printf 'roundhouse: apply confirmation must equal the sealed privilege plan ID\n' >&2
     exit 64
@@ -462,8 +480,6 @@ apply_privileged_plan_command() (
   transport=$(jq -r --arg target "$target" '.machines[$target].transport // empty' "$config")
   route_mode=$(jq -r --arg target "$target" \
     '.machines[$target].privilege_broker.automation_transport.mode // empty' "$config")
-  tmp=$(mktemp -d "${TMPDIR:-/tmp}/roundhouse-v3-execution.XXXXXX") || exit $?
-  trap 'rm -rf "$tmp"' EXIT HUP INT TERM
   if [ "$platform:$transport:$route_mode" = windows:codex-remote-control:windows-sftp ]; then
     verify_mixed_configuration_binding "$plan" || exit $?
     verify_executor_requirement "$plan" >/dev/null || exit $?
@@ -476,12 +492,8 @@ apply_privileged_plan_command() (
     verify_privileged_preconditions_command "$plan" "$tmp/current.jsonl" >/dev/null || exit $?
   fi
   normalize_privileged_plan_for_broker_execution "$plan" "$tmp/current.jsonl" "$tmp/executable.json" || exit $?
-  result=0
   apply_mixed_privileged_plan_command "$tmp/executable.json" "$confirmation" "$output" false \
-    "$plan" true "$tmp/current.jsonl" || result=$?
-  rm -rf "$tmp"
-  trap - EXIT HUP INT TERM
-  exit "$result"
+    "$plan" true "$tmp/current.jsonl"
 )
 
 apply_plan_command() {

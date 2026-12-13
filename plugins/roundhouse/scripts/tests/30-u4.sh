@@ -66,6 +66,87 @@ test_u4_contracts() {
     .privilege.precondition.digest.value == ("f" * 64)' "$tmp/u4-schema3-posix-plan.json")" = true ] ||
     fail "U4 schema-3 POSIX sealing did not retain the action-specific precondition"
   (
+    # Drive the apply wrappers, including their conditional preflight calls.
+    # Only inventory, the local manager and the protected endpoint are fake.
+    # shellcheck source=/dev/null
+    ROUNDHOUSE_LIB_ONLY=1 . "$cli"
+    plugin_root=$plugin_cache
+    export U4_APPLY=$tmp/u4-apply
+    mkdir "$U4_APPLY"
+    script_dir=$U4_APPLY
+    cat >"$script_dir/roundhouse" <<'SH'
+#!/bin/sh
+set -eu
+[ "$1 $2 $3 $4 $5 $6 $7 $8" = "collect --target test-apt --section host --section packages --output" ] || exit 64
+touch "$U4_APPLY/collected"
+cp "$U4_APPLY/fresh" "$9"
+SH
+    chmod +x "$script_dir/roundhouse"
+    cp "$tmp/u4-fresh.jsonl" "$U4_APPLY/fresh"
+    brew() { [ "$*" = update ] && touch "$U4_APPLY/controller"; }
+    execute_sealed_posix_broker_operation() {
+      jq -e --argjson index "$2" '.operations[$index].privilege.context.required == "posix-root-v1"' \
+        "$1" >/dev/null || fail "U4 broker lost the normalized execution plan"
+      printf '%s\n' "$2" >>"$U4_APPLY/broker"
+      printf 'completed|fixture|-|-|-\n' >"$4"
+    }
+    u4_run_apply() {
+      rm -f "$U4_APPLY/controller" "$U4_APPLY/broker" "$U4_APPLY/collected" "$U4_APPLY/result"
+      errexit_capture u4_rc "$1" "$2" "$(jq -r '.plan_id' "$2")" "$U4_APPLY/result" \
+        2>"$U4_APPLY/stderr"
+      [ "$u4_rc" -eq "$3" ] || { cat "$U4_APPLY/stderr" >&2; fail "U4 $1 $2 returned $u4_rc, expected $3"; }
+    }
+    u4_run_apply submit_privilege_plan_command "$tmp/u4-plan.json" 0
+    [ -e "$U4_APPLY/controller" ] && [ -e "$U4_APPLY/broker" ] ||
+      fail "U4 local mixed plan did not reach both executors"
+    jq '.planning_observed_at |= (fromdateiso8601 - 1 | todateiso8601)' "$tmp/u4-plan.json" >"$U4_APPLY/changed"
+    u4_run_apply submit_privilege_plan_command "$U4_APPLY/changed" 65
+    [ ! -e "$U4_APPLY/collected" ] && [ ! -e "$U4_APPLY/controller" ] && [ ! -e "$U4_APPLY/broker" ] ||
+      fail "U4 changed plan reached inventory or execution with its original ID"
+    jq '.machines["test-apt"].groups = []' "$tmp/config.json" >"$U4_APPLY/drift"
+    ROUNDHOUSE_CONFIG="$U4_APPLY/drift" u4_run_apply apply_plan_command "$tmp/u4-plan.json" 70
+    [ ! -e "$U4_APPLY/controller" ] && [ ! -e "$U4_APPLY/broker" ] &&
+      jq -se 'any(.[]; .data.result_reason == "preflight_verification_failed")' "$U4_APPLY/result" >/dev/null ||
+      fail "U4 configuration drift did not stop the first ordinary operation"
+    (
+      verify_executor_requirement() { return 65; }
+      u4_run_apply apply_plan_command "$tmp/u4-plan.json" 70
+      [ ! -e "$U4_APPLY/controller" ] && [ ! -e "$U4_APPLY/broker" ] ||
+        fail "U4 executor mismatch reached an operation"
+    )
+    (
+      verify_mixed_privilege_readiness() { return 65; }
+      u4_run_apply apply_plan_command "$tmp/u4-plan.json" 70
+      [ ! -e "$U4_APPLY/controller" ] && [ ! -e "$U4_APPLY/broker" ] ||
+        fail "U4 broker readiness failure reached an operation"
+    )
+
+    export ROUNDHOUSE_CONFIG=$U4_APPLY/remote
+    jq '.machines["test-apt"] += {transport:"ssh",ssh_alias:"fake-host"}' "$tmp/config.json" >"$ROUNDHOUSE_CONFIG"
+    jq '.operations |= reverse' "$tmp/u4-draft.json" >"$U4_APPLY/broker-first"
+    "$cli" seal-plan "$U4_APPLY/broker-first" "$tmp/u4-ready.jsonl" "$U4_APPLY/mixed"
+    u4_run_apply apply_plan_command "$U4_APPLY/mixed" 69
+    [ ! -e "$U4_APPLY/collected" ] && [ ! -e "$U4_APPLY/controller" ] && [ ! -e "$U4_APPLY/broker" ] ||
+      fail "U4 mixed SSH plan started before rejecting the ordinary operation"
+    "$cli" seal-plan "$tmp/u4-schema3-posix-draft.json" "$tmp/u4-ready.jsonl" "$U4_APPLY/standalone"
+    u4_run_apply submit_privilege_plan_command "$U4_APPLY/standalone" 0
+    [ ! -e "$U4_APPLY/controller" ] && [ -e "$U4_APPLY/broker" ] &&
+      jq -se 'any(.[]; .data.phase == "verify" and .data.operation_status == "completed")' "$U4_APPLY/result" >/dev/null ||
+      fail "U4 standalone SSH plan did not complete through the broker"
+    jq 'if .kind == "privilege_broker" then
+      .data.observed_action_contexts += [(.data.observed_action_contexts[0] | .action_id="apt.autoremove.v1")] |
+      .data.observed_preconditions += [(.data.observed_preconditions[0] | .action_id="apt.autoremove.v1")]
+      else . end' "$tmp/u4-ready.jsonl" >"$U4_APPLY/ready"
+    jq '.snapshot_id="u4-two-actions"' "$U4_APPLY/ready" >"$U4_APPLY/fresh"
+    jq '.operations = [.operations[1], (.operations[1] | .id="apt.autoremove.v1" |
+      .privilege_request.action_id=.id | .privilege_request.request_id="request-4123456789abcdef0123456789abcdef")]' \
+      "$tmp/u4-draft.json" >"$U4_APPLY/two-actions"
+    "$cli" seal-plan "$U4_APPLY/two-actions" "$U4_APPLY/ready" "$U4_APPLY/protected"
+    u4_run_apply apply_plan_command "$U4_APPLY/protected" 0
+    [ ! -e "$U4_APPLY/controller" ] && [ "$(paste -sd, "$U4_APPLY/broker")" = 0,1 ] ||
+      fail "U4 protected SSH plan did not dispatch both broker operations in order"
+  )
+  (
     # shellcheck source=/dev/null
     ROUNDHOUSE_LIB_ONLY=1 . "$cli"
     u4_schema3_posix_expected=$(printf 'f%.0s' {1..64})

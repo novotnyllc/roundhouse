@@ -194,7 +194,7 @@ validate_mixed_privileged_plan_file() (
     printf 'roundhouse: invalid mixed privileged apply plan\n' >&2
     exit 64
   }
-  tmp=$(mktemp -d "${TMPDIR:-/tmp}/roundhouse-v4-plan.XXXXXX")
+  tmp=$(mktemp -d "${TMPDIR:-/tmp}/roundhouse-v4-plan.XXXXXX") || exit $?
   trap 'rm -rf "$tmp"' EXIT HUP INT TERM
   jq -c '
     . as $plan |
@@ -212,9 +212,9 @@ validate_mixed_privileged_plan_file() (
         .request |= del(.target_uid,.request_sid,.certificate_source_addresses) |
         .context |= del(.platform_context_digest))
     }
-  ' "$plan" >"$tmp/privileged-candidates.jsonl"
+  ' "$plan" >"$tmp/privileged-candidates.jsonl" || exit $?
   while IFS= read -r candidate; do
-    printf '%s\n' "$candidate" >"$tmp/candidate.json"
+    printf '%s\n' "$candidate" >"$tmp/candidate.json" || exit $?
     validate_privileged_plan_file "$tmp/candidate.json" || {
       printf 'roundhouse: invalid sealed privilege metadata in mixed plan\n' >&2
       exit 64
@@ -378,16 +378,17 @@ verify_mixed_privilege_readiness() {
   }
 }
 
-verify_mixed_privileged_preconditions_command() {
+# Apply tests these verifiers in conditionals, where errexit is suppressed.
+verify_mixed_privileged_preconditions_command() (
   plan=$1
   snapshot=$2
-  validate_mixed_privileged_plan_file "$plan"
-  mixed_plan_integrity_check "$plan"
+  validate_mixed_privileged_plan_file "$plan" || return
+  mixed_plan_integrity_check "$plan" || return
   config=$(config_path)
-  verify_executor_requirement "$plan" >/dev/null
+  verify_executor_requirement "$plan" >/dev/null || return
   target=$(jq -r '.target' "$plan")
-  verify_mixed_configuration_binding "$plan"
-  validate_file "$snapshot"
+  verify_mixed_configuration_binding "$plan" || return
+  validate_file "$snapshot" || return
   jq -e -s --arg target "$target" 'map(.host_id) | unique == [$target]' "$snapshot" >/dev/null || {
     printf 'roundhouse: current snapshot does not exclusively describe mixed target %s\n' "$target" >&2
     return 64
@@ -430,24 +431,25 @@ verify_mixed_privileged_preconditions_command() {
     printf 'roundhouse: ordinary state or broker readiness changed after mixed planning\n' >&2
     return 65
   }
-  verify_mixed_privilege_readiness "$plan" "$snapshot"
+  verify_mixed_privilege_readiness "$plan" "$snapshot" || return
   if ! mixed_privilege_actions_compatible "$plan"; then
     printf 'roundhouse: needs_broker_upgrade\n' >&2
     return 69
   fi
   jq -cn --arg plan_id "$(jq -r '.plan_id' "$plan")" --arg target "$target" \
     '{verified:true,privileged:true,mixed:true,plan_id:$plan_id,target:$target}'
-}
+)
 
-verify_privileged_preconditions_command() {
+# The original v3 plan must not replace the caller's normalized execution plan.
+verify_privileged_preconditions_command() (
   plan=$1
   snapshot=$2
   contracts=$(privileged_action_contract_json)
-  validate_privileged_plan_file "$plan"
-  privileged_plan_integrity_check "$plan"
+  validate_privileged_plan_file "$plan" || return
+  privileged_plan_integrity_check "$plan" || return
   expected_plan_id=$(jq -r '.plan_id' "$plan")
   config=$(config_path)
-  verify_executor_requirement "$plan" >/dev/null
+  verify_executor_requirement "$plan" >/dev/null || return
   target=$(jq -r '.target' "$plan")
   if jq -e '.worker != null' "$config" >/dev/null; then
     jq -e --arg target "$target" --arg controller_digest "$(jq -r '.configuration_digest.value' "$plan")" '
@@ -463,7 +465,7 @@ verify_privileged_preconditions_command() {
       return 65
     }
   fi
-  validate_file "$snapshot"
+  validate_file "$snapshot" || return
   jq -e -s --arg target "$target" 'map(.host_id) | unique == [$target]' "$snapshot" >/dev/null || {
     printf 'roundhouse: current snapshot does not exclusively describe privileged target %s\n' "$target" >&2
     return 64
@@ -557,7 +559,7 @@ verify_privileged_preconditions_command() {
   }
   jq -cn --arg plan_id "$expected_plan_id" --arg target "$target" \
     '{verified:true,privileged:true,plan_id:$plan_id,target:$target}'
-}
+)
 
 verify_preconditions_command() {
   plan=$1
