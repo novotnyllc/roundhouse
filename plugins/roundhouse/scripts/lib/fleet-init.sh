@@ -824,11 +824,24 @@ fleet_add_command() {
   fleet_enroll_add '' "$@"
 }
 
+fleet_enroll_reconciled() {
+  local pending
+  pending=$(fleet_instance_path store.local/enrollment-pending) || return 75
+  if [ -e "$pending" ] || [ -L "$pending" ]; then
+    printf 'roundhouse: enrollment pending. Reconcile the working copy, main and main@origin before removing %s\n' \
+      "$pending" >&2
+    return 75
+  fi
+}
+
 fleet_enroll_add_cleanup() {
   # Restore only this attempt's writes, including edits that were already
   # present in the sponsor's working copy. The roster was installed last.
   local path failed=false
-  if [ "$add_rollback" = true ]; then
+  if [ "$add_rollback" = true ] && [ "$fleet_vcs_push_started" = false ]; then
+    # describe and bookmark set can both have succeeded before a local
+    # publication guard refused. Restoring files alone leaves main ahead.
+    [ "$add_restore" = false ] || fleet_vcs_op_restore "$add_store" "$add_op" || failed=true
     while [ "$add_installed" -gt 0 ]; do
       add_installed=$((add_installed - 1))
       path=${add_files[$add_installed]}
@@ -842,6 +855,12 @@ fleet_enroll_add_cleanup() {
         rm -f "$add_store/$path" || failed=true
       fi
     done
+    add_rollback=false
+  fi
+  # A lost reply may mean the grant is already on origin. Leave both sides
+  # intact and keep the hold until the operator reconciles them.
+  if [ -n "$add_pending" ] && [ "$add_rollback" = false ] && [ "$failed" = false ]; then
+    rm -f "$add_pending" || failed=true
   fi
   [ -z "$add_lock" ] || fleet_lock_release "$add_lock" "$fleet_lock_nonce_held" || :
   if [ "$failed" = true ]; then
@@ -870,7 +889,16 @@ fleet_enroll_stage_files() {
 }
 
 fleet_enroll_install_files() {
-  local path
+  local path pending
+  # Arm the hold before the first write, while the sponsor lock is held.
+  # Snapshot any existing edits before recording the rollback operation.
+  pending=$(fleet_instance_path store.local/enrollment-pending) || return 65
+  mkdir -p "$(dirname "$pending")" || return 65
+  jj -R "$add_store" log -r @ --no-graph -T commit_id >/dev/null || return 65
+  add_op=$(fleet_vcs_op_id "$add_store") && [ -n "$add_op" ] || return 65
+  (set -C; printf 'host: %s\nstarting_operation: %s\n' "$add_target" "$add_op" >"$pending") ||
+    return 75
+  add_pending=$pending
   add_installed=0
   add_rollback=true
   for path in "${add_files[@]}"; do
@@ -978,6 +1006,9 @@ fi"
   # The full pass already holds this lock while it processes joins.
   add_lock=
   add_tmp=
+  add_pending=
+  add_restore=false
+  fleet_vcs_push_started=false
   add_rollback=false
   if [ -z "$add_join" ]; then
     add_lock=$(fleet_lock_path)
@@ -1330,20 +1361,22 @@ fi
 
   [ -z "$add_join" ] ||
     fleet_enroll_join_pending "$add_store" "$add_target" "$add_request" "$add_want" || exit 65
-  fleet_enroll_install_files || exit 65
+  fleet_enroll_install_files || exit $?
+  add_restore=true
   add_commit=$(fleet_enroll_commit "$add_store" "$add_host" \
     "enrol $add_target as $add_principal ($add_class, channel_auth $add_channel)") || exit 65
-  add_rollback=false
   # ENROLLMENT IS NOT COMPLETE UNTIL THE SPONSOR'S COMMIT IS ON `main@origin`.
   # That is what makes the ancestry property true — a host cannot possess a
   # newcomer's commit without possessing the commit that enrolled it — so
   # additions have no propagation window and no host ever observes `unknown`
   # for a legitimate newcomer. It blocks here and fails loudly.
-  fleet_vcs_publish "$add_store" "$add_commit" || {
+  fleet_vcs_publish "$add_store" "$add_commit" enrollment || {
+    [ "$fleet_vcs_push_started" = true ] || exit 65
     printf 'roundhouse: publication of the enrollment for %s is unconfirmed. Reconcile main and main@origin before retrying\n' \
       "$add_target" >&2
     exit 75
   }
+  add_rollback=false
 
   if [ "$add_class" = durable ]; then
     # fleet-seed writes the newcomer's working copy. It must sit on the

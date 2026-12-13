@@ -263,22 +263,81 @@ JSON
       "$REAL_GIT" -C "$hub_remote" show main:trust/signers.yaml >"$reenroll_root/after-failure"
       cmp -s "$reenroll_root/before-add" "$reenroll_root/after-failure" ||
         fail "the pass published a grant after enrollment failed"
+
+      # A refusal before jj git push must undo the bookmark move as well as
+      # the files. Keep a sponsor edit in @ across that rollback.
+      printf '# pending sponsor edit\n' >>"$hub_store/hosts/hub.yaml"
+      before_wc=$(jj -R "$hub_store" log -r @ --no-graph -T commit_id)
+      before_main=$(fleet_vcs_heads_local "$hub_store")
+      mv "$(fleet_posture_path)" "$reenroll_root/posture"
+      refused=0
+      fleet_enroll_add "$join_path" joiner >"$reenroll_root/refused" 2>&1 || refused=$?
+      mv "$reenroll_root/posture" "$(fleet_posture_path)"
+      [ "$refused" -eq 65 ] && grep -q 'first push requires' "$reenroll_root/refused" &&
+        [ "$(fleet_vcs_heads_local "$hub_store")" = "$before_main" ] &&
+        [ "$(jj -R "$hub_store" log -r @ --no-graph -T commit_id)" = "$before_wc" ] &&
+        cmp -s "$join_path" "$reenroll_root/before-join" &&
+        cmp -s "$hub_store/trust/signers.yaml" "$reenroll_root/before-add" ||
+        fail "pre-push refusal stranded enrollment or lost sponsor work: $(cat "$reenroll_root/refused")"
+      fleet_run_publish "$hub_store" hub scheduled/agent 'after refusal' -
+      "$REAL_GIT" -C "$hub_remote" show main:trust/signers.yaml >"$reenroll_root/after-refusal"
+      cmp -s "$reenroll_root/before-add" "$reenroll_root/after-refusal" ||
+        fail "a later publication carried the refused grant"
+
+      # Exercise the real run loop, join, commit and publication path. Fail
+      # once, leaving the next push free to succeed if a retry slips through.
+      for fault in push rollback; do
+        before_main=$(fleet_vcs_heads_local "$hub_store")
+        before_op=$(fleet_vcs_op_id "$hub_store")
+        (
+          fleet_schedule_check() { printf 'pass\n' >>"$reenroll_root/$fault-passes"; }
+          fleet_run_reap_cask_temp() { :; }
+          if [ "$fault" = push ]; then
+            jj() {
+              if [ "$*" = "-R $hub_store git push --bookmark main" ] &&
+                [ ! -e "$reenroll_root/push-failed" ]; then
+                : >"$reenroll_root/push-failed"
+                fleet_trigger_stamp
+                return 1
+              fi
+              "$real_jj" "$@"
+            }
+          else
+            fleet_first_push_gate() { return 65; }
+            fleet_vcs_op_restore() { : >"$reenroll_root/rollback-failed"; return 1; }
+            eval "join_release() $(declare -f fleet_lock_release | tail -n +2)"
+            fleet_lock_release() { fleet_trigger_stamp; join_release "$@"; }
+          fi
+          errexit_capture held fleet_run_command --full >"$reenroll_root/$fault-run" 2>&1
+          [ "$held" -eq 75 ] && [ -f "$reenroll_root/$fault-failed" ] &&
+            [ "$(cat "$reenroll_root/$fault-passes")" = pass ] && [ ! -e "$(fleet_lock_path)" ] ||
+            fail "run retried or missed $fault hold ($held): $(cat "$reenroll_root/$fault-run")"
+        )
+        if [ "$fault" = push ]; then
+          stranded=$(fleet_vcs_heads_local "$hub_store")
+          [ "$stranded" != "$before_main" ] &&
+            [ "$(jj -R "$hub_store" file show -r "$stranded" root:trust/signers.yaml |
+              yq -r '.durable.joiner.key')" = "$join_public" ] ||
+            fail "an uncertain push lost the local grant needed for reconciliation"
+          held=0
+          fleet_vcs_publish "$hub_store" "$stranded" >/dev/null 2>&1 || held=$?
+          [ "$held" -eq 75 ] || fail "standalone publication bypassed the enrollment hold"
+        fi
+        held=0
+        "$cli" fleet-run --fast >"$reenroll_root/$fault-next" 2>&1 || held=$?
+        [ "$held" -eq 75 ] && [ "$("$REAL_GIT" -C "$hub_remote" rev-parse main)" = "$before_main" ] ||
+          fail "next run lost $fault hold ($held): $(cat "$reenroll_root/$fault-next")"
+        # The bare remote still names the pre-attempt commit. Reconcile the
+        # local operation before explicitly clearing the hold and retrying.
+        fleet_vcs_op_restore "$hub_store" "$before_op"
+        cmp -s "$hub_store/trust/signers.yaml" "$reenroll_root/before-add" &&
+          cmp -s "$join_path" "$reenroll_root/before-join" || fail "could not reconcile $fault"
+        rm "$(fleet_instance_path store.local/enrollment-pending)"
+      done
       fleet_enroll_process_joins "$hub_store" hub
       [ ! -e "$join_path" ] && [ -f "$join_identity" ] &&
         [ "$(yq -r '.durable.joiner.key' "$hub_store/trust/signers.yaml")" = "$join_public" ] ||
         fail "matching join did not consume the request and enroll the verified key"
-
-      # A lost push reply must stop the full pass before its ordinary finish.
-      (
-        cp "$reenroll_root/before-join" "$join_path"
-        fleet_enroll_join_pending() { return 0; }
-        fleet_enroll_add() { return 75; }
-        uncertain=0
-        (fleet_enroll_process_joins "$hub_store" hub || :; : >"$reenroll_root/retried") || uncertain=$?
-        [ "$uncertain" -eq 75 ] && [ ! -e "$reenroll_root/retried" ] ||
-          fail "uncertain publication was treated as a failed proof"
-        rm "$join_path"
-      )
     )
 
     # First add proves the new bootstrap against a host with no identity and

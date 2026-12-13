@@ -274,6 +274,7 @@ fleet_vcs_store_ready() {
     return 69
   }
   fleet_store_id_assert "$1" || return 65
+  fleet_enroll_reconciled
 }
 
 # --- §8: the reconcile point, the conflicted-bookmark runbook, publication ---
@@ -612,6 +613,12 @@ fleet_vcs_publish() {
   # only line in the system that pushes. A guard in the callers is a guard the
   # next caller forgets.
   #
+  # Only the enrollment holding the writer lock and its internal retry may
+  # publish while that enrollment is pending.
+  case ${3:-} in
+    enrollment|no-recover) ;;
+    *) fleet_enroll_reconciled || return 75 ;;
+  esac
   # §10.6's private-remote gate first: it is about the remote, so it is cheaper
   # than the sweep and it is the one that must refuse before any content is
   # examined at all.
@@ -676,6 +683,8 @@ fleet_vcs_publish() {
   # this class: auth, network, a no-description refusal and every other rejection
   # stay fail-closed exactly as the guards above intend. `$3 == no-recover` is
   # the internal one-shot guard so the retry cannot itself re-enter the recovery.
+  # From this point a failed enrollment can no longer safely roll back.
+  if [ "${3:-}" = enrollment ]; then fleet_vcs_push_started=true; fi
   fleet_vcs_pusherr=$(jj -R "$1" git push --bookmark main 2>&1 >/dev/null) || {
     fleet_vcs_pushrc=$?
     case $fleet_vcs_pusherr in
