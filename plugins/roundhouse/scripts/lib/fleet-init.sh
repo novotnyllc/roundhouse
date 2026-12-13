@@ -163,8 +163,35 @@ fleet_enroll_block() {
   ' "$1"
 }
 
+fleet_enroll_clear_join() {
+  # A cascade gets its leaf names from the roster. Never follow a redirected
+  # joins directory or let a leaf name escape it.
+  fleet_host_name_ok "$2" && [ ! -L "$1/joins" ] || return 65
+  rm -f "$1/joins/$2.yaml"
+}
+
+fleet_enroll_join_pending() {
+  # fleet_enroll_join_pending <store> <name> [request key]
+  # A request can be replaced or withdrawn while the SSH proof is in flight.
+  # Check both the request and membership again before either side is written.
+  [ ! -L "$1/joins" ] && [ -f "$1/joins/$2.yaml" ] && [ ! -L "$1/joins/$2.yaml" ] || return 1
+  if [ "$#" -ge 3 ]; then
+    join_current=$(fleet_record_read "$1/joins/$2.yaml") || return 1
+    [ "$join_current" = "$3" ] || return 1
+  fi
+  join_roster=$(fleet_record_read "$(fleet_enroll_roster_path "$1")") || return 1
+  jq -es --arg host "$2" --arg key "${4:-}" '
+    length == 1 and (.[0] | (.durable | type == "object") and
+      all(.durable, .ephemeral, .retired;
+        if . == null then true else
+          type == "object" and (has($host) | not) and
+          ($key == "" or all(.[]; .key != $key))
+        end))
+  ' <<<"$join_roster" >/dev/null
+}
+
 fleet_enroll_retire() {
-  # fleet_enroll_retire <roster> <name> <at-commit>
+  # fleet_enroll_retire <roster> <name> <at-commit> [store]
   #
   # Revocation lives IN THE CHAIN, and position in history decides validity: the
   # block moves to `retired:` and the key's PAST commits stay good, because the
@@ -182,11 +209,12 @@ fleet_enroll_retire() {
     .retired[strenv(FLEET_ENROLL_NAME)].revoked_at_commit = strenv(FLEET_ENROLL_AT) |
     del(.durable[strenv(FLEET_ENROLL_NAME)]) |
     del(.ephemeral[strenv(FLEET_ENROLL_NAME)])
-  ' "$1"
+  ' "$1" || return 1
+  [ -z "${4:-}" ] || fleet_enroll_clear_join "$4" "$2"
 }
 
 fleet_enroll_cascade() {
-  # fleet_enroll_cascade <roster> <departing> <at-commit>
+  # fleet_enroll_cascade <roster> <departing> <at-commit> [store]
   #
   # Cascade survives as a default ACTION, not a rule: told "remove vireo", the
   # revocation commit also retires vireo's unexpired ephemera in the SAME
@@ -202,7 +230,7 @@ fleet_enroll_cascade() {
     select(.value.sponsor == strenv(FLEET_ENROLL_NAME)) | .key
   ' "$1" 2>/dev/null | while IFS= read -r fleet_enroll_leaf; do
     [ -n "$fleet_enroll_leaf" ] || continue
-    fleet_enroll_retire "$1" "$fleet_enroll_leaf" "$3"
+    fleet_enroll_retire "$1" "$fleet_enroll_leaf" "$3" "${4:-}" || return 1
   done
 }
 
@@ -702,7 +730,16 @@ fleet_enroll_seed_host_facts() {
       jq -c --argjson facts "$seed_facts" '$facts * .')"
 }
 
-fleet_add_command() (
+fleet_add_command() {
+  fleet_enroll_add '' "$@"
+}
+
+fleet_enroll_add() (
+  # Only the full pass provides a pending join. Explicit adds may re-enrol a
+  # retired machine and mint a key, neither of which a join may authorize.
+  add_join=$1
+  add_want=
+  shift
   # `roundhouse fleet-add HOST [--ephemeral --job J --ttl HOURS]` — §7.3a A and
   # D. Nothing is run on any other host; no human touches any other host.
   #
@@ -791,6 +828,19 @@ fi"
       exit 64
       ;;
   esac
+  add_roster=$(fleet_enroll_roster_path "$add_store")
+  if [ -n "$add_join" ]; then
+    [ "$add_join" = "$add_store/joins/$add_target.yaml" ] &&
+      [ ! -L "$add_store/joins" ] && [ ! -L "$add_join" ] || exit 65
+    add_request=$(fleet_record_read "$add_join") || exit 65
+    add_want=$(jq -ers --arg host "$add_target" --arg principal "$add_principal" \
+      --arg address "$add_ssh" '
+        select(length == 1) | .[0] |
+        select(.host == $host and .principal == $principal and .address == $address) |
+        .key | strings | select(test("^(ssh-|ecdsa-|sk-)[A-Za-z0-9@._+-]+ [A-Za-z0-9+/]+={0,2}\\z"))
+      ' <<<"$add_request") || exit 65
+    fleet_enroll_join_pending "$add_store" "$add_target" "$add_request" "$add_want" || exit 65
+  fi
   add_genesis=$(fleet_store_id "$add_store")
   add_remote=$(jj -R "$add_store" git remote list 2>/dev/null |
     awk '$1 == "origin" { print $2; exit }')
@@ -827,38 +877,68 @@ fi"
     add_pub=$add_tmp/leaf.pub
     fleet_enroll_proof_write "$add_principal" "$add_tmp/leaf" "$add_tmp/proof.sig"
   else
-    # The channel is authenticated against the machine this host will actually
-    # reach, so the known_hosts/tailscale lookup takes the transport
-    # destination — checking the roster name would grade a channel nobody uses.
+    # Check the actual SSH endpoint (the WSL sibling for an operated host)
+    # in every session, including the one that first writes the node key.
+    add_expected=$(jq -ers --arg host "$add_target" --arg dest "$add_ssh" '
+      select(length == 1) | .[0] |
+      .machines as $machines | $machines[$host] |
+      if .platform == "windows" then $machines[.wsl_interop_via] else . end |
+      select(.transport == "ssh" and .ssh_alias == $dest) |
+      select(.expected_hostname | type == "string" and test("^[A-Za-z0-9._-]+\\z")) |
+      select(.expected_user | type == "string" and test("^[A-Za-z0-9._@-]+\\z")) |
+      @sh "expected_hostname=\(.expected_hostname) expected_user=\(.expected_user)"
+    ' "$add_config") || {
+      printf 'roundhouse: %s needs an SSH destination with expected_hostname and expected_user in config.json\n' "$add_target" >&2
+      exit 65
+    }
+    # Grade the channel for that same transport alias.
     add_channel=$(fleet_enroll_channel_auth "$add_ssh")
-    # Mint only the key before the roster edit. The store bootstrap happens
-    # after the sponsor has the possession proof, so a failed CLI resolution
-    # cannot leave a rival genesis behind.
+    add_ssh_prologue="$add_expected
+if ! actual_hostname=\$(hostname) || ! actual_user=\$(id -un) ||
+   [ \"\$actual_hostname\" != \"\$expected_hostname\" ] || [ \"\$actual_user\" != \"\$expected_user\" ]; then
+  printf '%s\\n' 'roundhouse: SSH target identity does not match configured hostname/user' >&2
+  exit 65
+fi
+$add_ssh_prologue
+remote_identity=\$(fleet_identity_path)
+if [ -f \"\$remote_identity\" ]; then
+  yq eval-all -e '[.] | select(length == 1) | .[0] |
+    .store_id == \"$add_genesis\" and .principal == \"$add_principal\" and
+    .name == \"$add_target\" and .domain == \"$add_domain\"' \"\$remote_identity\" >/dev/null || {
+    printf '%s\\n' 'roundhouse: existing identity.yaml fields do not match this host/store; back it up before re-enrolling' >&2
+    exit 65
+  }
+fi"
+    add_pub=$add_tmp/leaf.pub
     ssh_run "$add_ssh" "$add_ssh_prologue
 set -e
 remote_signing_key=\$(fleet_signing_key_path)
-remote_ssh_keygen=\$(fleet_remote_ssh_keygen_path)
-mkdir -p \"\$(dirname \"\$remote_signing_key\")\"
-[ -f \"\$remote_signing_key\" ] ||
+if [ -z '${add_join:+join}' ] && [ ! -f \"\$remote_signing_key\" ]; then
+  remote_ssh_keygen=\$(fleet_remote_ssh_keygen_path)
+  mkdir -p \"\$(dirname \"\$remote_signing_key\")\"
   \"\$remote_ssh_keygen\" -q -t ed25519 -f \"\$remote_signing_key\" \\
     -N \"\" -C \"\" </dev/null
-" >/dev/null 2>&1 || :
-    ssh_run "$add_ssh" "$add_ssh_prologue
-remote_signing_key=\$(fleet_signing_key_path)
-cat \"\$remote_signing_key.pub\"" \
-      >"$add_tmp/leaf.pub" 2>/dev/null || :
-    add_pub=$add_tmp/leaf.pub
-    [ -s "$add_pub" ] || {
-      printf 'roundhouse: could not read a node key back from %s over the SSH lane; the newcomer holds a keypair and nothing else\n' \
-        "$add_ssh" >&2
-      exit 69
+fi
+cat \"\$remote_signing_key.pub\"" >"$add_pub" || exit 69
+    add_key=$(fleet_signer_entry "$add_pub")
+    [ -n "$add_key" ] && { [ -z "$add_join" ] || [ "$add_key" = "$add_want" ]; } || {
+      printf 'roundhouse: missing or mismatched node key from %s over the SSH lane\n' "$add_ssh" >&2
+      exit 65
     }
+    # A later SSH connection must still see the very key being sponsored.
+    add_ssh_prologue="$add_ssh_prologue
+$(declare -f fleet_signer_entry)
+remote_signing_key=\$(fleet_signing_key_path)
+[ -f \"\$remote_signing_key\" ] &&
+  [ \"\$(fleet_signer_entry \"\$remote_signing_key.pub\")\" = $(printf '%q' "$add_key") ] || exit 65"
     ssh_run "$add_ssh" \
       "$add_ssh_prologue
-remote_signing_key=\$(fleet_signing_key_path)
 remote_ssh_keygen=\$(fleet_remote_ssh_keygen_path)
 printf '%s' '$add_principal' | \"\$remote_ssh_keygen\" -Y sign -n $fleet_trust_enroll_namespace -f \"\$remote_signing_key\" 2>/dev/null" \
-      >"$add_tmp/proof.sig" 2>/dev/null || :
+      >"$add_tmp/proof.sig" || {
+      printf 'roundhouse: could not obtain the node possession proof from %s\n' "$add_ssh" >&2
+      exit 65
+    }
   fi
 
   # The possession proof, verified against the namespace that is NOT `git`. A
@@ -871,7 +951,6 @@ printf '%s' '$add_principal' | \"\$remote_ssh_keygen\" -Y sign -n $fleet_trust_e
     exit 65
   }
 
-  add_roster=$(fleet_enroll_roster_path "$add_store")
   if [ "$add_operated" = true ]; then
     add_keygen=$(system_ssh_keygen_path)
     fleet_signer_entry "$add_pub" >"$add_tmp/candidate.pub"
@@ -898,6 +977,8 @@ printf '%s' '$add_principal' | \"\$remote_ssh_keygen\" -Y sign -n $fleet_trust_e
 
   add_posture=
   if [ "$add_class" = durable ]; then
+    [ -z "$add_join" ] ||
+      fleet_enroll_join_pending "$add_store" "$add_target" "$add_request" "$add_want" || exit 65
     [ -z "$add_remote" ] || fleet_validate_fetch_url "$add_remote" || {
       printf 'roundhouse: the fleet store remote is unusable; the newcomer was not recorded\n' >&2
       exit 64
@@ -906,21 +987,8 @@ printf '%s' '$add_principal' | \"\$remote_ssh_keygen\" -Y sign -n $fleet_trust_e
     add_bootstrap=$(ssh_run "$add_ssh" "$add_ssh_prologue
 set -e
 remote_store=\$(fleet_store_path)
-remote_identity=\$(fleet_identity_path)
-mkdir -p \"\$(dirname \"\$remote_identity\")\"
-if [ -f \"\$remote_identity\" ]; then
-  identity_store_id=\$(yq -r '.store_id // \"\"' \"\$remote_identity\" 2>/dev/null || :)
-  identity_principal=\$(yq -r '.principal // \"\"' \"\$remote_identity\" 2>/dev/null || :)
-  identity_name=\$(yq -r '.name // \"\"' \"\$remote_identity\" 2>/dev/null || :)
-  identity_domain=\$(yq -r '.domain // \"\"' \"\$remote_identity\" 2>/dev/null || :)
-  [ \"\$identity_store_id\" = '$add_genesis' ] &&
-    [ \"\$identity_principal\" = '$add_principal' ] &&
-    [ \"\$identity_name\" = '$add_target' ] &&
-    [ \"\$identity_domain\" = '$add_domain' ] || {
-    printf '%s\n' 'roundhouse: existing identity.yaml fields do not match this host/store; back it up before re-enrolling' >&2
-    exit 65
-  }
-else
+if [ ! -f \"\$remote_identity\" ]; then
+  mkdir -p \"\$(dirname \"\$remote_identity\")\"
   printf 'store_id: %s\nprincipal: %s\nname: %s\ndomain: %s\n' \
     '$add_genesis' '$add_principal' '$add_target' '$add_domain' \
     >\"\$remote_identity\"
@@ -947,11 +1015,18 @@ fi
         "$add_target" "$add_ssh" "$add_bootstrap" >&2
       exit 69
     }
+    # An inconclusive visibility probe remains a warning. A changed endpoint
+    # or key detected by the prologue must stop the roster write.
     add_posture=$(ssh_run "$add_ssh" "$add_ssh_prologue
-\"\$rh\" fleet-verify-remote 2>&1" 2>&1) || add_posture=
+\"\$rh\" fleet-verify-remote 2>&1 || exit 1" 2>&1) || {
+      [ "$?" -ne 65 ] || exit 65
+      add_posture=
+    }
   fi
 
-  fleet_enroll_roster_touch "$add_roster"
+  [ -z "$add_join" ] ||
+    fleet_enroll_join_pending "$add_store" "$add_target" "$add_request" "$add_want" || exit 65
+  fleet_enroll_roster_touch "$add_roster" || exit 65
   add_now=$(fleet_now)
   if [ "$add_class" = ephemeral ]; then
     fleet_enroll_block "$add_roster" ephemeral "$add_target" "$(jq -cn \
@@ -967,14 +1042,15 @@ fi
       --arg key "$(fleet_signer_entry "$add_pub")" --arg by "$add_host" \
       --arg channel "$add_channel" --arg at "$add_now" \
       '{principal:$principal, key:$key, enrolled_by:$by,
-        channel_auth:$channel, enrolled_at:$at}')"
+        channel_auth:$channel, enrolled_at:$at}')" || exit 65
     fleet_enroll_seed_host_facts "$add_store" "$add_target" || {
       printf 'roundhouse: could not seed hosts/%s.yaml for the re-add\n' \
         "$add_target" >&2
       exit 65
     }
   fi
-  fleet_enroll_bump "$add_roster"
+  fleet_enroll_clear_join "$add_store" "$add_target" || exit 65
+  fleet_enroll_bump "$add_roster" || exit 65
 
   # EVERY roster change alerts on every host, always, and leads the recap. On a
   # five-host fleet this is a two-to-three-times-a-year event: if it fires and
@@ -1003,7 +1079,7 @@ fi
   fi
 
   add_commit=$(fleet_enroll_commit "$add_store" "$add_host" \
-    "enrol $add_target as $add_principal ($add_class, channel_auth $add_channel)")
+    "enrol $add_target as $add_principal ($add_class, channel_auth $add_channel)") || exit 65
   # ENROLLMENT IS NOT COMPLETE UNTIL THE SPONSOR'S COMMIT IS ON `main@origin`.
   # That is what makes the ancestry property true — a host cannot possess a
   # newcomer's commit without possessing the commit that enrolled it — so
@@ -1175,48 +1251,22 @@ fleet_join_command() (
 )
 
 fleet_enroll_process_joins() {
-  # fleet_enroll_process_joins <store> <host> — the enrolled side of B, run by
-  # the full pass. IT DOES NOT TRUST joins/<h>.yaml: it SSHes to the address and
-  # confirms the same pubkey is present on that machine. Unreachable holds the
-  # request, alerts, and retries next run.
-  [ -d "$1/joins" ] || return 0
+  # A join is an untrusted hint. Only a new name may use this path, and
+  # enrollment must prove the requested key at the configured destination.
+  [ -d "$1/joins" ] && [ ! -L "$1/joins" ] || return 0
   for fleet_enroll_join in "$1"/joins/*.yaml; do
-    [ -f "$fleet_enroll_join" ] || continue
-    # EVERY FIELD OF joins/<h>.yaml IS HOSTILE. §7.3a B: the file is written by
-    # a NON-MEMBER over a channel the fleet does not yet trust and signs as
-    # `unknown`; the whole point of the record being inert is that nothing acts
-    # on it un-validated. Both the file name (→ the `who` fallback destination
-    # and `fleet-add` argv) and `.address` (→ the ssh destination) reach an argv
-    # here, so each is refused against the same strict host/IP allowlist every
-    # other ssh destination in this file passes — a leading `-`, a metacharacter
-    # or an option-shaped value is refused and ALERTED, never executed. This is
-    # the sink §7.12.5 assumed unreachable ("a hub credential yields no code
-    # execution"); it was reachable because nothing validated the address.
-    fleet_enroll_who=$(basename "$fleet_enroll_join" .yaml)
+    [ -f "$fleet_enroll_join" ] && [ ! -L "$fleet_enroll_join" ] || continue
+    fleet_enroll_who=${fleet_enroll_join##*/}
+    fleet_enroll_who=${fleet_enroll_who%.yaml}
     fleet_host_name_ok "$fleet_enroll_who" || {
       fleet_alert_write "$1" "$2" join-unverified join-invalid-name \
         "a joins/ file name is not a valid host and was refused, not executed" || :
       continue
     }
-    fleet_enroll_want=$(yq -r '.key // ""' "$fleet_enroll_join" 2>/dev/null)
-    [ -n "$fleet_enroll_want" ] || continue
-    fleet_enroll_addr=$(yq -r '.address // ""' "$fleet_enroll_join" 2>/dev/null)
-    fleet_enroll_dest=${fleet_enroll_addr:-$fleet_enroll_who}
-    fleet_host_name_ok "$fleet_enroll_dest" || {
+    fleet_enroll_join_pending "$1" "$fleet_enroll_who" || continue
+    fleet_enroll_add "$fleet_enroll_join" "$fleet_enroll_who" >/dev/null 2>&1 ||
       fleet_alert_write "$1" "$2" join-unverified "join-$fleet_enroll_who" \
-        "joins/$fleet_enroll_who.yaml carries an unusable address and was refused, not executed" || :
-      continue
-    }
-    fleet_enroll_saw=$(ssh_run "$fleet_enroll_dest" \
-      'cat "$HOME/.ssh/roundhouse_node_ed25519.pub"' 2>/dev/null |
-      fleet_signer_entry /dev/stdin 2>/dev/null) || fleet_enroll_saw=
-    if [ "$fleet_enroll_saw" != "$fleet_enroll_want" ]; then
-      fleet_alert_write "$1" "$2" join-unverified "join-$fleet_enroll_who" \
-        "joins/$fleet_enroll_who.yaml is unverified: the address did not answer with the same key; retrying next run" ||
-        :
-      continue
-    fi
-    fleet_add_command "$fleet_enroll_who" >/dev/null 2>&1 || :
+        "joins/$fleet_enroll_who.yaml could not be verified and enrolled; check the configured SSH identity, address and key" || :
   done
 }
 
@@ -1300,8 +1350,8 @@ fleet_remove_command() (
   [ -z "$remove_receipt" ] ||
     fleet_trust_authority_receipt_verify_and_consume "$remove_receipt" \
       fleet-remove "$remove_target" || exit $?
-  fleet_enroll_cascade "$remove_roster" "$remove_target" "$remove_head"
-  fleet_enroll_retire "$remove_roster" "$remove_target" "$remove_head"
+  fleet_enroll_cascade "$remove_roster" "$remove_target" "$remove_head" "$remove_store"
+  fleet_enroll_retire "$remove_roster" "$remove_target" "$remove_head" "$remove_store"
   fleet_enroll_bump "$remove_roster"
   rm -f "$remove_store/hosts/$remove_target.yaml"
   rm -rf "$remove_store/hosts/$remove_target"
@@ -1440,7 +1490,7 @@ fleet_reconstitute_command() (
         old_key_revoked_at_commit:$commit}')"
   # Retire FIRST, so the old block's key lands in `retired:` before the new one
   # takes its name, then re-add under the same name and reparent its orphans.
-  fleet_enroll_retire "$recon_roster" "$recon_target" "$recon_head"
+  fleet_enroll_retire "$recon_roster" "$recon_target" "$recon_head" "$recon_store"
   fleet_enroll_block "$recon_roster" durable "$recon_target" "$(jq -cn \
     --arg principal "$recon_principal" \
     --arg key "$(fleet_signer_entry "$recon_tmp/new.pub")" \

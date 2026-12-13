@@ -42,6 +42,7 @@ for reenroll_arg; do
   reenroll_destination=$reenroll_remote_command
   reenroll_remote_command=$reenroll_arg
 done
+printf '%s\n' "$reenroll_destination" >>"$ROUNDHOUSE_REENROLL_LOG"
 [ -z "${ROUNDHOUSE_REENROLL_EXPECT_DEST:-}" ] ||
   [ "$reenroll_destination" = "$ROUNDHOUSE_REENROLL_EXPECT_DEST" ] || exit 1
 export HOME="$ROUNDHOUSE_REENROLL_NODE_HOME"
@@ -86,10 +87,12 @@ SH
     export ROUNDHOUSE_SELFTEST=1
     export ROUNDHOUSE_REENROLL_CLI="$cli"
     export ROUNDHOUSE_REENROLL_NODE_HOME="$node_home"
+    export ROUNDHOUSE_REENROLL_LOG="$reenroll_root/ssh.log"
+    export ROUNDHOUSE_REENROLL_EXPECT_DEST=station-ssh
     export ROUNDHOUSE_REENROLL_NODE_BIN="$(dirname "$real_jj"):$tmp/bin:/usr/bin:/bin"
 
     cat >"$ROUNDHOUSE_CONFIG" <<'JSON'
-{"version":1,"machines":{"hub":{"platform":"macos","transport":"local","groups":["durable"],"package_managers":["homebrew"]},"mac-studio":{"ssh_alias":"mac-studio","platform":"macos","transport":"ssh","groups":["durable"]}}}
+{"version":1,"machines":{"hub":{"platform":"macos","transport":"local","groups":["durable"],"package_managers":["homebrew"]},"mac-studio":{"ssh_alias":"station-ssh","platform":"macos","transport":"ssh","groups":["durable"]}}}
 JSON
     printf 'name: hub\ndomain: fleet.example.invalid\n' \
       >"$hub_home/.config/roundhouse/identity.yaml"
@@ -146,6 +149,99 @@ YAML
 JSON
     mkdir -p "$(dirname "$node_identity")"
 
+    # A fresh identity file is sponsor-written, so only the native machine
+    # identity can catch a stale SSH alias before even the key is minted.
+    cp "$hub_store/trust/signers.yaml" "$reenroll_root/before-add"
+    for mismatch in missing hostname user; do
+      jq --arg hostname "$(hostname)" --arg user "$(id -un)" --arg mismatch "$mismatch" '
+        .machines["mac-studio"] |=
+          (if $mismatch == "missing" then . else
+            .expected_hostname = (if $mismatch == "hostname" then "other-host" else $hostname end) |
+            .expected_user = (if $mismatch == "user" then "other-user" else $user end)
+          end)' "$ROUNDHOUSE_CONFIG" >"$reenroll_root/mismatch.json"
+      if ROUNDHOUSE_CONFIG="$reenroll_root/mismatch.json" "$cli" fleet-add mac-studio >/dev/null 2>&1; then
+        fail "fresh enrollment accepted $mismatch identity"
+      fi
+      [ ! -e "$node_home/.ssh/roundhouse_node_ed25519" ] && [ ! -e "$node_identity" ] &&
+        [ ! -e "$node_store" ] && [ ! -e "$hub_store/hosts/mac-studio.yaml" ] &&
+        cmp -s "$hub_store/trust/signers.yaml" "$reenroll_root/before-add" ||
+        fail "fresh enrollment wrote before refusing $mismatch identity"
+    done
+    jq --arg hostname "$(hostname)" --arg user "$(id -un)" '
+      .machines["mac-studio"] += {expected_hostname:$hostname,expected_user:$user}
+    ' "$ROUNDHOUSE_CONFIG" >"$reenroll_root/verified.json"
+    export ROUNDHOUSE_CONFIG="$reenroll_root/verified.json"
+
+    # A join can nominate only the configured endpoint, under its own name
+    # and principal. Even there, the request cannot mint or substitute a key.
+    (
+      join_home=$reenroll_root/joiner
+      cp -R "$node_home" "$join_home"
+      export ROUNDHOUSE_REENROLL_NODE_HOME="$join_home"
+      export ROUNDHOUSE_REENROLL_EXPECT_DEST=joiner-ssh
+      jq '.machines.joiner = (.machines["mac-studio"] | .ssh_alias = "joiner-ssh")' \
+        "$ROUNDHOUSE_CONFIG" >"$reenroll_root/join-config.json"
+      export ROUNDHOUSE_CONFIG="$reenroll_root/join-config.json"
+      printf '%s\n' '{"version":1,"machines":{"joiner":{"platform":"macos","transport":"local"}}}' \
+        >"$join_home/.config/roundhouse/config.json"
+      join_key="$join_home/.ssh/roundhouse_node_ed25519"
+      join_identity="$join_home/.config/roundhouse-custom/identity.yaml"
+      join_path="$hub_store/joins/joiner.yaml"
+      mkdir -p "$hub_store/joins"
+      join_request='{"host":"joiner","principal":"joiner@fleet.example.invalid","address":"joiner-ssh","key":"ssh-ed25519 AAAAfake"}'
+      : >"$ROUNDHOUSE_REENROLL_LOG"
+      for field in host principal address; do
+        jq --arg field "$field" '.[$field] = "other"' <<<"$join_request" >"$join_path"
+        fleet_enroll_process_joins "$hub_store" hub
+        [ ! -s "$ROUNDHOUSE_REENROLL_LOG" ] || fail "join with mismatched $field reached SSH"
+      done
+      jq --arg key "$(fleet_signer_entry "$ROUNDHOUSE_FLEET_SIGNING_KEY.pub")" \
+        '.key = $key' <<<"$join_request" >"$join_path"
+      fleet_enroll_process_joins "$hub_store" hub
+      [ ! -s "$ROUNDHOUSE_REENROLL_LOG" ] || fail "join reusing an active key reached SSH"
+      printf '%s\n' "$join_request" >"$join_path"
+      fleet_enroll_process_joins "$hub_store" hub
+      [ ! -f "$join_key" ] || fail "an unverified join minted a node key"
+      fleet_enroll_keygen "$join_key"
+      fleet_enroll_process_joins "$hub_store" hub
+      [ ! -e "$join_identity" ] && [ -f "$join_path" ] &&
+        cmp -s "$hub_store/trust/signers.yaml" "$reenroll_root/before-add" ||
+        fail "join with mismatched key reached bootstrap or enrollment"
+      join_public=$(fleet_signer_entry "$join_key.pub")
+      jq --arg key "$join_public" '.key = $key' <<<"$join_request" >"$join_path"
+
+      # A proof belongs to one outstanding request and one node key. Replace
+      # each in turn after signing, before the next connection can bootstrap.
+      for changed in request key; do
+        (
+          ssh() {
+            "$tmp/bin/ssh" "$@" || return $?
+            case "${!#}" in
+              *'-Y sign -n roundhouse-enroll'*)
+                if [ "$changed" = request ]; then
+                  printf '%s\n' "$join_request" >"$join_path"
+                else
+                  cp "$ROUNDHOUSE_FLEET_SIGNING_KEY.pub" "$join_key.pub"
+                fi
+                : >"$reenroll_root/swapped-$changed"
+                ;;
+            esac
+          }
+          fleet_enroll_process_joins "$hub_store" hub
+        )
+        [ -f "$reenroll_root/swapped-$changed" ] && [ -f "$join_path" ] &&
+          [ ! -e "$join_identity" ] &&
+          cmp -s "$hub_store/trust/signers.yaml" "$reenroll_root/before-add" ||
+          fail "join with replaced $changed reached bootstrap or enrollment"
+        printf '%s\n' "$join_public" >"$join_key.pub"
+        jq --arg key "$join_public" '.key = $key' <<<"$join_request" >"$join_path"
+      done
+      fleet_enroll_process_joins "$hub_store" hub
+      [ ! -e "$join_path" ] && [ -f "$join_identity" ] &&
+        [ "$(yq -r '.durable.joiner.key' "$hub_store/trust/signers.yaml")" = "$join_public" ] ||
+        fail "matching join did not consume the request and enroll the verified key"
+    )
+
     # First add proves the new bootstrap against a host with no identity and
     # no store. The remote probe is intentionally inconclusive;
     # fleet-add must record the posture warning rather than arm a surprise
@@ -165,7 +261,28 @@ JSON
     # Retire through the real verb, then wipe only the remote store. Identity
     # survives, matching the mac-studio failure; the next add is the sanctioned
     # re-enrollment rather than a hand-edited reviewed ref.
-    "$cli" fleet-remove mac-studio >/dev/null
+    fleet_enroll_keygen "$reenroll_root/leaf"
+    fleet_enroll_block "$hub_store/trust/signers.yaml" ephemeral leaf "$(jq -cn \
+      --arg key "$(fleet_signer_entry "$reenroll_root/leaf.pub")" \
+      '{key:$key, principal:"leaf@fleet.example.invalid", sponsor:"mac-studio"}')"
+    for state in active retired; do
+      for member in mac-studio leaf; do
+        jq -cn --arg host "$member" --arg key "$(fleet_signer_entry "$node_home/.ssh/roundhouse_node_ed25519.pub")" \
+          '{host:$host, principal:($host+"@fleet.example.invalid"), address:"station-ssh", key:$key}' \
+          >"$hub_store/joins/$member.yaml"
+      done
+      (
+        fleet_enroll_add() { : >"$reenroll_root/replayed"; }
+        fleet_enroll_process_joins "$hub_store" hub
+      )
+      [ ! -e "$reenroll_root/replayed" ] || fail "a join replay reached enrollment for an $state member"
+      if [ "$state" = active ]; then
+        "$cli" fleet-remove mac-studio >/dev/null
+        [ ! -e "$hub_store/joins/mac-studio.yaml" ] && [ ! -e "$hub_store/joins/leaf.yaml" ] ||
+          fail "retirement left a sponsor or cascaded leaf join behind"
+      fi
+    done
+    rm "$hub_store/joins/leaf.yaml"
     [ ! -e "$hub_store/hosts/mac-studio.yaml" ] ||
       fail "retire left the durable host layer behind"
     mv "$node_store" "$node_store.wiped"
@@ -183,8 +300,12 @@ JSON
       fail "re-add accepted a preserved identity with stale name/principal"
     [ ! -d "$node_store/.jj" ] ||
       fail "identity mismatch cloned the store before refusing enrollment"
+    printf '%s\n' '---' >>"$node_identity"
     printf 'name: mac-studio\ndomain: fleet.example.invalid\nstore_id: %s\nprincipal: mac-studio@fleet.example.invalid\n' \
-      "$reenroll_genesis" >"$node_identity"
+      "$reenroll_genesis" >>"$node_identity"
+    if "$cli" fleet-add mac-studio >/dev/null 2>&1 || [ -e "$node_store" ]; then
+      fail "re-add accepted conflicting identity documents"
+    fi
 
     # A preserved identity must also carry the same pinned domain. Missing or
     # stale domain data must refuse before the wiped store can be cloned.
@@ -204,6 +325,7 @@ JSON
       printf '%s\n' "$reenroll_second" >&2
       fail "re-add did not bootstrap the wiped store from the hub"
     }
+    [ ! -e "$hub_store/joins/mac-studio.yaml" ] || fail "explicit re-add left a stale join behind"
     [ -d "$node_store/.jj" ] || fail "re-add did not clone the published hub history"
     [ -f "$hub_store/hosts/mac-studio.yaml" ] ||
       fail "re-add did not seed hosts/mac-studio.yaml"
@@ -271,6 +393,7 @@ JSON
     # other destination for the rest of the test.
     jq '.machines["mac-studio"] |= (.platform = "wsl" | .ssh_alias = "wsl-station") |
         .machines["native-win"] = {platform:"windows", transport:"codex-remote-control",
+          expected_hostname:"windows-host", expected_user:"windows-user",
           codex_host:"fixture-windows", wsl_interop_via:"mac-studio", groups:["durable"]} |
         .machines["invalid-win"] = {platform:"windows", wsl_interop_via:"hub"}' \
       "$ROUNDHOUSE_CONFIG" >"$reenroll_root/operated.json"
@@ -293,6 +416,14 @@ JSON
       fail "invalid Windows interop sibling did not refuse before enrollment"
 
     cp "$hub_store/trust/signers.yaml" "$reenroll_root/roster-before-copy"
+    jq '.machines["mac-studio"].expected_user = "other-wsl-user"' \
+      "$ROUNDHOUSE_CONFIG" >"$reenroll_root/wrong-sibling.json"
+    refused_status=0
+    ROUNDHOUSE_CONFIG="$reenroll_root/wrong-sibling.json" "$cli" fleet-add native-win \
+      >/dev/null 2>&1 || refused_status=$?
+    [ "$refused_status" -eq 69 ] && [ ! -e "$operated_key" ] && [ ! -e "$operated_root" ] &&
+      cmp -s "$hub_store/trust/signers.yaml" "$reenroll_root/roster-before-copy" ||
+      fail "operated enrollment did not verify the WSL sibling before key creation"
     for copied_key in "$sibling_key" "$ROUNDHOUSE_FLEET_SIGNING_KEY"; do
       cp "$copied_key" "$operated_key"
       printf '%s changed-comment\n' "$(fleet_signer_entry "$copied_key.pub")" >"$operated_key.pub"
