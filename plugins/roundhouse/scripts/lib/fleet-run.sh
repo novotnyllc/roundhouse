@@ -5218,8 +5218,11 @@ EOF
         homebrew | linuxbrew)
           printf '%s\n' "$full_name" >>"$full_pkg_tmp/brew"
           ;;
-        winget) winget upgrade --id "$(printf '%s\n' "$full_resolved" | jq -r '.name')" \
-          --silent --accept-package-agreements --accept-source-agreements >/dev/null 2>&1 </dev/null || : ;;
+        winget)
+          if ! fleet_winget_change upgrade "$full_name"; then
+            printf '  hold  packages.%s — WinGet could not verify or perform a non-elevated user upgrade\n' "$full_package"
+          fi
+          ;;
         scoop) scoop update "$(printf '%s\n' "$full_resolved" | jq -r '.name')" >/dev/null 2>&1 </dev/null || : ;;
         npm)
           # Never under a runtime a failed switch left unverified (above).

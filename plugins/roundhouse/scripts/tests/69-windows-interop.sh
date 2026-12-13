@@ -112,7 +112,7 @@ ROUNDHOUSE_CONFIG="$interop_config" "$cli" worker-config test-windows inventory 
 # Local refusals: nothing may reach the target for a malformed, tampered, or
 # misconfirmed plan. These need no pwsh: the lane must refuse before launch.
 cat >"$tmp/interop-unsealed-plan.json" <<'JSON'
-{"schema":"roundhouse.plan","schema_version":2,"plan_id":"plan-0000000000000000","domain":"updates","target":"test-windows","operations":[{"type":"package-upgrade","kind":"package","id":"winget:Example.Package","candidate_version":"2.0.0","argv":["winget","upgrade","--id","Example.Package","--exact","--version","2.0.0","--accept-package-agreements","--accept-source-agreements","--disable-interactivity"]}],"required_section":"packages","planning_snapshot_id":"x","planning_observed_at":"2026-01-01T00:00:00Z","configuration_digest":{"algorithm":"sha256","value":"0000000000000000000000000000000000000000000000000000000000000000"},"worker_configuration_digest":{"algorithm":"sha256","value":"0000000000000000000000000000000000000000000000000000000000000000"},"precondition_digest":{"algorithm":"sha256","value":"0000000000000000000000000000000000000000000000000000000000000000"},"required_executor":{"plugin":"roundhouse","marketplace":"novotnyllc","version":"0.0.0","integrity_manifest_sha256":"0000000000000000000000000000000000000000000000000000000000000000","files":[]},"plan_digest":{"algorithm":"sha256","value":"0000000000000000000000000000000000000000000000000000000000000000"},"created_at":"2026-01-01T00:00:00Z"}
+{"schema":"roundhouse.plan","schema_version":2,"plan_id":"plan-0000000000000000","domain":"updates","target":"test-windows","operations":[{"type":"package-upgrade","kind":"package","id":"winget:Example.Package","candidate_version":"2.0.0","argv":["winget","upgrade","--id","Example.Package","--exact","--version","2.0.0","--scope","user","--accept-package-agreements","--accept-source-agreements","--disable-interactivity"]}],"required_section":"packages","planning_snapshot_id":"x","planning_observed_at":"2026-01-01T00:00:00Z","configuration_digest":{"algorithm":"sha256","value":"0000000000000000000000000000000000000000000000000000000000000000"},"worker_configuration_digest":{"algorithm":"sha256","value":"0000000000000000000000000000000000000000000000000000000000000000"},"precondition_digest":{"algorithm":"sha256","value":"0000000000000000000000000000000000000000000000000000000000000000"},"required_executor":{"plugin":"roundhouse","marketplace":"novotnyllc","version":"0.0.0","integrity_manifest_sha256":"0000000000000000000000000000000000000000000000000000000000000000","files":[]},"plan_digest":{"algorithm":"sha256","value":"0000000000000000000000000000000000000000000000000000000000000000"},"created_at":"2026-01-01T00:00:00Z"}
 JSON
 chmod 600 "$tmp/interop-unsealed-plan.json"
 : >"$SSH_COMMAND_LOG"
@@ -339,14 +339,16 @@ SH
   [ ! -e "$tmp/interop-stale-verifier-ran" ] || fail "interop executed an installed verifier whose bytes did not match"
   interop_stage_clean stale-verifier
 
-  # Sealed apply. The fixture executor is a copy of this release whose only
-  # change lets apply-windows.ps1 run off Windows; the controller and the
+  # Sealed apply. Simulate the Windows platform and token on POSIX. The controller and the
   # "installed" Windows executor are that same copy, so verification is real.
   interop_executor="$tmp/interop-executor"
   mkdir -p "$interop_executor"
   cp -R "$plugin_cache/." "$interop_executor/"
   interop_before=$(shasum -a 256 "$interop_executor/scripts/apply-windows.ps1")
-  sed 's/if (-not \$IsWindows -or \$Machine.platform -ne "windows" -or/if ($Machine.platform -ne "windows" -or/' \
+  sed -e 's/if (-not \$IsWindows -or \$Machine.platform -ne "windows" -or/if ($Machine.platform -ne "windows" -or/' \
+    -e '/^function Test-ProcessElevated {/a\
+    return $env:INTEROP_ELEVATED -eq "1"
+' \
     "$interop_executor/scripts/apply-windows.ps1" >"$tmp/interop-apply-windows.ps1"
   cat "$tmp/interop-apply-windows.ps1" >"$interop_executor/scripts/apply-windows.ps1"
   [ "$(shasum -a 256 "$interop_executor/scripts/apply-windows.ps1")" != "$interop_before" ] ||
@@ -366,7 +368,7 @@ SH
     --section packages --output "$tmp/interop-plan-snapshot.jsonl" ||
     fail "interop planning inventory did not complete"
   cat >"$tmp/interop-package-draft.json" <<'JSON'
-{"domain":"updates","target":"test-windows","operations":[{"type":"package-upgrade","kind":"package","id":"winget:Example.Package","candidate_version":"2.0.0","argv":["winget","upgrade","--id","Example.Package","--exact","--version","2.0.0","--accept-package-agreements","--accept-source-agreements","--disable-interactivity"]}]}
+{"domain":"updates","target":"test-windows","operations":[{"type":"package-upgrade","kind":"package","id":"winget:Example.Package","candidate_version":"2.0.0","argv":["winget","upgrade","--id","Example.Package","--exact","--version","2.0.0","--scope","user","--accept-package-agreements","--accept-source-agreements","--disable-interactivity"]}]}
 JSON
   # With neither a Codex control project nor an interop sibling there is no
   # native lane, so sealing refuses; either one is enough.
@@ -418,6 +420,23 @@ JSON
   [ ! -e "$tmp/interop-no-executor-result.jsonl" ] && [ ! -e "$WINGET_STATE_FILE" ] ||
     fail "interop apply mutated or reported despite an executor mismatch"
   interop_stage_clean apply-no-executor
+
+  # The same user-scoped plan must hold before launch if the installed
+  # scope changes or the WSL sibling now supplies an elevated token.
+  for interop_change in WINGET_SCOPE=machine INTEROP_ELEVATED=1; do
+    if env "$interop_change" ROUNDHOUSE_CONFIG="$interop_config" "$interop_cli" apply-interop-plan \
+      "$tmp/interop-plan.json" "$interop_plan_id" "$tmp/interop-held-result.jsonl" \
+      2>"$tmp/interop-held.err"; then
+      fail "interop upgraded despite $interop_change"
+    fi
+    [ ! -e "$WINGET_STATE_FILE" ] && [ ! -e "$tmp/interop-held-result.jsonl" ] ||
+      fail "interop launched an upgrade despite $interop_change"
+    case $interop_change in
+      WINGET_SCOPE=*) assert_contains "$(cat "$tmp/interop-held.err")" 'Target state changed after planning' ;;
+      INTEROP_ELEVATED=*) assert_contains "$(cat "$tmp/interop-held.err")" 'require a non-elevated session' ;;
+    esac
+    interop_stage_clean apply-held
+  done
 
   # A result the worker did not bind to this plan is not success, even when
   # the envelope says completed; nor is an envelope beside a forged second one.

@@ -1263,13 +1263,13 @@ SH
   jq -c 'if .kind == "package" and .id == "winget:OpenJS.NodeJS" then
     .data.candidate_version = "26.8.0" | .data.update_available = true else . end' \
     "$tmp/node-windows.jsonl" >"$tmp/node-windows-candidate.jsonl"
-  printf '%s\n' '{"domain":"updates","target":"test-windows","operations":[{"type":"package-upgrade","kind":"package","id":"winget:OpenJS.NodeJS","candidate_version":"26.8.0","argv":["winget","upgrade","--id","OpenJS.NodeJS","--exact","--version","26.8.0","--accept-package-agreements","--accept-source-agreements","--disable-interactivity"]}]}' \
+  printf '%s\n' '{"domain":"updates","target":"test-windows","operations":[{"type":"package-upgrade","kind":"package","id":"winget:OpenJS.NodeJS","candidate_version":"26.8.0","argv":["winget","upgrade","--id","OpenJS.NodeJS","--exact","--version","26.8.0","--scope","user","--accept-package-agreements","--accept-source-agreements","--disable-interactivity"]}]}' \
     >"$tmp/node-windows-draft.json"
   if "$cli" seal-plan "$tmp/node-windows-draft.json" "$tmp/node-windows-candidate.jsonl" \
     "$tmp/node-windows-plan.json" >"$tmp/node-windows-seal.log" 2>&1; then
     fail "a machine-scope Windows Node upgrade sealed on the ordinary lane"
   fi
-  assert_contains "$(cat "$tmp/node-windows-seal.log")" 'hold: Node.js (winget OpenJS.NodeJS) is installed machine-wide'
+  assert_contains "$(cat "$tmp/node-windows-seal.log")" 'ordinary WinGet upgrades require verified user scope'
   jq -c 'if .kind == "package" and .id == "winget:OpenJS.NodeJS" then .data.install_scope = "user" else . end' \
     "$tmp/node-windows-candidate.jsonl" >"$tmp/node-windows-user.jsonl"
   "$cli" seal-plan "$tmp/node-windows-draft.json" "$tmp/node-windows-user.jsonl" \

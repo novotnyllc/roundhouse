@@ -1114,6 +1114,56 @@ fleet_user_space_manager() {
   return 1
 }
 
+fleet_winget_user_context() (
+  # Native Windows and WSL may both reach WinGet. Check the Windows token,
+  # never the POSIX uid, and hold if its elevation cannot be determined.
+  for win_ps in pwsh.exe powershell.exe pwsh; do
+    command -v "$win_ps" >/dev/null 2>&1 || continue
+    win_token=$(bounded_query "$win_ps" -NoLogo -NoProfile -NonInteractive -Command '
+      $ErrorActionPreference = "Stop"
+      $principal = [Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
+      if ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { exit 1 }
+      Write-Output "unelevated"' 2>/dev/null </dev/null) || exit 75
+    [ "${win_token%$'\r'}" = unelevated ] || exit 75
+    exit 0
+  done
+  exit 75
+)
+
+fleet_winget_change() (
+  # install can implicitly upgrade. Only a proven absence may skip the
+  # existing-package checks, and then forbid that implicit upgrade.
+  verb=$1 name=$2 version=${3:-}
+  fleet_winget_user_context || exit 75
+  set -- --id "$name" --exact --accept-source-agreements --disable-interactivity
+  installed=$(bounded_query winget list "$@" 2>&1 </dev/null) || exit 75
+  absent='No installed package found matching input criteria.'
+  if [ "${installed%$'\r'}" = "$absent" ]; then
+    [ "$verb" = install ] || exit 75
+    set -- "$@" --no-upgrade
+  else
+    # Require one exact, unambiguous row and the same row under user
+    # scope. A failed query, warning or second registration is a hold.
+    printf '%s\n' "$installed" | LC_ALL=C awk -v id="$name" '
+      { sub(/\r$/, "") }
+      NR == 1 && /^Name +Id +Version( +Available)?( +Source)? *$/ {
+        start = index($0, "Id"); width = index($0, "Version") - start
+      }
+      NR == 2 && /^---+ *$/ { separator = 1 }
+      NR == 3 && start && width > 0 {
+        field = substr($0, start, width)
+        match_id = sub(/ +$/, "", field) && field == id && substr($0, start + width, 1) ~ /[^ ]/
+      }
+      END { exit !(NR == 3 && separator && match_id) }' || exit 75
+    user=$(bounded_query winget list "$@" --scope user 2>&1 </dev/null) || exit 75
+    [ "$user" = "$installed" ] || exit 75
+    machine=$(bounded_query winget list "$@" --scope machine 2>&1 </dev/null) || exit 75
+    [ "${machine%$'\r'}" = "$absent" ] || exit 75
+  fi
+  [ -z "$version" ] || set -- "$@" --version "$version"
+  bounded_verb winget "$verb" "$@" --scope user --silent --accept-package-agreements >/dev/null 2>&1 </dev/null
+)
+
 fleet_install_package() {
   # fleet_install_package MANAGER NAME CASK [VERSION] — one user-space install,
   # silent on success. Attributes ride through from the definition, so a new
@@ -1142,16 +1192,7 @@ fleet_install_package() {
         bounded_verb brew install "$2" >/dev/null 2>&1 </dev/null
       fi
       ;;
-    winget)
-      if [ -n "${4:-}" ]; then
-        bounded_verb winget install --id "$2" --version "$4" --silent \
-          --accept-package-agreements --accept-source-agreements \
-          >/dev/null 2>&1 </dev/null
-      else
-        bounded_verb winget install --id "$2" --silent --accept-package-agreements \
-          --accept-source-agreements >/dev/null 2>&1 </dev/null
-      fi
-      ;;
+    winget) fleet_winget_change install "$2" "${4:-}" ;;
     scoop) bounded_verb scoop install "$2" >/dev/null 2>&1 </dev/null ;;
     # apt needs root. After the host's one-time approval that root work goes
     # through the local privilege lane (lib/lane.sh); before it, the same loud

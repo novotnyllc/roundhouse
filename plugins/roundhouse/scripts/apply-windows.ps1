@@ -751,7 +751,7 @@ function Get-ExactArgv([object]$Operation, [object]$Config, [object]$Machine) {
                 throw "Invalid winget upgrade"
             }
             return @("winget", "upgrade", "--id", $PackageName, "--exact",
-                "--version", [string]$Operation.candidate_version,
+                "--version", [string]$Operation.candidate_version, "--scope", "user",
                 "--accept-package-agreements", "--accept-source-agreements", "--disable-interactivity")
         }
         "agent-update" {
@@ -1914,6 +1914,16 @@ function Test-ProcessElevated {
         [Security.Principal.WindowsBuiltInRole]::Administrator)
 }
 
+function Assert-WinGetUserScope([object]$Record, [object]$Elevated) {
+    if ($Elevated -isnot [bool] -or $Elevated) { throw "Ordinary WinGet upgrades require a non-elevated session" }
+    if ($Record.data.install_scope -isnot [string] -or $Record.data.install_scope -cne "user") {
+        throw "Ordinary WinGet upgrades require verified user scope"
+    }
+    if ($Record.id -ceq "winget:OpenJS.NodeJS" -and $Record.data.shadowed_by -ceq "fnm:node") {
+        throw "The Node MSI is shadowed by fnm"
+    }
+}
+
 function Assert-FnmArchive([string]$Path, [string]$ExpectedSha256) {
     if ((Get-FileSha256 $Path) -cne $ExpectedSha256) {
         throw "the downloaded fnm release does not match its pinned SHA-256; nothing installed"
@@ -1926,7 +1936,7 @@ function Install-FnmUserScope {
     $Winget = Get-Command winget -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($null -ne $Winget) {
         $Code = Invoke-Captured ([string]$Winget.Source) @("install", "--id", "Schniz.fnm", "--exact", "--source", "winget",
-            "--scope", "user", "--accept-package-agreements", "--accept-source-agreements", "--disable-interactivity")
+            "--scope", "user", "--no-upgrade", "--accept-package-agreements", "--accept-source-agreements", "--disable-interactivity")
         $Found = Get-FnmCommandPath
         if ($null -ne $Found) { return $Found }
         [Console]::Out.WriteLine("roundhouse: winget could not install fnm in this session (exit $Code); using the pinned $script:FnmPinnedRelease release")
@@ -2645,10 +2655,19 @@ if ($SelfTest) {
         }
         $Argv = @(Get-ExactArgv $Operation $null $null)
         $Expected = @("winget", "upgrade", "--id", "Example.Package", "--exact",
-            "--version", "2.0.0", "--accept-package-agreements",
+            "--version", "2.0.0", "--scope", "user", "--accept-package-agreements",
             "--accept-source-agreements", "--disable-interactivity")
         if ((ConvertTo-CanonicalJson $Argv) -ne (ConvertTo-CanonicalJson $Expected)) {
             throw "Winget argv self-test failed"
+        }
+        $UserRecord = @{ id = $Operation.id; data = @{ install_scope = "user" } }
+        Assert-WinGetUserScope $UserRecord $false
+        Assert-NodeSelfTestThrows { Assert-WinGetUserScope $UserRecord $true } "*non-elevated*" "elevated WinGet"
+        Assert-NodeSelfTestThrows { Assert-WinGetUserScope $UserRecord $null } "*non-elevated*" "unknown token"
+        foreach ($Scope in @("machine", "USER", $null, @("user"))) {
+            Assert-NodeSelfTestThrows {
+                Assert-WinGetUserScope @{ id = $Operation.id; data = @{ install_scope = $Scope } } $false
+            } "*verified user scope*" "unproven WinGet scope"
         }
         $NpmOperation = [pscustomobject]@{
             type = "package-upgrade"; kind = "package"; id = "npm:@example/tool"
@@ -3520,6 +3539,9 @@ foreach ($Operation in @($Plan.operations)) {
     }
     if ($Operation.type -eq "package-upgrade") {
         $Record = $PreflightRecord[0]
+        if ([string]$Operation.id -like "winget:*") {
+            Assert-WinGetUserScope $Record (Test-ProcessElevated)
+        }
         if ($Record.status -ne "present" -or $Record.data.update_available -ne $true -or
             $Record.data.candidate_version -ne [string]$Operation.candidate_version) {
             throw "Package candidate no longer matches the sealed plan"
