@@ -380,30 +380,45 @@ fleet_trust_roster_at_head() {
   rm -f "$fleet_trust_head_tmp"
 }
 
-fleet_trust_replay_roster() (
-  # STORE REVIEWED-REV DEST. Keep the retirement boundary with the replay
-  # inputs only. Never install a retired key in allowed_signers. A retained
-  # boundary is the last main head BEFORE removal, so it must be a strict
-  # ancestor of the reviewed revision. Check all boundaries in one query.
-  set -o pipefail
-  local anchors
-  jj --ignore-working-copy -R "$1" file show -r "$2" "root:$fleet_trust_roster_file" \
-    >"$3.yaml" 2>/dev/null || return 65
-  fleet_trust_render "$3.yaml" "$(fleet_now)" >"$3" || return 65
-  yq -o=json -I=0 '.' "$3.yaml" | jq -sr '
-    if length != 1 then error("expected one roster") else .[0] end |
+fleet_trust_retirements() {
+  # Follow only the same member's history, through a roster where the
+  # successor key was live. Never import unrelated old retirement records.
+  fleet_enroll_read "$1" | jq -r --arg member "$2" --arg key "$3" '
+    select($member == "" or
+      ([.durable[$member], .ephemeral[$member] | select(. != null) | .key] == [$key])) |
     (.retired // {}) | to_entries[] |
+    select($member == "" or .key == $member) |
     select(.key | test("\\A[A-Za-z0-9._-]+\\z")) |
     select(.value.revoked_at_commit | strings | test("\\A[0-9a-f]{40}\\z")) |
     select(.value.key | strings | test("\\A\\S+ \\S+\\z")) |
-    "# retired \(.key) \(.value.revoked_at_commit) \(.value.key)"' \
-    >"$3.retirements" || return 65
-  [ -s "$3.retirements" ] || return 0
-  anchors=$(awk '!seen[$4]++ { printf "%spresent(%s)", sep, $4; sep=" | " }' \
-    "$3.retirements") || return 65
-  jj --ignore-working-copy -R "$1" log -r "ancestors(parents($2)) & ($anchors)" \
-    --no-graph -T 'commit_id ++ "\n"' 2>/dev/null |
-    awk 'FILENAME == "-" { past[$1]=1; next } $4 in past' - "$3.retirements" >>"$3"
+    "\(.key) \(.value.revoked_at_commit) \(.value.key)"'
+}
+
+fleet_trust_replay_roster() (
+  # STORE REVIEWED-REV DEST. Only the replay input gets retirement proofs.
+  # Before B was retired, its immutable last main still recorded A's own
+  # boundary. Walk strictly backwards so B's lifetime never extends A's.
+  set -o pipefail
+  local member boundary key upper proof prior
+  jj --ignore-working-copy -R "$1" file show -r "$2" "root:$fleet_trust_roster_file" \
+    >"$3.yaml" 2>/dev/null || return 65
+  fleet_trust_render "$3.yaml" "$(fleet_now)" >"$3" || return 65
+  fleet_trust_retirements "$3.yaml" '' '' >"$3.retirements" || return 65
+  while read -r member boundary key; do
+    upper=$2
+    while :; do
+      proof=$(jj --ignore-working-copy -R "$1" log \
+        -r "ancestors(parents($upper)) & present($boundary)" --no-graph -T commit_id) || return 65
+      [ "$proof" = "$boundary" ] || break
+      printf '# retired %s %s %s\n' "$member" "$boundary" "$key" >>"$3" || return 65
+      jj --ignore-working-copy -R "$1" file show -r "$boundary" "root:$fleet_trust_roster_file" \
+        >"$3.prior" 2>/dev/null || return 65
+      prior=$(fleet_trust_retirements "$3.prior" "$member" "$key") || return 65
+      [ -n "$prior" ] || break
+      upper=$boundary
+      read -r member boundary key <<<"$prior" || return 65
+    done
+  done <"$3.retirements"
 )
 
 # --- the verification rule ----------------------------------------------------
@@ -547,7 +562,7 @@ fleet_trust_commit_hold() {
       FILENAME == ARGV[1] { if ($1 == p) { keys[$3 FS $4] = 1; count++ }; next }
       $1 == p && ($3 FS $4) in keys { live = 1 }
       $1 == "#" && $2 == "retired" && $3 == substr(p,1,index(p,"@")-1) &&
-        ($5 FS $6) in keys { boundary = $4 }
+        ($5 FS $6) in keys && !boundary { boundary = $4 }
       END { print (live ? "live" : (count == 1 ? boundary : "")) }' \
       "$3/roster" "$4") || return 65
     if [ "$boundary" != live ]; then

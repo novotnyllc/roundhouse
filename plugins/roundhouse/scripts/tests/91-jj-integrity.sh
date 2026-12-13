@@ -542,6 +542,46 @@ YAML
       ! integrity_hold_of "$hist_late" "$hist/cold/reviewed-roster" >/dev/null ||
         fail "a retired key signed a divergent branch off its last good commit"
 
+      # Rebuild A to B, let B sign a roster edit too, then retire B. A cold
+      # reader needs both signatures and each key's own last good commit.
+      rjj_key replacement
+      hist_as vireo "$hist_sponsor"
+      fleet_enroll_retire "$store/trust/signers.yaml" corvid "$hist_sponsor"
+      fleet_enroll_block "$store/trust/signers.yaml" durable corvid "$(jq -cn \
+        --arg key "$(rjj_signer replacement)" '{key:$key, principal:"corvid@fleet.example.invalid",
+          enrolled_at:"2020-01-01T00:00:00Z", channel_auth:"known_hosts"}')"
+      fleet_enroll_bump "$store/trust/signers.yaml"
+      hist_rebuilt=$(integrity_commit 'rebuild sponsor')
+      jj -R "$store" config set --repo user.email corvid@fleet.example.invalid
+      jj -R "$store" config set --repo signing.key "$rjj/replacement-key"
+      jj -R "$store" new "$hist_rebuilt" >/dev/null
+      fleet_enroll_bump "$store/trust/signers.yaml"
+      hist_second=$(integrity_commit 'replacement edits roster')
+      jj -R "$store" new "$hist_second" >/dev/null
+      fleet_applied_record "$store" corvid packages.probe divergent
+      hist_second_late=$(integrity_commit 'late replacement evidence')
+      hist_as vireo "$hist_second"
+      fleet_enroll_retire "$store/trust/signers.yaml" corvid "$hist_second"
+      rm "$store/hosts/corvid.yaml"
+      fleet_enroll_bump "$store/trust/signers.yaml"
+      hist_twice=$(integrity_commit 'retire replacement')
+      jj -R "$store" bookmark create second-retirement -r "$hist_twice" >/dev/null
+      jj git clone --colocate "$store" "$hist/second-clone" >/dev/null 2>&1
+      (
+        store=$hist/second-clone
+        fleet_run_state_dir() { printf '%s/second-state\n' "$hist"; }
+        hist_check "$hist_twice" twice
+        [ ! -s "$hist/twice/holds" ] && [ -s "$hist/twice/authorization-key" ] &&
+          [ "$(cat "$hist/twice/rosters/roster.$hist_sponsor/historical")" = "$hist_sponsor" ] &&
+          [ "$(cat "$hist/twice/rosters/roster.$hist_second/historical")" = "$hist_second" ] ||
+          fail "cold replay lost a retirement boundary: $(cat "$hist/twice/holds")"
+      ) || fail "cold authorization after two transitions"
+      for divergent in "$hist_late" "$hist_second_late"; do
+        reason=$(integrity_hold_of "$divergent" "$hist/twice/reviewed-roster") &&
+          fail "retirement allowed divergent work by $divergent"
+        case $reason in *'no longer in the roster'*) ;; *) fail "unexpected refusal: $reason" ;; esac
+      done
+
       # A group initially unselected and a host override both hide a
       # refused item. Re-evaluate it when the host joins and unmasks it.
       hist_as vireo "$hist_next"
