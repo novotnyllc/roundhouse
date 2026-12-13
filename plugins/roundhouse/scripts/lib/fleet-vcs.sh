@@ -198,7 +198,7 @@ fleet_vcs_path_identity_ok() {
   fi
 }
 
-fleet_vcs_enrolled_hosts() {
+fleet_vcs_enrolled_hosts() (
   # fleet_vcs_enrolled_hosts <store> <revision> — the row 1 membership set:
   # every `<h>` that has a hosts/ entry at that revision. Both §2 path kinds
   # count, because a host file that grew long and became a directory is the
@@ -208,7 +208,9 @@ fleet_vcs_enrolled_hosts() {
   # to the CALLER's working directory, so under `-R` from anywhere else every
   # line comes back as `../../..//store/hosts/vireo.yaml` and the table below
   # matches nothing. Measured on jj 0.44.
-  jj -R "$1" file list -r "$2" -T 'path ++ "\n"' 2>/dev/null | awk -F/ '
+  set -o pipefail
+  jj --ignore-working-copy -R "$1" file list -r "$2" -T 'path ++ "\n"' \
+    -- root:hosts 2>/dev/null | awk -F/ '
     $1 == "hosts" && NF == 2 && $2 ~ /\.yaml$/ {
       name = $2
       sub(/\.yaml$/, "", name)
@@ -217,7 +219,7 @@ fleet_vcs_enrolled_hosts() {
     }
     $1 == "hosts" && NF >= 3 { print $2 }
   ' | LC_ALL=C sort -u
-}
+)
 
 fleet_vcs_journal_outcomes() {
   # fleet_vcs_journal_outcomes <journal-dir> <item> -> "<outcome> <digest>"

@@ -260,7 +260,7 @@ fleet_item_value() {
   printf '%s\n' "$1" | jq -c \
     --arg c "$(printf '%s\n' "$value_split" | sed -n 1p)" \
     --arg n "$(printf '%s\n' "$value_split" | sed -n 2p)" \
-    'getpath([$c, $n]) // empty'
+    'getpath([$c, $n]) | select(. != null)'
 }
 
 # Canonicalize numbers with jq arithmetic (`. + 0`) so number FORM never binds a
@@ -311,7 +311,7 @@ fleet_item_digest() {
 # Measured on a 550-item host: 2,200 spawns and ~30 s before the run had
 # reviewed anything. The batch forms below run each STAGE once over the whole
 # set and are defined to print exactly what the one-item forms print: the
-# item split, the `// empty` drop and the digest pipeline are the same
+# item split, the null drop and the digest pipeline are the same
 # expressions, and any stage that fails falls back to the one-item path
 # rather than guessing.
 
@@ -327,7 +327,7 @@ fleet_item_value_jq='
     else null end;
   def fleet_item_value($doc):
     fleet_item_split as $s |
-    if $s == null then empty else ($doc | getpath($s) // empty) end;'
+    if $s == null then empty else ($doc | getpath($s) | select(. != null)) end;'
 
 fleet_fold_item_values() {
   # fleet_fold_item_values FOLD -> `<item>\t<compact value>` for every item

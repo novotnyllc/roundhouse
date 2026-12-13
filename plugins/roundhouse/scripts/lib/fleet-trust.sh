@@ -250,7 +250,7 @@ fleet_trust_parents() {
   # commit and carries no tree, so it is excluded here rather than in five
   # callers.
   jj --ignore-working-copy -R "$1" log -r "parents($2) ~ root()" --no-graph \
-    -T 'commit_id ++ "\n"' 2>/dev/null | grep . || true
+    -T 'commit_id ++ "\n"' 2>/dev/null
 }
 
 fleet_trust_roster_show() {
@@ -286,18 +286,19 @@ fleet_trust_roster_derive() {
   fleet_trust_commit=$2
   fleet_trust_work=$3
   mkdir -p "$fleet_trust_work"
-  fleet_trust_at=$(fleet_trust_commit_time "$fleet_trust_store" "$fleet_trust_commit")
+  fleet_trust_at=$(fleet_trust_commit_time "$fleet_trust_store" "$fleet_trust_commit") || return 1
   [ -n "$fleet_trust_at" ] || return 1
   # Cached for the monotonicity assert, which walks the same parents at the
   # same instant: deriving a roster is already several jj invocations per
   # commit, and asking twice doubled the doctor's replay for nothing.
   printf '%s\n' "$fleet_trust_at" >"$fleet_trust_work/at"
-  fleet_trust_parents "$fleet_trust_store" "$fleet_trust_commit" \
-    >"$fleet_trust_work/parents"
+  local parents
+  parents=$(fleet_trust_parents "$fleet_trust_store" "$fleet_trust_commit") || return 1
+  printf '%s' "$parents" >"$fleet_trust_work/parents" || return 1
   fleet_trust_n=0
   : >"$fleet_trust_work/all"
   : >"$fleet_trust_work/allclasses"
-  for fleet_trust_parent in $(cat "$fleet_trust_work/parents"); do
+  for fleet_trust_parent in $parents; do
     fleet_trust_n=$((fleet_trust_n + 1))
     fleet_trust_roster_show "$fleet_trust_store" "$fleet_trust_parent" \
       "$fleet_trust_work/signers.$fleet_trust_n"
@@ -315,9 +316,7 @@ fleet_trust_roster_derive() {
     # genesis. Any OTHER parentless commit is a history someone just minted:
     # `jj new root()` with a self-signed roster listing only the attacker
     # verifies perfectly against itself, which is exactly the read §7.1 opens by
-    # calling broken. It is also the failure mode of `fleet_trust_parents`,
-    # which cannot tell "no parents" from "the jj query failed" — so an errored
-    # query would otherwise fall INTO the self-verifying branch.
+    # calling broken. A failed parent query has already stopped derivation.
     #
     # An empty roster renders as "nobody is trusted", so the commit comes back
     # `unknown` and holds. That is the safe direction and it is the same
@@ -381,6 +380,32 @@ fleet_trust_roster_at_head() {
   rm -f "$fleet_trust_head_tmp"
 }
 
+fleet_trust_replay_roster() (
+  # STORE REVIEWED-REV DEST. Keep the retirement boundary with the replay
+  # inputs only. Never install a retired key in allowed_signers. A retained
+  # boundary is the last main head BEFORE removal, so it must be a strict
+  # ancestor of the reviewed revision. Check all boundaries in one query.
+  set -o pipefail
+  local anchors
+  jj --ignore-working-copy -R "$1" file show -r "$2" "root:$fleet_trust_roster_file" \
+    >"$3.yaml" 2>/dev/null || return 65
+  fleet_trust_render "$3.yaml" "$(fleet_now)" >"$3" || return 65
+  yq -o=json -I=0 '.' "$3.yaml" | jq -sr '
+    if length != 1 then error("expected one roster") else .[0] end |
+    (.retired // {}) | to_entries[] |
+    select(.key | test("\\A[A-Za-z0-9._-]+\\z")) |
+    select(.value.revoked_at_commit | strings | test("\\A[0-9a-f]{40}\\z")) |
+    select(.value.key | strings | test("\\A\\S+ \\S+\\z")) |
+    "# retired \(.key) \(.value.revoked_at_commit) \(.value.key)"' \
+    >"$3.retirements" || return 65
+  [ -s "$3.retirements" ] || return 0
+  anchors=$(awk '!seen[$4]++ { printf "%spresent(%s)", sep, $4; sep=" | " }' \
+    "$3.retirements") || return 65
+  jj --ignore-working-copy -R "$1" log -r "ancestors(parents($2)) & ($anchors)" \
+    --no-graph -T 'commit_id ++ "\n"' 2>/dev/null |
+    awk 'FILENAME == "-" { past[$1]=1; next } $4 in past' - "$3.retirements" >>"$3"
+)
+
 # --- the verification rule ----------------------------------------------------
 
 fleet_trust_krl() {
@@ -438,15 +463,15 @@ fleet_trust_monotonic() {
   # in order, so this assert is free and bounds backdating to "no earlier than
   # the parent", whose position is set by other members.
   if [ -n "${3:-}" ] && [ -f "$3/at" ]; then
-    fleet_trust_mt=$(cat "$3/at")
-    fleet_trust_mparents=$(cat "$3/parents")
+    fleet_trust_mt=$(cat "$3/at") || return 1
+    fleet_trust_mparents=$(cat "$3/parents") || return 1
   else
-    fleet_trust_mt=$(fleet_trust_commit_time "$1" "$2")
-    fleet_trust_mparents=$(fleet_trust_parents "$1" "$2")
+    fleet_trust_mt=$(fleet_trust_commit_time "$1" "$2") || return 1
+    fleet_trust_mparents=$(fleet_trust_parents "$1" "$2") || return 1
   fi
   for fleet_trust_mp in $fleet_trust_mparents; do
-    fleet_trust_mpt=$(fleet_trust_commit_time "$1" "$fleet_trust_mp")
-    [ -n "$fleet_trust_mpt" ] || continue
+    fleet_trust_mpt=$(fleet_trust_commit_time "$1" "$fleet_trust_mp") || return 1
+    [ -n "$fleet_trust_mpt" ] || return 1
     # ISO8601 Z, so the string compare IS the chronological one.
     if [ "$fleet_trust_mt" \< "$fleet_trust_mpt" ]; then
       printf 'timestamp %s predates its parent %s (%s)\n' \
@@ -459,8 +484,8 @@ fleet_trust_monotonic() {
 fleet_trust_commit_hold() {
   # fleet_trust_commit_hold <store> <commit> <workdir> [reviewed-roster]
   #
-  # Silent and 0 when the commit passes rules 1-5. Otherwise prints the hold
-  # reason and returns 1. Rule 6 (class) is DELIBERATELY NOT HERE: §7.7 gives a
+  # Silent and 0 when the commit passes rules 1-5. A denial returns 1 and
+  # unreadable history returns 65. Rule 6 (class) is separate: §7.7 gives a
   # class refusal a narrower hold set than every other failure, so it is a
   # separate predicate with a separate caller.
   #
@@ -472,7 +497,7 @@ fleet_trust_commit_hold() {
   # an identity mismatch, because that is the newcomer/attacker case.
   fleet_trust_roster_derive "$1" "$2" "$3" || {
     printf 'unreadable commit\n'
-    return 1
+    return 65
   }
   # A 78 from the KRL pre-check travels out with its own reason: `return` on its
   # own would carry the status and print NOTHING, which breaks this function's
@@ -513,19 +538,34 @@ fleet_trust_commit_hold() {
       "$fleet_trust_display" "$fleet_trust_committer"
     return 1
   }
-  # Rule 4 — removals bite backward. Deliberately fetch-state-dependent: during
-  # divergence a host that has fetched a removal holds a commit that a host that
-  # has not will accept. That asymmetry IS the design, and it converges within
-  # one fast interval.
-  if [ -n "${4:-}" ] && [ -f "$4" ]; then
-    awk -v p="$fleet_trust_display" '$1 == p { found = 1 } END { exit(found ? 0 : 1) }' \
-      "$4" || {
-      printf 'no longer in the roster at this host'"'"'s reviewed head\n'
-      return 1
-    }
+  # Rule 4 still fences divergent work. Only a signature under the retained
+  # key on the recorded pre-retirement history can survive removal (§7.1b).
+  # The retirement edit itself must pass the walk like every other trust edit.
+  if [ -n "${4:-}" ]; then
+    local boundary proof
+    boundary=$(awk -v p="$fleet_trust_display" '
+      FILENAME == ARGV[1] { if ($1 == p) { keys[$3 FS $4] = 1; count++ }; next }
+      $1 == p && ($3 FS $4) in keys { live = 1 }
+      $1 == "#" && $2 == "retired" && $3 == substr(p,1,index(p,"@")-1) &&
+        ($5 FS $6) in keys { boundary = $4 }
+      END { print (live ? "live" : (count == 1 ? boundary : "")) }' \
+      "$3/roster" "$4") || return 65
+    if [ "$boundary" != live ]; then
+      proof=
+      if [[ $boundary =~ ^[0-9a-f]{40}$ ]]; then
+        proof=$(jj --ignore-working-copy -R "$1" log -r "$2 & ::$boundary" \
+          --no-graph -T commit_id 2>/dev/null) || return 65
+      fi
+      if [ "$proof" = "$2" ]; then
+        printf '%s\n' "$boundary" >"$3/historical" || return 65
+      else
+        printf 'no longer in the roster at this host'"'"'s reviewed head\n'
+        return 1
+      fi
+    fi
   fi
   fleet_trust_mono=$(fleet_trust_monotonic "$1" "$2" "$3") || {
-    printf '%s\n' "$fleet_trust_mono"
+    printf '%s\n' "${fleet_trust_mono:-unreadable parent timestamp}"
     return 1
   }
 }
@@ -1444,8 +1484,15 @@ fleet_trust_catch_up() {
   #    publishes, and a removed member's commit forked off a pre-removal parent
   #    passed. Render the roster at the archive tip (the checkpoint, this host's
   #    adoption target) once and pass it as the 4th arg to every commit_hold.
-  fleet_trust_roster_at_head "$fleet_trust_cs" "$fleet_trust_carchive" \
-    "$fleet_trust_ctmp/reviewed-for-replay"
+  fleet_trust_replay_roster "$fleet_trust_cs" "$fleet_trust_carchive" \
+    "$fleet_trust_ctmp/reviewed-for-replay" &&
+    jj --ignore-working-copy -R "$fleet_trust_cs" log \
+      -r "$fleet_trust_cref..$fleet_trust_carchive" --no-graph \
+      -T 'commit_id ++ "\n"' >"$fleet_trust_ctmp/replay" 2>/dev/null || {
+    printf 'cannot read archived history for verification\n'
+    rm -rf "$fleet_trust_ctmp"
+    return 1
+  }
   fleet_trust_cfail=
   while IFS= read -r fleet_trust_cc; do
     [ -n "$fleet_trust_cc" ] || continue
@@ -1454,10 +1501,7 @@ fleet_trust_catch_up() {
       "$fleet_trust_cc" "$fleet_trust_ctmp/a.$fleet_trust_cc" \
       "$fleet_trust_ctmp/reviewed-for-replay") ||
       fleet_trust_cfail="the archived chain does not verify at $fleet_trust_cc: ${fleet_trust_cbad:-unverifiable}"
-  done <<EOF
-$(jj -R "$fleet_trust_cs" log -r "$fleet_trust_cref..$fleet_trust_carchive" \
-  --no-graph -T 'commit_id ++ "\n"' 2>/dev/null)
-EOF
+  done <"$fleet_trust_ctmp/replay"
   [ -z "$fleet_trust_cfail" ] || {
     printf '%s\n' "$fleet_trust_cfail"
     rm -rf "$fleet_trust_ctmp"

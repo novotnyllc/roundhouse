@@ -1304,7 +1304,7 @@ fleet_doctor_command() (
     # bytes, asked of the same commits and the same roster again and again.
     fleet_trust_memo=$doctor_tmp/trust-memo
     doctor_reviewed=$doctor_tmp/reviewed-roster
-    fleet_trust_roster_at_head "$doctor_store" "$doctor_target" "$doctor_reviewed"
+    fleet_trust_replay_roster "$doctor_store" "$doctor_target" "$doctor_reviewed" || return 65
     for doctor_head in $doctor_heads; do
       doctor_hold=$(fleet_trust_commit_hold "$doctor_store" "$doctor_head" \
         "$doctor_tmp/rw.$doctor_head" "$doctor_reviewed") ||

@@ -501,14 +501,17 @@ trustd_apply() {
   #    unable to inject a roster by committing a hostile signers.yaml and
   #    handing trustd the rev: the hostile edit is not signed by a key the
   #    parent trusted, so commit_hold rejects it and nothing materializes.
-  fleet_trust_roster_at_head "$trustd_store" "$trustd_rev" \
-    "$trustd_tmp/reviewed-roster"
+  fleet_trust_replay_roster "$trustd_store" "$trustd_rev" \
+    "$trustd_tmp/reviewed-roster" || trustd_die "unreadable replay roster" 65
   if [ -n "$trustd_ref" ] &&
     jj --ignore-working-copy -R "$trustd_store" log -r "$trustd_ref" --no-graph -T '""' >/dev/null 2>&1; then
     trustd_replay="$trustd_ref..$trustd_rev"
   else
     trustd_replay="::$trustd_rev ~ root()"
   fi
+  jj --ignore-working-copy -R "$trustd_store" log -r "$trustd_replay" --no-graph \
+    -T 'commit_id ++ "\n"' >"$trustd_tmp/replay" 2>/dev/null ||
+    trustd_die "could not enumerate history for verification" 65
   trustd_bad=
   while IFS= read -r trustd_c; do
     [ -n "$trustd_c" ] || continue
@@ -516,9 +519,7 @@ trustd_apply() {
     trustd_hold=$(fleet_trust_commit_hold "$trustd_store" "$trustd_c" \
       "$trustd_tmp/h.$trustd_c" "$trustd_tmp/reviewed-roster") ||
       trustd_bad="$trustd_c: ${trustd_hold:-unverifiable}"
-  done <<EOF
-$(jj --ignore-working-copy -R "$trustd_store" log -r "$trustd_replay" --no-graph -T 'commit_id ++ "\n"' 2>/dev/null)
-EOF
+  done <"$trustd_tmp/replay"
   [ -z "$trustd_bad" ] ||
     trustd_die "the history does not verify at $trustd_bad; refusing to materialize" 65
 

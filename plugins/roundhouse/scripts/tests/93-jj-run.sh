@@ -1955,15 +1955,19 @@ p0jj_authorization() {
   done
   mkdir -p "$runjj_peer/fleet"
   printf 'mcp_servers:\n  sibling: enabled\n' >"$runjj_peer/fleet/leaf.yaml"
+  printf 'mcp_servers:\n  owned: enabled\n' >"$runjj_peer/fleet/owned.yaml"
+  fleet_applied_record "$runjj_peer" vireo mcp_servers.owned prior
   auth_push 'enroll the test signers'
   for actor in outsider leaf fresh; do
     auth_start "$actor"
     if [ "$actor" = leaf ]; then
       printf '  leaf: enabled\n' >>"$runjj_peer/fleet/leaf.yaml"
+      rm "$runjj_peer/fleet/owned.yaml"
     else
       printf 'mcp_servers:\n  %s: enabled\n' "$actor" >"$runjj_peer/fleet/$actor.yaml"
     fi
     auth_push "denied edit by $actor"
+    [ "$actor" != leaf ] || auth_delete=$(fleet_vcs_head_origin "$runjj_peer")
   done
   # A process stopped just after fetch. The privileged-lane fixture then
   # advances reviewed-ref past all three edits, independently of §7.3.
@@ -1973,19 +1977,27 @@ p0jj_authorization() {
   mkdir -p "$rjj/fail-diff"
   cat >"$rjj/fail-diff/jj" <<'SH'
 #!/bin/sh
-case " $* " in *" diff -r $DENIED_REV --name-only "*) exit 1 ;; esac
+case " $* " in
+  *" diff -r $DENIED_REV --name-only "*) exit 1 ;;
+  *"parents($DELETE_REV) ~ root()"*) exit 1 ;;
+esac
 exec "$REAL_JJ" "$@"
 SH
   chmod +x "$rjj/fail-diff/jj"
   DENIED_REV=$(fleet_vcs_head_origin "$vireo") REAL_JJ=$real_jj PATH="$rjj/fail-diff:$PATH" \
     auth_run 65 'could not verify paths'
+  DELETE_REV=$auth_delete REAL_JJ=$real_jj PATH="$rjj/fail-diff:$PATH" \
+    auth_run 65 'could not verify paths'
+  [ "$(fleet_applied_digest "$vireo" vireo mcp_servers.owned)" = prior ] &&
+    [ -z "$(auth_outcomes owned)" ] || fail "a failed parent read released a denied deletion"
   cmp -s "$auth_mark" "$rjj/bootstrap" || fail "an incomplete walk advanced authorization"
   export ROUNDHOUSE_TRUSTD="$script_dir/roundhouse-trustd" ROUNDHOUSE_TRUSTD_FIXTURE=1
   for pass in first retry; do
     if [ "$pass" = retry ]; then
       auth_start vireo
       yq -i '.mcp_servers.sibling = "disabled"' "$runjj_peer/fleet/leaf.yaml"
-      auth_push 'durable signer edits only the sibling'
+      printf 'platform: macos\n' >"$runjj_peer/hosts/outsider.yaml"
+      auth_push 'enroll outsider and edit only the sibling'
     fi
     auth_run 0 published
     [ -f "$rjj/vireo/privileged" ] && [ "$(runjj_ref)" = "$(fleet_vcs_head_origin "$vireo")" ] ||
@@ -2000,7 +2012,8 @@ SH
   auth_start vireo
   rm -f "$runjj_peer/fleet/outsider.yaml" "$runjj_peer/fleet/fresh.yaml"
   yq -i '.mcp_servers.leaf = "disabled"' "$runjj_peer/fleet/leaf.yaml"
-  auth_push 'durable signer withdraws two edits and replaces the third'
+  printf 'mcp_servers:\n  owned: enabled\n' >"$runjj_peer/fleet/owned.yaml"
+  auth_push 'durable signer repairs disputed values'
   auth_run 0 published
   [ "$(auth_outcomes leaf | tail -1)" = satisfied ] && ! cmp -s "$auth_mark" "$rjj/bootstrap" ||
     fail "an authorized replacement did not clear the denial"

@@ -1462,6 +1462,16 @@ YAML
     [ "$(fleet_run_canary_hosts "$run_root/layers" canary "$run_root/canary-hosts")" = vireo ] ||
       fail "canary membership did not come from the host files' own groups list"
 
+    mkdir -p "$run_root/layers/hosts/vireo"
+    for run_bad_groups in 'groups: [broken' 'groups: canary'; do
+      printf '%s\n' "$run_bad_groups" >"$run_root/layers/hosts/vireo/groups.yaml"
+      if fleet_run_canary_hosts "$run_root/layers" canary "$run_root/canary-hosts" \
+        >/dev/null 2>&1; then
+        fail "malformed facts silently removed the sole canary"
+      fi
+    done
+    rm "$run_root/layers/hosts/vireo/groups.yaml"
+
     # --- provenance is FILE, never file:line ---
     mkdir -p "$run_root/layers/groups"
     cat >"$run_root/layers/fleet.yaml" <<'YAML'
@@ -1761,6 +1771,11 @@ JSONC
       fail "an unlisted machine seeded a groups value rather than leaving it absent"
 
     # --- §6.1(b) the push-nudge: outbound only, bounded, and deletable ---
+    run_switch='{"policy":{"push_nudge":false}}'
+    run_switch_digest=$(fleet_item_digest "$run_switch" policy.push_nudge) ||
+      fail "a false switch disappeared from single-item review"
+    [ "$(fleet_fold_item_values "$run_switch" | fleet_value_digests)" = \
+      "policy.push_nudge $run_switch_digest" ] || fail "batch review lost a false switch"
     mkdir -p "$run_root/bin"
     cat >"$run_root/bin/ssh" <<'STUB'
 #!/bin/sh
@@ -1775,6 +1790,34 @@ STUB
     chmod +x "$run_root/bin/ssh"
     ROUNDHOUSE_NUDGE_LOG="$run_root/nudge.log"
     export ROUNDHOUSE_NUDGE_LOG
+    : >"$ROUNDHOUSE_NUDGE_LOG"
+    (
+      # Observe peer calls after an otherwise successful publication and
+      # after held keys have been removed from the policy fold.
+      run_tmp=$run_root/published
+      mkdir -p "$run_tmp" "$(fleet_run_state_dir)"
+      run_host=vireo run_self_canary=false run_applied_any=false run_wait=0
+      run_ledger=unused run_state=clean run_fetched=true run_broken=
+      run_mode=fast run_reference=head run_op=op run_operated=false
+      run_pre_origin=parent run_layers=$run_root/layers
+      fleet_alert_sweep() { :; }
+      fleet_heartbeat_local() { :; }
+      fleet_liveness_alerts() { :; }
+      fleet_heartbeat_publish() { :; }
+      fleet_run_publish() { :; }
+      fleet_vcs_heads_local() { printf 'head\n'; }
+      fleet_vcs_desired_digest() { printf 'digest\n'; }
+      fleet_vcs_desired_changed() { return 0; }
+      fleet_run_nudge_peer() { printf '%s\n' "$1" >>"$ROUNDHOUSE_NUDGE_LOG"; }
+      printf 'policy.push_nudge\n' >"$run_tmp/policy-holds"
+      run_fold='{}' fleet_run_finish >/dev/null
+      : >"$run_tmp/policy-holds"
+      run_fold='{"policy":{"push_nudge":false}}' fleet_run_finish >/dev/null
+      run_fold='{"policy":{"push_nudge":"unknown"}}' fleet_run_finish >/dev/null
+      [ ! -s "$ROUNDHOUSE_NUDGE_LOG" ] || fail "held or invalid nudge policy contacted a peer"
+      run_fold='{}' fleet_run_finish >/dev/null
+      grep -qx wren "$ROUNDHOUSE_NUDGE_LOG" || fail "an omitted nudge switch lost its enabled default"
+    ) || fail "nudge policy after publication"
     : >"$ROUNDHOUSE_NUDGE_LOG"
     (
       PATH="$run_root/bin:$PATH"
@@ -1959,6 +2002,15 @@ if [ -n "$fleet_fixture_yq" ]; then
     verb_refuse_promotion 65 'a newly enrolled host missing from the proposal'
     rm "$verb_store/hosts/finch/packages.yaml"
     rmdir "$verb_store/hosts/finch"
+    fleet_record_write "$verb_store/hosts/wren.yaml" '{"platform":"linux","groups":["dev"]}'
+    for verb_layer in groups/dev os/linux fleet/extra; do
+      fleet_record_write "$verb_store/$verb_layer.yaml" '{"skills":{"tdd":"absent"}}'
+      verb_refuse_promotion 65 "an intervening $verb_layer value"
+      rm "$verb_store/$verb_layer.yaml"
+    done
+    printf 'skills: [broken\n' >"$verb_store/groups/dev.yaml"
+    verb_refuse_promotion 65 'an unreadable group layer'
+    rm "$verb_store/groups/dev.yaml"
     fleet_lock_command >/dev/null
     verb_refuse_promotion 75 'a held run lock'
     fleet_unlock_command >/dev/null

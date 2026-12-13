@@ -121,7 +121,7 @@ fleet_run_item_plan() (
   awk -v us="$fleet_run_sep" '!($1 in seen) { seen[$1] = 1; k = $1; $1 = ""; print k us $0 }' \
     "$5" >"$plan_tmp/sigholds" 2>/dev/null || : >"$plan_tmp/sigholds" || return $?
   plan_ok=true
-  # Values: fleet_item_value's split and `// empty`, once over the fold.
+  # Values: fleet_item_value's split and null drop, once over the fold.
   printf '%s\n' "$3" | jq -r --rawfile items "$plan_tmp/items" \
     "$fleet_item_value_jq$fleet_run_state_jq"'
     . as $doc |
@@ -1080,86 +1080,97 @@ fleet_run_file_items() {
       .key as $c | .value | keys[] | "\($ns)\($c).\(.)"'
 }
 
-fleet_run_file_items_at_change() {
-  # fleet_run_file_items_at_change STORE COMMIT LAYERDIR PATH WORKDIR — the
-  # union of the items this changed path contributes before and after the
-  # commit. A deleted file (or a deleted key inside a surviving file) has no
-  # post-change file to inspect, so using only the reviewed export silently
-  # drops the item that must be held.
-  fleet_run_file_item_list=$5/file-items
-  fleet_run_file_parent_dir=$5/file-parent
-  rm -rf "$fleet_run_file_parent_dir"
-  : >"$fleet_run_file_item_list"
-  if [ -f "$3/$4" ]; then
-    fleet_run_file_items "$3/$4" "$4" >>"$fleet_run_file_item_list" || return 65
+fleet_run_file_items_at_change() (
+  # STORE COMMIT REVIEWED-LAYERS PATH WORKDIR [HOST]. A file refusal
+  # includes deleted keys from every parent. A class refusal (HOST given)
+  # is limited to changes that can affect this host at the reviewed head.
+  local parents parent before
+  set -o pipefail
+  parents=$(cat "$5/parents") || return 65
+  if [ -n "${6:-}" ]; then
+    [ -d "$5/at-change" ] || fleet_run_export "$1" "$2" "$5/at-change" || return 65
+    # Include the empty tree for a parentless change.
+    parents=${parents:-root}
+  elif [ -f "$3/$4" ]; then
+    fleet_run_file_items "$3/$4" "$4" || return 65
   fi
-  for fleet_run_file_parent in $(fleet_trust_parents "$1" "$2"); do
-    rm -rf "$fleet_run_file_parent_dir"
-    fleet_run_export "$1" "$fleet_run_file_parent" \
-      "$fleet_run_file_parent_dir" 2>/dev/null || return 65
-    [ -f "$fleet_run_file_parent_dir/$4" ] || continue
-    fleet_run_file_items "$fleet_run_file_parent_dir/$4" "$4" \
-      >>"$fleet_run_file_item_list" || return 65
+  for parent in $parents; do
+    before=$5/before.$parent
+    if [ "$parent" = root ]; then
+      mkdir -p "$before" || return 65
+    elif [ ! -d "$before" ]; then
+      fleet_run_export "$1" "$parent" "$before" || return 65
+    fi
+    if [ -n "${6:-}" ]; then
+      fleet_run_changed_items "$before" "$5/at-change" "$3" "$4" "$5" "$6" || return 65
+    elif [ -f "$before/$4" ]; then
+      fleet_run_file_items "$before/$4" "$4" || return 65
+    fi
   done
-  LC_ALL=C sort -u "$fleet_run_file_item_list"
-}
+)
 
-fleet_run_changed_items() {
-  # fleet_run_changed_items STORE COMMIT HOST WORKDIR -> the items whose
-  # VALUE this commit actually changed, by §8.3's per-parent comparison reused
-  # verbatim: fold the layers at each real parent and at the commit, and take
-  # the items whose digest differs (an item that appears or disappears differs
-  # like any other).
-  #
-  # This is the narrower hold set §7.7 gives a CLASS refusal specifically —
-  # where the content parses and the signature is good and only the author's
-  # authority is wrong. Verified on a leaf touching one key of a three-key
-  # layer file: file-scoped hold = a,b,c; item-scoped hold = b. A leaf can still
-  # degrade what it touched; it can no longer freeze a file by brushing
-  # against it.
-  rm -rf "$4/at" "$4/before"
-  local desired
-  fleet_run_export "$1" "$2" "$4/at" 2>/dev/null || return 65
-  desired=$(fleet_run_desired "$4/at" "$3") || return 65
-  fleet_run_item_digests "$desired" "$4/at" >"$4/digests.at" || return 65
-  : >"$4/digests.before"
-  for fleet_run_cparent in $(fleet_trust_parents "$1" "$2"); do
-    rm -rf "$4/before"
-    fleet_run_export "$1" "$fleet_run_cparent" "$4/before" 2>/dev/null || return 65
-    desired=$(fleet_run_desired "$4/before" "$3") || return 65
-    fleet_run_item_digests "$desired" "$4/before" >>"$4/digests.before" || return 65
-  done
-  LC_ALL=C sort -u "$4/digests.before" >"$4/digests.before.u"
-  LC_ALL=C sort -u "$4/digests.at" >"$4/digests.at.u"
-  # BOTH directions. An item this commit REMOVED changed just as much as one it
-  # rewrote, and taking only the additions would let a refused author delete an
-  # item from a shared layer without that item being held.
-  comm -3 "$4/digests.at.u" "$4/digests.before.u" | awk '{ print $1 }' |
-    LC_ALL=C sort -u
-}
+fleet_run_changed_items() (
+  # BEFORE DENIED REVIEWED PATH WORKDIR HOST. Compare this layer's own
+  # values, including deletions, with today's higher-priority layers applied
+  # to each side. Lower layers cannot mask a change: two denied files could
+  # otherwise each supply the same value when the other is withdrawn.
+  local ns='' tree=$3 files file found=false before=$1/$4 denied=$2/$4
+  set -o pipefail
+  printf '{}\n' >"$5/empty.yaml" || return 65
+  [ -f "$before" ] || before=$5/empty.yaml
+  [ -f "$denied" ] || denied=$5/empty.yaml
+  if [ ! -f "$tree/$4" ]; then
+    # Give a deleted path its place in the tier's file order.
+    tree=$5/alternate
+    rm -rf "$tree" && cp -R "$3" "$tree" &&
+      mkdir -p "$(dirname "$tree/$4")" && cp "$5/empty.yaml" "$tree/$4" || return 65
+  fi
+  case $4 in
+    definitions.yaml | definitions/*)
+      ns=definitions.
+      files=$(fleet_tier_files "$tree" definitions) || return 65 ;;
+    *) files=$(fleet_layer_files "$tree" "$6") || return 65 ;;
+  esac
+  local target="$tree/$4"
+  set --
+  while IFS= read -r file; do
+    if [ "$file" = "$target" ]; then
+      found=true
+      set --
+    elif [ "$found" = true ]; then
+      set -- "$@" "$file"
+    fi
+  done <<<"$files"
+  [ "$found" = true ] || return 0
+  {
+    fleet_fold_read "$fleet_fold_merge_program" "$before" "$@" || exit 65
+    fleet_fold_read "$fleet_fold_merge_program" "$denied" "$@" || exit 65
+  } | jq -sr --arg ns "$ns" '
+    if length != 2 or any(.[]; type != "object") then error("invalid layer")
+    else . end |
+    . as [$before, $denied] |
+    map(to_entries[] | select(.value | type == "object") |
+      .key as $c | .value | keys[] | [$c, .]) | unique[] as $p |
+    select(($before | getpath($p)) != ($denied | getpath($p))) |
+    $ns + ($p | join("."))'
+)
 
 fleet_run_verify_reference() {
   # STORE REV HOST LAYERS WORKDIR. Only a completed, clean authorization
   # walk can retire work. A fetch, a publish, and the rollback high-water
   # mark can all advance before any path has been checked.
-  local base range krl key
   mkdir -p "$5" || return 65
-  (set -o pipefail; fleet_vcs_enrolled_hosts "$1" "$2") >"$5/hosts" || return 65
+  rm -f "$5/authorization-key" || return 65
+  fleet_vcs_enrolled_hosts "$1" "$2" >"$5/hosts" || return 65
   grep -Fqx "$3" "$5/hosts" || printf '%s\n' "$3" >>"$5/hosts" || return 65
-  fleet_trust_roster_at_head "$1" "$2" "$5/reviewed-roster" || return 65
-  krl=$(fleet_trust_krl) || return 65
-  key=$(sha256_stream <"$krl") || return 65
-  key="authorized-$3-$(fleet_identity_get store_id)-$key"
-  base=$(fleet_run_memo_read "$(fleet_run_state_dir)/authorized" "$key") || base=
-  range="::$2 ~ root()"
-  if [ -n "$base" ] && [ "$(printf '%s\n' "$base" | wc -l)" -eq 1 ]; then
-    range="(present($base)..$2) ~ root()"
-  fi
-  fleet_run_signature_holds "$1" "$range" "$5/hosts" "$4" "$3" \
-    "$5/reviewed-roster" "$5/rosters" || return 65
+  fleet_trust_krl >/dev/null || return 65
+  fleet_trust_replay_roster "$1" "$2" "$5/reviewed-roster" || return 65
+  fleet_run_signature_holds "$1" "::$2 ~ root()" "$5/hosts" "$4" "$3" \
+    "$5/reviewed-roster" "$5/rosters" "$2" || return 65
   # An out-of-scope layer can contribute no items on this host today.
   # Its failed authority check must still survive a later change of scope.
-  [ -e "$5/rosters/unresolved" ] || printf '%s\n' "$key" >"$5/authorization-key"
+  [ -e "$5/rosters/unresolved" ] || [ -z "$fleet_run_authorization_key" ] ||
+    printf '%s\n' "$fleet_run_authorization_key" >"$5/authorization-key"
 }
 
 fleet_run_require_authorized() (
@@ -1177,7 +1188,7 @@ fleet_run_require_authorized() (
 
 fleet_run_signature_holds() {
   # fleet_run_signature_holds STORE RANGE HOSTS_FILE LAYERDIR HOST
-  #   [REVIEWED-ROSTER] [WORKDIR]
+  #   [REVIEWED-ROSTER] [WORKDIR] [FULL-WALK-REV]
   #
   # §7.7's unifying rule: a bad edit NARROWS what is applicable; it never
   # breaks the store and never blocks unrelated items. Every failure is
@@ -1202,6 +1213,8 @@ fleet_run_signature_holds() {
   # everything … refused loudly"). The bootstrap carve-out survives, narrowed
   # to the state that actually needs it: a store between fleet-init and
   # fleet-enroll, which has no genesis yet and so has nothing to verify against.
+  local base range=$2
+  fleet_run_authorization_key=
   fleet_run_krlerr=$(fleet_trust_krl 2>&1 >/dev/null) || {
     [ -n "$(fleet_store_id "$1")" ] || return 0
     printf '!hold %s\n' \
@@ -1219,19 +1232,31 @@ fleet_run_signature_holds() {
   fleet_run_genesis_roster=
   [ -z "$fleet_run_store_genesis" ] || {
     fleet_run_genesis_roster=$fleet_run_sigwork/genesis-roster
-    fleet_trust_roster_at_head "$1" "$fleet_run_store_genesis" \
-      "$fleet_run_genesis_roster"
+    fleet_trust_replay_roster "$1" "$fleet_run_store_genesis" \
+      "$fleet_run_genesis_roster" || return 65
   }
+  # A checkpoint skips even the clean-commit lookup. Both must invalidate
+  # on exactly the same trust, membership and verifier changes.
+  fleet_run_sigclean_key=$(fleet_run_sigholds_key "$1" "${6:-}" "$3" \
+    "$fleet_run_genesis_roster") || fleet_run_sigclean_key=
+  if [ -n "${8:-}" ] && [ -n "$fleet_run_sigclean_key" ]; then
+    fleet_run_authorization_key="authorized-$5-$fleet_run_sigclean_key"
+    base=$(fleet_run_memo_read "$(fleet_run_state_dir)/authorized" \
+      "$fleet_run_authorization_key") || base=
+    if [[ $base =~ ^[0-9a-f]{40}$ ]]; then
+      range="(present($base)..$8) ~ root()"
+    fi
+  fi
   # The commits, once, in walk order — and the timestamps the ratchet reads
   # for each of them and their parents, prefetched in one call.
-  fleet_run_sigcommits=$(jj --ignore-working-copy -R "$1" log -r "$2" --no-graph \
+  fleet_run_sigcommits=$(jj --ignore-working-copy -R "$1" log -r "$range" --no-graph \
     -T 'commit_id ++ "\n"' 2>/dev/null) || {
     printf '!hold could not enumerate the authorization range\n'
     return 65
   }
   fleet_trust_memo=$fleet_run_sigwork/trust-memo
   rm -rf "$fleet_trust_memo"
-  fleet_trust_memo_times "$1" "$2"
+  fleet_trust_memo_times "$1" "$range"
   # CLEAN COMMITS ARE REMEMBERED, host-locally, and only clean ones. A commit
   # whose every check passed — it verifies, and every path it touches passed
   # the identity, class and soak rules — prints nothing, and every input that
@@ -1241,8 +1266,6 @@ fleet_run_signature_holds() {
   # genesis pin and this code. Any key change reads as an empty memo and the
   # whole range is walked again; a commit that printed anything, or failed any
   # check at all, is never remembered and is always re-walked.
-  fleet_run_sigclean_key=$(fleet_run_sigholds_key "$1" "${6:-}" "$3" \
-    "$fleet_run_genesis_roster") || fleet_run_sigclean_key=
   fleet_run_sigclean_file=$(fleet_run_state_dir)/sigholds-clean
   fleet_run_sigclean_old=
   [ -z "$fleet_run_sigclean_key" ] ||
@@ -1263,7 +1286,7 @@ $fleet_run_commit
     esac
     fleet_run_roster="$fleet_run_sigwork/roster.$fleet_run_commit"
     fleet_run_signature_commit "$1" "$fleet_run_commit" "$3" "$4" "$5" "${6:-}" \
-      "$fleet_run_roster" "$fleet_run_genesis_roster" "$2" \
+      "$fleet_run_roster" "$fleet_run_genesis_roster" "$range" \
       "$fleet_run_sigwork/sigholds-clean.new" >"$fleet_run_sigwork/commit.out" || {
       printf '!hold could not verify paths at %s\n' "$fleet_run_commit"
       return 65
@@ -1313,35 +1336,25 @@ fleet_run_memo_write() {
   rm -f "$fleet_run_memo_tmp.body"
 }
 
-fleet_run_sigholds_key() {
+fleet_run_sigholds_key() (
   # fleet_run_sigholds_key STORE REVIEWED-ROSTER HOSTS GENESIS-ROSTER -> the
   # digest of every input outside a commit that decides whether it walks
   # clean, or non-zero (no memo this run) when one cannot be read.
-  fleet_run_key_krl=$(fleet_trust_krl 2>/dev/null) || return 1
-  fleet_run_key_tmp=$(mktemp "${TMPDIR:-/tmp}/roundhouse-sigkey.XXXXXX") || return 1
-  fleet_run_key_ok=true
-  {
-    printf 'krl\n'
-    cat "$fleet_run_key_krl" || fleet_run_key_ok=false
-    printf '\nreviewed\n'
-    [ -z "$2" ] || [ ! -f "$2" ] || cat "$2" || fleet_run_key_ok=false
-    printf '\nhosts\n'
-    cat "$3" || fleet_run_key_ok=false
-    printf '\ngenesis\n'
-    [ -z "$4" ] || [ ! -f "$4" ] || cat "$4" || fleet_run_key_ok=false
-    printf '\npin %s\n' "$(fleet_identity_get store_id)"
-    # The code identity is ALL of it, not a list of the files believed to
-    # matter today: a rule tightened anywhere (an ownership table in
-    # fleet-fold.sh, say) must re-walk every commit remembered as clean.
-    printf '\ncode\n'
-    cat "$script_dir/roundhouse" "$script_dir"/lib/*.sh || fleet_run_key_ok=false
-  } >"$fleet_run_key_tmp" 2>/dev/null
-  if [ "$fleet_run_key_ok" = true ]; then
-    sha256_stream <"$fleet_run_key_tmp"
-  fi
-  rm -f "$fleet_run_key_tmp"
-  [ "$fleet_run_key_ok" = true ]
-}
+  local pin krl digest
+  set -o pipefail
+  krl=$(fleet_trust_krl 2>/dev/null) || return 1
+  pin=$(fleet_identity_get store_id) || return 1
+  [ -n "$pin" ] || yq '.' "$(fleet_identity_path)" >/dev/null 2>&1 || return 1
+  [ -s "$4" ] || return 1
+  # Hash each input separately so file boundaries are unambiguous. Include
+  # every library, as a tightened rule anywhere must invalidate old results.
+  digest=$(
+    printf 'pin %s\n' "$pin"
+    [ -z "$2" ] || fleet_run_sha256_files "$2" || exit 1
+    fleet_run_sha256_files "$krl" "$3" "$4" "$script_dir/roundhouse" "$script_dir"/lib/*.sh
+  ) || return 1
+  printf '%s\n' "$digest" | sha256_stream
+)
 
 fleet_run_owner_memo_key() {
   # fleet_run_owner_memo_key OWNER — sets fleet_run_memo_owner to OWNER when
@@ -1382,16 +1395,24 @@ fleet_run_layer_replaced() (
         ($parent[$k] != $repair[$k] and $denied[$k] != $repair[$k])))' >/dev/null
 )
 
+fleet_run_repair_candidates() (
+  # STORE DENIED RANGE CLEAN. Limit the history query to descendants and
+  # retain only paths changed by already verified commits, once per denial.
+  set -o pipefail
+  jj --ignore-working-copy -R "$1" log -r "($2+::) & ($3)" --no-graph \
+    -T 'diff.files().map(|f| commit_id ++ "\t" ++ f.path() ++ "\n").join("")' \
+    2>/dev/null | awk -F '\t' 'FILENAME == ARGV[1] { clean[$1]=1; next }
+      NF == 2 && $1 in clean' "$4" -
+)
+
 fleet_run_path_repaired() (
-  # STORE DENIED PATH RANGE CLEAN. A clean descendant can restore the
-  # pre-edit file or remove it. An append to a contaminated journal must
+  # STORE DENIED PATH WORKDIR. An append to a contaminated journal must
   # never bless the earlier entries. Never infer a repair across branches.
   local candidates change parent delta
-  candidates=$(jj --ignore-working-copy -R "$1" log -r "($2+::) & ($4)" \
-    --no-graph -T 'commit_id ++ "\n"' -- "root:$3" 2>/dev/null) || exit 1
-  parent=$(fleet_trust_parents "$1" "$2") || exit 1
+  candidates=$(FLEET_PATH=$3 awk -F '\t' '$2 == ENVIRON["FLEET_PATH"] { print $1 }' \
+    "$4/repairs") || exit 1
+  parent=$(cat "$4/parents") || exit 1
   for change in $candidates; do
-    grep -Fqx "$change" "$5" || continue
     delta=$(jj --ignore-working-copy -R "$1" file list -r "$change" \
       -T 'path' -- "root:$3" 2>/dev/null) || exit 1
     [ -n "$delta" ] || exit 0
@@ -1420,9 +1441,12 @@ fleet_run_signature_commit() {
   # per owner rather than once per touched path — a commit touching 500
   # proposals asked the same three questions 500 times.
   # Nothing a previous walk left in WORKDIR may answer for this one.
-  rm -f "$7/clean" "$7/signature"
-  fleet_run_reason=$(fleet_trust_commit_hold "$1" "$2" "$7" "$6") ||
+  local repairs_loaded=false repair_paths='' identity_hosts=$3 narrow_host host_rev layer_work=''
+  rm -f "$7/clean" "$7/signature" "$7/historical" || return 65
+  fleet_run_reason=$(fleet_trust_commit_hold "$1" "$2" "$7" "$6") || {
+    [ "$?" -ne 65 ] || return 65
     fleet_run_reason=${fleet_run_reason:-unverifiable}
+  }
   # `jj diff --name-only` refuses -T and prints paths relative to the CALLER's
   # directory, so it runs with cwd INSIDE the store or every name comes back
   # absolute. Read once; the walk below and the roster check read the same list.
@@ -1453,7 +1477,6 @@ fleet_run_signature_commit() {
     fleet_run_principal=$(fleet_trust_principal "$1" "$2" "$7/roster")
   fi
   fleet_run_class=$(fleet_trust_class_of "$7/classes" "$fleet_run_principal")
-  fleet_run_narrow=
   fleet_run_any_bad=$fleet_run_reason
   fleet_run_soak=
   # `|owner=answer|` memos for the two owner-shaped rules.
@@ -1477,8 +1500,24 @@ fleet_run_signature_commit() {
         *"|$fleet_run_memo_owner=1|"*) fleet_run_identity=1 ;;
         *)
           fleet_run_identity=1
+          # A later enrollment cannot grant a historical shared write. A
+          # retired signer's hosts/ file, conversely, was removed on purpose.
+          # Genesis is signed before the first host files are seeded.
+          if [ "$fleet_run_owner" = '*' ] && [ -n "$6" ]; then
+            host_rev=$2
+            if [ "$2" = "$fleet_run_store_genesis" ]; then
+              host_rev=
+              [ ! -f "$7/historical" ] || read -r host_rev <"$7/historical" || return 65
+            fi
+            if [ -n "$host_rev" ]; then
+              fleet_vcs_enrolled_hosts "$1" "$host_rev" >"$7/hosts" || return 65
+              fleet_vcs_path_identity_ok "$fleet_run_touched" \
+                "$fleet_run_principal" "$7/hosts" || fleet_run_identity=0
+            fi
+            [ ! -f "$7/historical" ] || identity_hosts=$7/hosts
+          fi
           fleet_vcs_path_identity_ok "$fleet_run_touched" \
-            "$fleet_run_principal" "$3" || fleet_run_identity=0
+            "$fleet_run_principal" "$identity_hosts" || fleet_run_identity=0
           [ -z "$fleet_run_memo_owner" ] ||
             fleet_run_identity_memo="$fleet_run_identity_memo$fleet_run_memo_owner=$fleet_run_identity|"
           ;;
@@ -1535,9 +1574,18 @@ fleet_run_signature_commit() {
       *) fleet_run_layer_path "$fleet_run_touched" || continue ;;
     esac
     # A trust edit could itself have given a descendant authority.
-    if [ "$fleet_run_scope" != trust ] &&
-      fleet_run_path_repaired "$1" "$2" "$fleet_run_touched" "$9" "${10}"; then
-      continue
+    if [ "$fleet_run_scope" != trust ] && [ -s "${10}" ]; then
+      if [ "$repairs_loaded" = false ]; then
+        fleet_run_repair_candidates "$1" "$2" "$9" "${10}" >"$7/repairs" || return 65
+        repair_paths=$(cut -f2 "$7/repairs") || return 65
+        repairs_loaded=true
+      fi
+      case $'\n'"$repair_paths"$'\n' in
+        *$'\n'"$fleet_run_touched"$'\n'*)
+          if fleet_run_path_repaired "$1" "$2" "$fleet_run_touched" "$7"; then
+            continue
+          fi ;;
+      esac
     fi
     : >"$fleet_run_sigwork/unresolved" || return 65
     if [ "$fleet_run_scope" = store ] || [ "$fleet_run_scope" = trust ]; then
@@ -1545,23 +1593,16 @@ fleet_run_signature_commit() {
         "commit $2 writes $fleet_run_touched and does not satisfy §7 verification: $fleet_run_bad"
       continue
     fi
-    fleet_run_changed_file_items=$(fleet_run_file_items_at_change \
-      "$1" "$2" "$4" "$fleet_run_touched" "$7") || return 65
-    [ -n "$fleet_run_changed_file_items" ] || continue
-    if [ "$fleet_run_scope" = item ]; then
-      [ -n "$fleet_run_narrow" ] || {
-        fleet_run_changed_items "$1" "$2" "$5" "$7" >"$7/narrow" || return 65
-        fleet_run_narrow=$7/narrow
-      }
-      printf '%s\n' "$fleet_run_changed_file_items" |
-        comm -12 - "$fleet_run_narrow" |
-        while IFS= read -r fleet_run_held_item; do
-          [ -n "$fleet_run_held_item" ] || continue
-          printf '%s %s\n' "$fleet_run_held_item" "$fleet_run_bad"
-        done
-      continue
+    if [ -z "${layer_work:-}" ]; then
+      layer_work=$(mktemp -d "$7/layers.XXXXXX") || return 65
+      cp "$7/parents" "$layer_work/parents" || return 65
     fi
-    printf '%s\n' "$fleet_run_changed_file_items" |
+    narrow_host=
+    [ "$fleet_run_scope" != item ] || narrow_host=$5
+    fleet_run_changed_file_items=$(fleet_run_file_items_at_change \
+      "$1" "$2" "$4" "$fleet_run_touched" "$layer_work" "$narrow_host") || return 65
+    [ -n "$fleet_run_changed_file_items" ] || continue
+    printf '%s\n' "$fleet_run_changed_file_items" | LC_ALL=C sort -u |
       while IFS= read -r fleet_run_held_item; do
         [ -n "$fleet_run_held_item" ] || continue
         printf '%s %s\n' "$fleet_run_held_item" "$fleet_run_bad"
@@ -1732,18 +1773,17 @@ fleet_run_side() {
 # --- §10.1/§10.3/§10.8: the gates between a verdict and an apply --------------
 
 fleet_run_canary_hosts() {
-  # fleet_run_canary_hosts LAYERDIR GROUP HOSTS_FILE — membership is a grep
-  # across the host files (§10.1's own stated ceiling: at ~30 hosts it moves
-  # into groups/canary.yaml).
-  # An `if`, not an `&&` chain: a `while` loop's status is that of the last
-  # command its body ran, so a final non-canary host would fail the whole
-  # function under `set -e`.
+  # A failed read cannot remove the last canary from the gate.
+  local facts member
   while IFS= read -r fleet_run_host; do
     [ -n "$fleet_run_host" ] || continue
-    if fleet_host_facts "$1" "$fleet_run_host" 2>/dev/null |
-      jq -e --arg g "$2" '(.groups // []) | index($g) != null' >/dev/null 2>&1; then
-      printf '%s\n' "$fleet_run_host"
-    fi
+    facts=$(fleet_host_facts "$1" "$fleet_run_host") || return 65
+    member=$(printf '%s\n' "$facts" | jq -er --arg g "$2" '
+      if type != "object" then error("invalid host facts") else .groups end |
+      if . == null then [] else . end |
+      if type == "array" and all(.[]; type == "string")
+      then (index($g) != null | tostring) else error("invalid groups") end') || return 65
+    [ "$member" != true ] || printf '%s\n' "$fleet_run_host"
   done <"$3"
 }
 
@@ -3921,7 +3961,10 @@ $(fleet_vcs_trailers "$run_host" scheduled/agent \
     run_canary_group=$(fleet_policy_get "$run_fold" canary_group)
     run_wait=$(fleet_policy_get "$run_fold" canary_wait_hours)
     fleet_run_canary_hosts "$run_layers" "$run_canary_group" "$run_tmp/hosts" \
-      >"$run_tmp/canaries"
+      >"$run_tmp/canaries" || {
+      printf 'roundhouse: cannot verify canary membership, holding convergence\n' >&2
+      return 65
+    }
     if grep -Fqx "$run_host" "$run_tmp/canaries"; then
       run_self_canary=true
     elif [ -s "$run_tmp/canaries" ]; then
@@ -4508,13 +4551,16 @@ fleet_run_finish() {
   # pushed to it — and two hosts waiting on the same canary would otherwise
   # nudge each other every pass for the whole wait.
   #
-  # The off-switch is a policy key like any other, and its absence reads as
-  # "on" — an accelerator you cannot turn off is a dependency.
+  # Only an unheld, genuinely absent switch defaults to enabled. The policy
+  # fold has already had held keys removed, including refused deletions.
   if [ "$run_operated" = false ] && fleet_vcs_desired_changed "$run_store" "$run_pre_origin" \
-    "$(fleet_vcs_heads_local "$run_store" | head -1)"; then
-    [ "$(fleet_policy_get "$run_fold" push_nudge 2>/dev/null || printf true)" = false ] ||
-      fleet_run_nudge "$run_store" "$run_host" "$run_layers" \
-        "$(fleet_run_interval_seconds "$run_fold" "$run_host" fast)" || :
+    "$(fleet_vcs_heads_local "$run_store" | head -1)" &&
+    jq -e --rawfile holds "$run_tmp/policy-holds" '
+      ($holds | split("\n") | index("policy.push_nudge") == null) and
+      (.policy.push_nudge == null or .policy.push_nudge == true)' \
+      <<<"$run_fold" >/dev/null 2>&1; then
+    fleet_run_nudge "$run_store" "$run_host" "$run_layers" \
+      "$(fleet_run_interval_seconds "$run_fold" "$run_host" fast)" || :
   fi
   return "$finish_status"
 }
@@ -6093,10 +6139,41 @@ fleet_accept_command() (
       exit 65
     }
   done <<<"$accept_hosts"
-  fleet_record_write "$accept_store/$accept_to" \
-    "$(fleet_record_read "$accept_store/$accept_to" '{}' |
-      jq -c --arg c "$accept_category" --arg n "$accept_name" \
-        --argjson v "$accept_value" 'setpath([$c, $n]; $v)')" || exit 65
+  accept_doc=$(fleet_record_read "$accept_store/$accept_to" '{}') || exit 65
+  accept_fleet=$(printf '%s\n' "$accept_doc" | jq -sce \
+    --arg c "$accept_category" --arg n "$accept_name" --argjson v "$accept_value" '
+      select(length == 1) | .[0] | setpath([$c, $n]; $v)') || exit 65
+  # The same host opinions can mask a different OS, group or split fleet
+  # value. Fold the proposed files in their real order before writing any
+  # part of the promotion to the store.
+  accept_stage=$(mktemp -d "${TMPDIR:-/tmp}/roundhouse-promote.XXXXXX") || exit 65
+  trap 'rm -rf "$accept_stage"; fleet_lock_release "$accept_lock" "$fleet_lock_nonce_held" || :' EXIT
+  fleet_record_write "$accept_stage/fleet.yaml" "$accept_fleet" || exit 65
+  for accept_index in "${!accept_files[@]}"; do
+    accept_path=${accept_files[accept_index]#"$accept_store/"}
+    fleet_record_write "$accept_stage/$accept_path" "${accept_edits[accept_index]}" || exit 65
+  done
+  while IFS= read -r accept_from; do
+    accept_before=$(fleet_fold "$accept_store" "$accept_from" raw) || exit 65
+    accept_layers=$(fleet_layer_files "$accept_store" "$accept_from") || exit 65
+    accept_after_files=("$accept_stage/fleet.yaml")
+    while IFS= read -r accept_layer; do
+      [ "$accept_layer" != "$accept_store/fleet.yaml" ] || continue
+      accept_path=${accept_layer#"$accept_store/"}
+      if [ -f "$accept_stage/$accept_path" ]; then
+        accept_layer=$accept_stage/$accept_path
+      fi
+      accept_after_files+=("$accept_layer")
+    done <<<"$accept_layers"
+    accept_after=$(fleet_fold_read "$fleet_fold_merge_program" "${accept_after_files[@]}") || exit 65
+    printf '%s\n%s\n' "$accept_before" "$accept_after" |
+      jq -se 'length == 2 and .[0] == .[1]' >/dev/null || {
+      printf 'roundhouse: proposal %s changes effective state for %s\n' \
+        "$accept_slug" "$accept_from" >&2
+      exit 65
+    }
+  done <<<"$accept_hosts"
+  fleet_record_write "$accept_store/$accept_to" "$accept_fleet" || exit 65
   for accept_index in "${!accept_files[@]}"; do
     fleet_record_write "${accept_files[accept_index]}" "${accept_edits[accept_index]}" || exit 65
   done
