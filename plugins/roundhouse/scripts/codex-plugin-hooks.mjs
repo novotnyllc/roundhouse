@@ -158,7 +158,7 @@ exec "$real" "$@"
 function findExecutable(name, searchPath) {
   for (const dir of (searchPath || "").split(delimiter)) {
     if (!dir) continue;
-    const candidate = join(dir, name);
+    const candidate = resolve(dir, name);
     try {
       if (!statSync(candidate).isFile()) continue;
       accessSync(candidate, constants.X_OK);
