@@ -700,6 +700,7 @@ fleet_vcs_publish() {
             return 65
             ;;
           clean\ *)
+            fleet_run_require_authorized "$1" "${fleet_vcs_recout#clean }" || return 65
             fleet_vcs_publish "$1" "${fleet_vcs_recout#clean }" no-recover
             return $?
             ;;

@@ -9,10 +9,11 @@
 # shellcheck shell=bash
 #
 # Part 1 is the two-host story; parts 2-3 the independent one-host scenarios;
-# parts 4-6 the §7.12.3 reviewed-ref scenarios; part 7 plugin currency; each
+# parts 4-6 the §7.12.3 reviewed-ref scenarios; part 7 plugin currency and
+# part 8 authorization across fetches and retries; each
 # on its own fresh fleet. Split so no unit nears the 10-minute test cap on a
 # macOS runner.
-# roundhouse-test: parts=7
+# roundhouse-test: parts=8
 
 runjj_root="$tmp/fleet-run-jj"
 mkdir -p "$runjj_root"
@@ -1897,6 +1898,169 @@ YAML
     fail "the poll floor kept re-refreshing a marketplace it had already caught up with"
 }
 
+p0jj_authorization() {
+  p0jj_ratchet_init
+  auth_mark=$rjj/vireo/store.run/authorized
+  [ -s "$auth_mark" ] || fail "the first clean pass did not authorize the bootstrap"
+  cp "$auth_mark" "$rjj/bootstrap"
+  auth_start() {
+    jj -R "$runjj_peer" git fetch >/dev/null 2>&1 &&
+      jj -R "$runjj_peer" config set --repo user.email "$1@fleet.example.invalid" &&
+      jj -R "$runjj_peer" config set --repo signing.key "$rjj/$1-key" &&
+      jj -R "$runjj_peer" new main@origin >/dev/null 2>&1 || fail "could not write as $1"
+  }
+  auth_push() {
+    jj -R "$runjj_peer" describe -m "$1" >/dev/null 2>&1 &&
+      jj -R "$runjj_peer" bookmark set main -r @ >/dev/null 2>&1 &&
+      jj -R "$runjj_peer" git push --bookmark main >/dev/null 2>&1 || fail "could not publish $1"
+  }
+  auth_run() {
+    : >"$rjj/vireo/store.run/retry-owed"
+    auth_rc=0
+    auth_out=$(runjj vireo "$cli" fleet-run --fast 2>&1) || auth_rc=$?
+    [ "$auth_rc" -eq "$1" ] && printf '%s\n' "$auth_out" | grep -Fq "$2" ||
+      fail "expected $1 and '$2', got $auth_rc: $auth_out"
+  }
+  auth_outcomes() {
+    fleet_journal_entries "$vireo" vireo | jq -r --arg i "mcp_servers.$1" 'select(.item == $i) | .outcome'
+  }
+
+  # Each disputed edit has a good signature. One author lacks a hosts/
+  # entry, one is a leaf, and one is still soaking.
+  for actor in outsider leaf fresh; do rjj_key "$actor"; done
+  auth_start vireo
+  rjj_roster "$runjj_peer/trust/signers.yaml" 2 vireo:durable wren:durable \
+    outsider:durable leaf:ephemeral fresh:durable
+  yq -i ".durable.fresh.enrolled_at = \"$(fleet_now)\"" "$runjj_peer/trust/signers.yaml"
+  for actor in leaf fresh wren; do
+    printf 'platform: macos\ngroups: [canary]\n' >"$runjj_peer/hosts/$actor.yaml"
+  done
+  mkdir -p "$runjj_peer/fleet"
+  printf 'mcp_servers:\n  sibling: enabled\n' >"$runjj_peer/fleet/leaf.yaml"
+  auth_push 'enroll the test signers'
+  for actor in outsider leaf fresh; do
+    auth_start "$actor"
+    if [ "$actor" = leaf ]; then
+      printf '  leaf: enabled\n' >>"$runjj_peer/fleet/leaf.yaml"
+    else
+      printf 'mcp_servers:\n  %s: enabled\n' "$actor" >"$runjj_peer/fleet/$actor.yaml"
+    fi
+    auth_push "denied edit by $actor"
+  done
+  # A process stopped just after fetch. The privileged-lane fixture then
+  # advances reviewed-ref past all three edits, independently of §7.3.
+  fleet_vcs_fetch "$vireo" origin >/dev/null 2>&1 || fail "could not pre-fetch the denied edits"
+  # A failed path read must reach fleet-run's refusal branch even though
+  # the caller captures the verifier's output and tests its exit status.
+  mkdir -p "$rjj/fail-diff"
+  cat >"$rjj/fail-diff/jj" <<'SH'
+#!/bin/sh
+case " $* " in *" diff -r $DENIED_REV --name-only "*) exit 1 ;; esac
+exec "$REAL_JJ" "$@"
+SH
+  chmod +x "$rjj/fail-diff/jj"
+  DENIED_REV=$(fleet_vcs_head_origin "$vireo") REAL_JJ=$real_jj PATH="$rjj/fail-diff:$PATH" \
+    auth_run 65 'could not verify paths'
+  cmp -s "$auth_mark" "$rjj/bootstrap" || fail "an incomplete walk advanced authorization"
+  export ROUNDHOUSE_TRUSTD="$script_dir/roundhouse-trustd" ROUNDHOUSE_TRUSTD_FIXTURE=1
+  for pass in first retry; do
+    if [ "$pass" = retry ]; then
+      auth_start vireo
+      yq -i '.mcp_servers.sibling = "disabled"' "$runjj_peer/fleet/leaf.yaml"
+      auth_push 'durable signer edits only the sibling'
+    fi
+    auth_run 0 published
+    [ -f "$rjj/vireo/privileged" ] && [ "$(runjj_ref)" = "$(fleet_vcs_head_origin "$vireo")" ] ||
+      fail "trustd did not advance its published mark on $pass"
+    cmp -s "$auth_mark" "$rjj/bootstrap" || fail "$pass retired a denied edit"
+    for actor in outsider leaf fresh; do
+      [ "$(auth_outcomes "$actor" | sort -u)" = held ] || fail "$pass accepted $actor"
+    done
+    [ "$(auth_outcomes sibling | tail -1)" = satisfied ] || fail "$pass held the untouched sibling"
+  done
+  unset ROUNDHOUSE_TRUSTD ROUNDHOUSE_TRUSTD_FIXTURE
+  auth_start vireo
+  rm -f "$runjj_peer/fleet/outsider.yaml" "$runjj_peer/fleet/fresh.yaml"
+  yq -i '.mcp_servers.leaf = "disabled"' "$runjj_peer/fleet/leaf.yaml"
+  auth_push 'durable signer withdraws two edits and replaces the third'
+  auth_run 0 published
+  [ "$(auth_outcomes leaf | tail -1)" = satisfied ] && ! cmp -s "$auth_mark" "$rjj/bootstrap" ||
+    fail "an authorized replacement did not clear the denial"
+
+  # Race a bare publisher against a forged canary record. Its digest and
+  # timing would suffice if the consumer read just the journal bytes.
+  auth_start vireo
+  yq -i '.groups = ["development"]' "$runjj_peer/hosts/vireo.yaml"
+  printf 'mcp_servers:\n  probe: enabled\n' >"$runjj_peer/fleet/probe.yaml"
+  auth_digest=$(fleet_item_digest "$(fleet_fold "$runjj_peer" vireo)" mcp_servers.probe)
+  auth_entry=$(jq -cn --arg at "$(fleet_now)" --arg d "$auth_digest" \
+    '{item:"mcp_servers.probe", digest:$d, outcome:"satisfied", at:$at}')
+  fleet_journal_append "$runjj_peer" wren "$auth_entry" || fail "could not stage the canary record"
+  fleet_canary_gate "$runjj_peer" mcp_servers.probe "$auth_digest" 0 "$(fleet_now)" wren ||
+    fail "the fixture does not exercise positive canary evidence"
+  auth_push 'wrong journal owner'
+  auth_remote=$(fleet_vcs_head_origin "$runjj_peer")
+  printf '# concurrent local work\n' >"$vireo/groups/development.yaml"
+  jj -R "$vireo" describe -m 'concurrent local work' >/dev/null
+  auth_local=$(jj -R "$vireo" log -r @ --no-graph -T commit_id)
+  jj -R "$vireo" bookmark set main -r "$auth_local" >/dev/null
+  jj -R "$vireo" new "$auth_local" >/dev/null
+  auth_rc=0
+  auth_out=$(runjj_lib vireo fleet_vcs_publish "$vireo" "$auth_local" 2>&1) || auth_rc=$?
+  [ "$auth_rc" -eq 65 ] && printf '%s\n' "$auth_out" | grep -Fq 'not fully authorized' &&
+    [ "$(fleet_vcs_head_origin "$vireo")" = "$auth_remote" ] &&
+    [ "$("$REAL_GIT" -C "$rjj/remote.git" rev-parse main)" = "$auth_remote" ] ||
+    fail "stale-push recovery published unverified records: $auth_out"
+  auth_run 65 journal/wren/
+  auth_start wren
+  fleet_journal_append "$runjj_peer" wren "$(jq -cn --arg at "$(fleet_now)" '{outcome:"alive",at:$at}')"
+  auth_push 'owner heartbeat leaves the false record in place'
+  auth_run 65 journal/wren/
+  [ -z "$(auth_outcomes probe)" ] || fail "the forged canary record reached convergence"
+  auth_start wren
+  rm -f "$runjj_peer"/journal/wren/*.yaml
+  auth_push 'withdraw the false record'
+  auth_start wren
+  fleet_journal_append "$runjj_peer" wren "$auth_entry"
+  auth_push 'real canary evidence'
+  auth_run 0 published
+  [ "$(auth_outcomes probe | tail -1)" = satisfied ] || fail "the owner could not repair canary evidence"
+
+  auth_sha=1234567890123456789012345678901234567890
+  jq -n --arg sha "$auth_sha" '{sha:$sha,version:"9.9.9",updated_by:"wren"}' >"$rjj/pin"
+  auth_start vireo
+  fleet_applied_record "$runjj_peer" wren plugins.roundhouse "$auth_sha"
+  auth_push 'wrong applied owner'
+  for pass in first retry; do
+    auth_run 65 applied/wren.yaml
+    auth_rc=0
+    auth_out=$(runjj vireo "$cli" fleet-adopt-pin roundhouse "$rjj/pin" 2>/dev/null) || auth_rc=$?
+    [ "$auth_rc" -eq 65 ] && printf '%s\n' "$auth_out" | jq -e '.adopted == false' >/dev/null ||
+      fail "$pass adopted a pin on another host's signature"
+  done
+  auth_start wren
+  rm -f "$runjj_peer/applied/wren.yaml"
+  auth_push 'withdraw the false pin'
+  auth_start wren
+  fleet_applied_record "$runjj_peer" wren plugins.roundhouse "$auth_sha"
+  auth_push 'owner attests to the pin'
+  auth_run 0 published
+  # Exercise the advisory command's own walk without a checkpoint.
+  rm -f "$auth_mark"
+  runjj vireo "$cli" fleet-adopt-pin roundhouse "$rjj/pin" | jq -e '.adopted == true' >/dev/null ||
+    fail "a reviewed owner-signed pin was not adopted"
+  auth_dirty=abcdefabcdefabcdefabcdefabcdefabcdefabcd
+  fleet_applied_record "$vireo" wren plugins.roundhouse "$auth_dirty"
+  jq -n --arg sha "$auth_dirty" '{sha:$sha,version:"9.9.9",updated_by:"wren"}' >"$rjj/pin"
+  auth_rc=0
+  runjj vireo "$cli" fleet-adopt-pin roundhouse "$rjj/pin" >/dev/null 2>&1 || auth_rc=$?
+  [ "$auth_rc" -eq 65 ] || fail "an unsigned working-copy record authorized a pin"
+}
+
+if [ "$real_jj_ok" = true ] && section_part 8; then
+  p0jj_block authorization p0jj_authorization \
+    'authorization outlives fetch, trustd and recovery; canary and pin evidence require the owner'
+fi
 if [ "$real_jj_ok" = true ] && section_part 2; then
   p0jj_block prune-seeded p0jj_prune_seeded 'seeded dependency prune: preview, bulk disown, no prune after'
   p0jj_block tombstone p0jj_tombstone 'capped tombstone uninstall, then silent'

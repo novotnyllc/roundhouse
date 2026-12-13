@@ -351,7 +351,7 @@ jobs:
           chmod -R go-w plugins/roundhouse
           if [ "$ROUNDHOUSE_TEST_SHARD" = '93#2' ]; then
             unset ROUNDHOUSE_TEST_SHARD ROUNDHOUSE_TEST_SCOPES
-            export ROUNDHOUSE_TEST_ONLY=93 ROUNDHOUSE_TEST_PART=2/7 ROUNDHOUSE_TEST_JOBS=1
+            export ROUNDHOUSE_TEST_ONLY=93 ROUNDHOUSE_TEST_PART=2/8 ROUNDHOUSE_TEST_JOBS=1
           fi
           plugins/roundhouse/scripts/test-roundhouse
 

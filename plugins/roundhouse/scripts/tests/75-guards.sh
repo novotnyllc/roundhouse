@@ -902,7 +902,8 @@ OPLOG
 
     # --- §10.6 sync-adopt-pin: the containment carries, the record does not ---
     guard_pin="$guard_root/pin.json"
-    jq -n '{sha:"sha-rh-2", version:"9.9.9", updated_by:"wren"}' >"$guard_pin"
+    guard_sha=1234567890123456789012345678901234567890
+    jq -n --arg sha "$guard_sha" '{sha:$sha, version:"9.9.9", updated_by:"wren"}' >"$guard_pin"
     # roundhouse updating itself is gated on a peer already carrying the pin.
     guard_status=0
     guard_out=$("$cli" fleet-adopt-pin roundhouse "$guard_pin") || guard_status=$?
@@ -914,11 +915,20 @@ OPLOG
     # them would be a second policy to keep in step with the first.
     "$cli" fleet-adopt-pin ponytail "$guard_pin" >/dev/null ||
       fail "an ordinary plugin was contained like roundhouse"
-    # The evidence is applied/<updating-host>.yaml, and §7.3 says only that
-    # host could have written it.
-    fleet_applied_record "$guard_store" wren plugins.roundhouse sha-rh-2 "$(fleet_now)"
+    # Loose files have no verified author. The signed positive case lives in 93.
+    fleet_applied_record "$guard_store" wren plugins.roundhouse "$guard_sha" "$(fleet_now)"
+    guard_status=0
+    guard_out=$("$cli" fleet-adopt-pin roundhouse "$guard_pin" 2>/dev/null) || guard_status=$?
+    [ "$guard_status" -eq 65 ] && printf '%s\n' "$guard_out" | jq -e '.adopted == false' >/dev/null ||
+      fail "an unverified working-copy file authorized a self-update"
+    jq -n --arg v "$plugin_version" '{version:$v, updated_by:"missing"}' >"$guard_pin"
+    guard_status=0
+    guard_out=$("$cli" fleet-adopt-pin roundhouse "$guard_pin") || guard_status=$?
+    [ "$guard_status" -eq 65 ] && printf '%s\n' "$guard_out" | jq -e '.adopted == false' >/dev/null ||
+      fail "a missing pin SHA matched the running version or an absent record"
+    jq -n --arg v "$plugin_version" --arg sha "$guard_sha" '{version:$v, sha:$sha}' >"$guard_pin"
     guard_out=$("$cli" fleet-adopt-pin roundhouse "$guard_pin") ||
-      fail "roundhouse refused a pin a peer has applied"
+      fail "roundhouse refused the version already running here"
     [ "$(printf '%s\n' "$guard_out" | jq -r '.adopted')" = true ] ||
       fail "the adopt record does not say it adopted"
     # §14: the record is an ordinary item under the closed category set. v1
