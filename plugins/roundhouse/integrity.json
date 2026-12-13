@@ -30,7 +30,7 @@
     },
     {
       "path": "references/ssh-automation-identity.md",
-      "sha256": "d3a5887aecdef11b84ecbc4b073f53d4f9f62275d8491ca045b91f8696555754"
+      "sha256": "522e31a1cd91be9c1f578ad57ff9fc2849872a15a2dfd531ada2d60bd70caa63"
     },
     {
       "path": "references/windows-sftp.md",
@@ -42,7 +42,7 @@
     },
     {
       "path": "scripts/apply-windows.ps1",
-      "sha256": "c40d38527a404fbcb0fb594a944134963fe8b2c60d4f844121e239750c742c37"
+      "sha256": "87cd3e7185ad23a76efd3fd72d59d581741439461fcf203b43d86e55b9b80d19"
     },
     {
       "path": "scripts/certify-ssh-node",
@@ -62,7 +62,7 @@
     },
     {
       "path": "scripts/collect-windows.ps1",
-      "sha256": "c9aa28c417962580ad50f6fb17ae2f46fb10ec9f56792cd542285e877c42c4bf"
+      "sha256": "05a45e161e889cd28c95359ce8d87a206f821de6c237dbd6bcdd77ce9099c530"
     },
     {
       "path": "scripts/enroll-privilege-posix",
@@ -102,15 +102,15 @@
     },
     {
       "path": "scripts/lib/apply-commands.sh",
-      "sha256": "e1be4b89402aac9d62865078adba6879af400977349d5cfcbbc4c88e99f6a617"
+      "sha256": "5d76049a4da8b35fa56eb04b813f4fa2019e02b61688eefd6af9eee9858b437d"
     },
     {
       "path": "scripts/lib/broker-posix.sh",
-      "sha256": "3d71328876202ee9de344ca48d2d879561b85598516df857efe3ea242f0e8c3d"
+      "sha256": "0d01b939155c2ac2ae10a8adeee771f008e7ecc4e711acf2560f69785b95a7c1"
     },
     {
       "path": "scripts/lib/broker-windows.sh",
-      "sha256": "ab6ff9a923f1d210f8e2ef4aa3b849f480b55aeb6d94c8f9bad6f819ac115608"
+      "sha256": "b35ee3c6110ab9bc116f162ca8e1677f4a0f62f9041e40311c49ec0408e8b4ad"
     },
     {
       "path": "scripts/lib/config.sh",
@@ -122,15 +122,15 @@
     },
     {
       "path": "scripts/lib/fleet-doctor.sh",
-      "sha256": "bbddfd1dff31a98ec449c330a94d206543006348a1e98c2c032137bf5e9cdf97"
+      "sha256": "9e677e6898aafff35506b9eab3da9b993ee8a539233786b7b5775774565570f9"
     },
     {
       "path": "scripts/lib/fleet-fold.sh",
-      "sha256": "8b2db559040ab39b714418133b059c50b3e4ec840a583327e42dfe002c0e1f20"
+      "sha256": "b042666c38af403e95550a85bc59a45c9c93c88c0010b7ec330965ad4f7e53f2"
     },
     {
       "path": "scripts/lib/fleet-init.sh",
-      "sha256": "76554951ad2250081c7fa082618e44d8fb1aaa5811f224743b0237ecb8e5601e"
+      "sha256": "89cd22e2f13120a7ba405d76c574eabf4bb1b82767db782f804b88e5c2b1c62b"
     },
     {
       "path": "scripts/lib/fleet-liveness.sh",
@@ -146,7 +146,7 @@
     },
     {
       "path": "scripts/lib/fleet-records.sh",
-      "sha256": "7e1e5b3f631811a7e6b1ea7693e3d417dd558c4f96f569c604ccaef9e053c119"
+      "sha256": "099cfa17d4bc3e4a8310331cb7eaa8dbed50310a0bd5b35b044fa041528f9f9d"
     },
     {
       "path": "scripts/lib/fleet-resolve.sh",
@@ -154,7 +154,7 @@
     },
     {
       "path": "scripts/lib/fleet-run.sh",
-      "sha256": "b301ce0dba45ad9704b858d85b986ed1a0e6196047f5a6aaf89fb590d8854a35"
+      "sha256": "c8bd8706b2574a520b4ec475f7c29f2314e0b2f0033875e3ad25a4241ec40cd6"
     },
     {
       "path": "scripts/lib/fleet-schedule-plan.sh",
@@ -186,7 +186,7 @@
     },
     {
       "path": "scripts/lib/fleet-vcs.sh",
-      "sha256": "8c31d3195263a21cf50dd00c6833295262dbe3e9a77563c3e161e0125aef0bc0"
+      "sha256": "648fdba2b2d3e609a8e7e1d3c3c62d1691e07de296b256baf1c2a354ba0cef80"
     },
     {
       "path": "scripts/lib/host.sh",
@@ -194,7 +194,7 @@
     },
     {
       "path": "scripts/lib/identity.sh",
-      "sha256": "66b265b5ae84373c1251c8925d4a783b8bb9c0306a2bee19a57ca74806b3dc4a"
+      "sha256": "b33f91bbdb7c3aae52ede2512d0ebd43791302d0316d9d286c2ca833190f083b"
     },
     {
       "path": "scripts/lib/interop.sh",
@@ -206,7 +206,7 @@
     },
     {
       "path": "scripts/lib/lane.sh",
-      "sha256": "f6759ec3ff4a2555af17bf715b9ff7fb5aac717846491dd56e765a4c783add9c"
+      "sha256": "588023ae3056c51a3dda3e923f0619b771199db65b69e88945ccc832356d8311"
     },
     {
       "path": "scripts/lib/local-plan.sh",
@@ -222,7 +222,7 @@
     },
     {
       "path": "scripts/lib/plan-apply.sh",
-      "sha256": "f35f850c3f8ff19e248c201e95ceb0f4ab3d13d032c2c3eda8f7f580c8d894dd"
+      "sha256": "8638b20bac932171142fea7f9bc318a09dd1c3c74fc219f4afcab1e57c1c47fa"
     },
     {
       "path": "scripts/lib/plan-contracts.sh",
@@ -230,11 +230,11 @@
     },
     {
       "path": "scripts/lib/plan-seal.sh",
-      "sha256": "ad201275454f261222957209c092148c7fe3d567f9bd719ac63e55b2069b4cf9"
+      "sha256": "a5b914f98e01ac649e689543d2f0382282b931871818bab8d7b3220811f2fbdf"
     },
     {
       "path": "scripts/lib/plan-verify.sh",
-      "sha256": "e72c8945db9621600e934bf5315f4f05a3311c06d9c5384c530462ad033fb2c0"
+      "sha256": "2538b41f851d675a4aa3434d909a01ddfcb20d910bd0738fe58d10e2d3e556e8"
     },
     {
       "path": "scripts/lib/timeout.sh",
@@ -270,15 +270,15 @@
     },
     {
       "path": "scripts/privilege-broker-posix",
-      "sha256": "dd982d7286166847ed6f4524b4a356fc2cc85f0e7e99f9be67f26dc08bd4fb84"
+      "sha256": "1bdc8eebb5f93fb9caade0b4281ad48c2c9bed5925082e8f2eb963d563f9c20e"
     },
     {
       "path": "scripts/privilege-broker-windows.ps1",
-      "sha256": "613202344c52cb41de7a622465bcb68e308ddaa3ac6db3d0c7859681dffb7a54"
+      "sha256": "14f67bc7e082375f12d4b3d377af997c9e6cadc700d2ab87679549361234261f"
     },
     {
       "path": "scripts/privilege-lane-posix",
-      "sha256": "ca81b2b06c9044ca3ab7c1a255a312a88fa58fb6a37d09423515f4664656e0da"
+      "sha256": "0a019caa6dd2b3dfb8b3d618e704eb05936f41855e66eb98af40280ffbb9970c"
     },
     {
       "path": "scripts/profile-worker-windows.ps1",
@@ -310,7 +310,7 @@
     },
     {
       "path": "skills/fleet-agents/SKILL.md",
-      "sha256": "35a7daeca5985cab1ad2325cf856f19c0d675fd7ad3fa28302230972d6d3a994"
+      "sha256": "d3aa1efa0b2333ada629bb8b127405fd3ebaee79e8349afb5222bd4b74c8878b"
     },
     {
       "path": "skills/fleet-agents/agents/openai.yaml",
@@ -326,7 +326,7 @@
     },
     {
       "path": "skills/fleet-hosts/SKILL.md",
-      "sha256": "6569d0bd835cdcac6e43f0fed4f7220844da83a7c458af227401595c37f51e3b"
+      "sha256": "8ff69b5e5e4c6c263f88a16fa9953c39f3e562c456c2bcbcf227039483c0cc64"
     },
     {
       "path": "skills/fleet-inventory/SKILL.md",
@@ -354,7 +354,7 @@
     },
     {
       "path": "skills/fleet-update/SKILL.md",
-      "sha256": "253fd890e7137ab2492ac63f7e50ba69de610af943711f5b1442382eee9016b3"
+      "sha256": "5cc44e5949de2a74132bff1719b18c98a0e6c2e1441fde1437bd95ce93772c3a"
     },
     {
       "path": "skills/fleet-update/agents/openai.yaml",
