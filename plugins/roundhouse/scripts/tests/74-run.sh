@@ -459,15 +459,26 @@ SH
         "$run_root/layers" "$run_root/package-open-tmp" >/dev/null
       grep -Fqx 'upgrade example' "$run_package_upgrade_marker" ||
         fail "full cadence skipped a linuxbrew package instead of upgrading it"
-      # apt needs root: without the privilege lane's one-time approval the
-      # pass says so (naming the command) rather than skipping silently, and
-      # runs nothing. This host has no enrolled lane.
-      : >"$run_package_upgrade_marker"
-      run_apt_out=$(ROUNDHOUSE_LANE_FIXTURE_ROOT="$run_root/no-lane" ROUNDHOUSE_LANE_FIXTURE_PLATFORM=linux \
+      # A store that resolves apt cannot override a missing inventory entry.
+      export ROUNDHOUSE_LANE_FIXTURE_ROOT="$run_root/no-lane" ROUNDHOUSE_LANE_FIXTURE_PLATFORM=linux
+      run_apt_pass() {
         fleet_run_full_pass "$run_store" vireo \
-        '{"packages":{"example":"enabled"},"package_managers":["apt"]}' \
-        '{"packages":{"example":{"apt":"example"}}}' \
-        "$run_root/layers" "$run_root/package-open-tmp")
+          '{"packages":{"example":"enabled"},"package_managers":["apt"]}' \
+          '{"packages":{"example":{"apt":"example"}}}' \
+          "$run_root/layers" "$run_root/package-open-tmp"
+      }
+      : >"$run_package_upgrade_marker"
+      run_apt_out=$(run_apt_pass)
+      grep -Fq 'hold  packages.example — local privilege lane unavailable: unsupported' <<<"$run_apt_out" ||
+        fail "full cadence offered enrollment for a host absent from inventory"
+
+      # A configured Linux host with no enrolled lane gets the approval command.
+      jq '.machines.vireo = .machines["test-apt"]' "$tmp/config.json" >"$run_root/apt-config.json"
+      chmod 600 "$run_root/apt-config.json"
+      export ROUNDHOUSE_CONFIG="$run_root/apt-config.json"
+      [ "$(lane_local_state vireo)" = needs_one_time_approval ] ||
+        fail "apt fixture did not reach the unenrolled Linux lane"
+      run_apt_out=$(run_apt_pass)
       printf '%s\n' "$run_apt_out" |
         grep -Fq 'hold  packages.example — apt needs the local privilege lane; run: roundhouse privilege-enroll vireo' ||
         fail "full cadence silently skipped an apt package instead of reporting the hold"
