@@ -1015,6 +1015,11 @@ fleet_run_promote_gate() {
   # and pick a different reconcile point than §8.2/§8.3. One state, one
   # answer: §8.2 wins.
   [ -z "$(fleet_vcs_conflicted "$1" @)" ] || return 0
+  local changed
+  changed=$(cd "$1" && jj diff -r @ --name-only) || {
+    printf 'could not list changed layer files\n'
+    return 65
+  }
   fleet_run_broken=0
   while IFS= read -r fleet_run_changed; do
     [ -n "$fleet_run_changed" ] || continue
@@ -1026,7 +1031,7 @@ fleet_run_promote_gate() {
       fleet_run_broken=1
     }
   done <<EOF
-$(cd "$1" && jj diff -r @ --name-only 2>/dev/null)
+$changed
 EOF
   # `jj diff --name-only` refuses -T, so it runs with cwd INSIDE the store or
   # every name comes back absolute.
@@ -3159,24 +3164,21 @@ fleet_run_publish() {
   # of the bookmark instead of a child of that leftover, and it is the line
   # that keeps §8.1's invariant true between runs.
   #
-  # A bookmark move that jj REFUSES is a failed publish, never a silent one: jj
-  # will not move main sideways or backwards (an @ that descends from a stale
-  # local head, not from main), and pushing the unmoved main afterwards pushes
-  # nothing while the caller reports success and the work sits in an orphan.
-  # No --allow-backwards: a move that would drop main's own commits is exactly
-  # what must not happen quietly.
-  if [ "$(jj -R "$1" log -r @ --no-graph -T 'if(empty,"y","n")')" = n ]; then
+  # Carry the exact candidate through the push. Re-reading the first main
+  # head after a failed move could silently publish a different commit.
+  local fleet_run_empty fleet_run_target
+  fleet_run_empty=$(jj -R "$1" log -r @ --no-graph -T 'empty') || return 65
+  if [ "$fleet_run_empty" = false ]; then
     jj -R "$1" describe -r @ -m "${6:-converge on $2}
 
-$(fleet_vcs_trailers "$2" "$3" "$4" "$5")" >/dev/null
-    jj -R "$1" bookmark set main \
-      -r "$(jj -R "$1" log -r @ --no-graph -T 'commit_id')" >/dev/null || {
-      printf 'roundhouse: could not move main to the new commit (it does not descend from main); nothing published\n' >&2
-      return 65
-    }
+$(fleet_vcs_trailers "$2" "$3" "$4" "$5")" >/dev/null || return 65
+    fleet_run_target=$(jj -R "$1" log -r @ --no-graph -T 'commit_id') || return 65
+    fleet_vcs_advance_main "$1" "$fleet_run_target" || return 65
+  else
+    [ "$fleet_run_empty" = true ] || return 65
+    fleet_run_target=$(fleet_vcs_heads_local "$1") || return 65
+    [ -n "$fleet_run_target" ] && [[ $fleet_run_target != *$'\n'* ]] || return 65
   fi
-  fleet_run_target=$(fleet_vcs_heads_local "$1" | head -1)
-  [ -n "$fleet_run_target" ] || return 65
   fleet_vcs_publish "$1" "$fleet_run_target"
 }
 
@@ -3511,7 +3513,7 @@ fleet_run_pass() {
   # body computes — is the pass's own. A subshell, so every `exit` below ends
   # THIS pass and hands its status back to the loop.
   errexit_require fleet_run_pass
-  local run_native_unknown=false
+  local run_native_unknown=false run_broken='' run_local_main
   run_tmp=$1
   run_mode=$2
   run_ledger="$run_tmp/alert-ledger"
@@ -3596,12 +3598,14 @@ fleet_run_pass() {
       fleet_alert_set "$run_store" "$run_host" layer-parse layer-parse true \
         "refusing to promote; converging from the last good main: $(printf '%s' "$run_broken" | head -c 300)" ||
         :
-      run_reference=$(fleet_vcs_head_origin "$run_store")
-      [ -n "$run_reference" ] || run_reference=$(fleet_vcs_heads_local "$run_store" | head -1)
-      [ "$(fleet_vcs_heads_local "$run_store" | grep -c .)" -le 1 ] || {
+      run_reference=$(fleet_vcs_head_origin "$run_store") || exit 65
+      run_local_main=$(fleet_vcs_heads_local "$run_store") || exit 65
+      [[ $run_local_main != *$'\n'* ]] || {
         printf 'roundhouse: a layer file does not parse and main is diverged; holding everything\n' >&2
         exit 65
       }
+      run_reference=${run_reference:-$run_local_main}
+      [ -n "$run_reference" ] || exit 65
     else
       fleet_alert_set "$run_store" "$run_host" layer-parse layer-parse false ''
       run_out=$(fleet_vcs_reconcile "$run_store" "$run_host" "scheduled/agent" \
@@ -4297,7 +4301,8 @@ $(fleet_vcs_trailers "$run_host" scheduled/agent \
   done
 
   # --- the full cadence's maintenance half ---
-  if [ "$run_mode" = full ]; then
+  # A re-seed can overwrite the broken host layer and a join can publish @.
+  if [ "$run_mode" = full ] && [ -z "$run_broken" ]; then
     fleet_run_full_pass "$run_store" "$run_host" "$run_fold" "$run_defs" \
       "$run_layers" "$run_tmp"
   fi
@@ -4386,6 +4391,13 @@ fleet_run_finish() {
       "$(jq -cn --arg at "$(fleet_now)" \
         '{outcome:"unreachable",source:"none",at:$at}')" || :
     printf 'roundhouse: converged from last known; nothing published (the remote was unreachable, journaled source: none)\n'
+    exit "$finish_status"
+  fi
+  # §6 step 4: @ still contains the rejected edits and any local records.
+  # Leave them together for the next pass after the operator fixes the layer.
+  if [ -n "$run_broken" ]; then
+    printf 'roundhouse: converged from the last good main; publication held until the layer edits parse\n'
+    printf 'roundhouse: starting operation %s (not pushed)\n' "$run_op"
     exit "$finish_status"
   fi
   fleet_run_publish "$run_store" "$run_host" scheduled/agent \
@@ -5692,7 +5704,7 @@ $(fleet_vcs_trailers "$rollback_host" revert \
   # the revert, the evidence is written INTO that working copy, and only then
   # does anything push. Journaling before `jj new` would write the record into
   # a commit the publish then walks away from.
-  jj -R "$rollback_store" bookmark set main -r "$rollback_revert" >/dev/null
+  fleet_vcs_advance_main "$rollback_store" "$rollback_revert" || exit 65
   jj -R "$rollback_store" new "$rollback_revert" >/dev/null
 
   if [ "$rollback_now" = true ]; then

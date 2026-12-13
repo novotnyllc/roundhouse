@@ -936,10 +936,38 @@ p0jj_disown() {
   esac
   ! runjj_outcomes "$runjj_hostonly" | grep -qx reverted ||
     fail "a disowned item was journaled reverted"
-  # A bookmark move jj refuses is a FAILED publish. An @ that descends from a
-  # stale head — here main's parent — is sideways from main; jj will not move
-  # main there, and the publish must say so and fail rather than push the
-  # unmoved main and report success while the work sits in an orphan.
+}
+
+p0jj_publication() {
+  # Even a full pass must leave the malformed host layer for the operator.
+  # Check the actual bare remote as well as both local bookmark views.
+  runjj_main=$(fleet_vcs_heads_local "$vireo")
+  runjj_layer="$vireo/hosts/vireo.yaml"
+  cp "$runjj_layer" "$rjj/good"
+  printf 'packages: [unfinished\n' >"$rjj/broken"
+  cp "$rjj/broken" "$runjj_layer"
+  runjj_out=$(runjj vireo "$cli" fleet-run --full 2>&1) ||
+    fail "fallback to the last good main failed: $runjj_out"
+  assert_contains "$runjj_out" 'converged from the last good main; publication held'
+  cmp -s "$rjj/broken" "$runjj_layer" || fail "fallback rewrote the broken layer"
+  grep -q 'hosts/vireo.yaml' "$vireo/alerts/vireo/layer-parse.yaml" ||
+    fail "fallback did not keep a local parse alert"
+  [ "$(fleet_vcs_heads_local "$vireo")" = "$runjj_main" ] &&
+    [ "$(fleet_vcs_head_origin "$vireo")" = "$runjj_main" ] &&
+    [ "$("$REAL_GIT" -C "$rjj/remote.git" rev-parse refs/heads/main)" = "$runjj_main" ] ||
+    fail "fallback promoted or published a malformed layer"
+  cp "$rjj/good" "$runjj_layer"
+  printf '# repaired\n' >>"$runjj_layer"
+  runjj vireo "$cli" fleet-run --fast >/dev/null || fail "the repaired edit did not publish"
+  "$REAL_GIT" -C "$rjj/remote.git" show main:hosts/vireo.yaml | grep -qx '# repaired' ||
+    fail "the remote lacks the repaired edit"
+  [ ! -e "$vireo/alerts/vireo/layer-parse.yaml" ] || fail "the parse alert did not clear"
+
+  # jj 0.48 accepts this sideways move. Refuse it even when the candidate
+  # would be a fast-forward of origin but would drop a local-only commit.
+  runjj_origin=$(fleet_vcs_head_origin "$vireo")
+  jj -R "$vireo" new "$runjj_origin" -m 'local only' >/dev/null
+  jj -R "$vireo" bookmark set main -r @ >/dev/null
   runjj_main=$(fleet_vcs_heads_local "$vireo")
   jj -R "$vireo" new "$runjj_main-" >/dev/null
   printf 'orphan: probe\n' >"$vireo/orphan-probe.yaml"
@@ -948,19 +976,47 @@ p0jj_disown() {
     'a publish from a stale head' 'orphan-probe' 'stale-head probe' 2>&1) ||
     runjj_status=$?
   [ "$runjj_status" -eq 65 ] ||
-    fail "a publish whose bookmark move jj refused did not fail with 65 (got $runjj_status): $runjj_out"
+    fail "a sideways move did not fail with 65 (got $runjj_status): $runjj_out"
   case $runjj_out in
     *'could not move main to the new commit'*'nothing published'*) ;;
     *) fail "a refused bookmark move was not reported: $runjj_out" ;;
   esac
   [ "$(fleet_vcs_heads_local "$vireo")" = "$runjj_main" ] ||
     fail "main moved although the publish failed"
-  [ "$(fleet_vcs_head_origin "$vireo")" = "$runjj_main" ] ||
+  [ "$(fleet_vcs_head_origin "$vireo")" = "$runjj_origin" ] ||
     fail "the remote moved although the publish failed"
-  runjj_orphan=$(jj -R "$vireo" log -r @ --no-graph -T 'commit_id')
-  jj -R "$vireo" new "$runjj_main" >/dev/null
-  jj -R "$vireo" abandon "$runjj_orphan" >/dev/null
-  [ ! -e "$vireo/orphan-probe.yaml" ] || fail "the stale-head probe left its file in the working copy"
+  [ -f "$vireo/orphan-probe.yaml" ] || fail "the refused edit was lost"
+
+  # Even a descendant of both tips is unsafe if the push would send a
+  # different commit by bookmark name.
+  jj -R "$vireo" new "$runjj_main" -m 'unbookmarked' >/dev/null
+  runjj_candidate=$(jj -R "$vireo" log -r @ --no-graph -T commit_id)
+  runjj_status=0
+  runjj_lib vireo fleet_vcs_publish "$vireo" "$runjj_candidate" 2>"$rjj/publish-err" ||
+    runjj_status=$?
+  [ "$runjj_status" -eq 65 ] || fail "a different bookmark tip passed the publish guard"
+  # A failed ancestry query can still have written a plausible answer.
+  (
+    jj() { printf '%s\n' "$runjj_candidate"; return 1; }
+    ! fleet_vcs_main_ancestry "$vireo" "$runjj_candidate" advance
+  ) || fail "a failed jj read was accepted as proof of ancestry"
+
+  # Conversely, a local fast-forward off an old main must not drop origin.
+  jj -R "$vireo" bookmark set main --allow-backwards -r "$runjj_origin-" >/dev/null
+  runjj_base=$(fleet_vcs_heads_local "$vireo")
+  jj -R "$vireo" new "$runjj_base" >/dev/null
+  printf 'stale: true\n' >"$vireo/stale.yaml"
+  runjj_status=0
+  runjj_lib vireo fleet_run_publish "$vireo" vireo interactive/human stale - \
+    2>"$rjj/publish-err" || runjj_status=$?
+  [ "$runjj_status" -eq 65 ] && [ "$(fleet_vcs_heads_local "$vireo")" = "$runjj_base" ] ||
+    fail "a local fast-forward dropping main@origin moved the bookmark"
+  runjj_status=0
+  runjj_lib vireo fleet_vcs_publish "$vireo" "$runjj_base" 2>"$rjj/publish-err" ||
+    runjj_status=$?
+  [ "$runjj_status" -eq 65 ] || fail "a rewind passed the direct publish guard"
+  [ "$("$REAL_GIT" -C "$rjj/remote.git" rev-parse refs/heads/main)" = "$runjj_origin" ] ||
+    fail "a refused publication moved the bare remote"
 }
 
 p0jj_prune_seeded() {
@@ -1848,6 +1904,7 @@ if [ "$real_jj_ok" = true ] && section_part 2; then
   p0jj_block compaction p0jj_compaction \
     'alert compaction refused over a layer edit, published, idempotent'
   p0jj_block disown p0jj_disown 'host-only disown: dry run, refusal, publish, no prune after'
+  p0jj_block publication p0jj_publication 'malformed layers stay local and publication preserves both main tips'
 fi
 if [ "$real_jj_ok" = true ] && section_part 3; then
   p0jj_block aging p0jj_aging 'evidence aging previewed by --dry-run, then published'

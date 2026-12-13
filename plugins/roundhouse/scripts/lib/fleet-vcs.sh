@@ -297,6 +297,33 @@ fleet_vcs_head_origin() {
   jj -R "$1" log -r 'present(main@origin)' --no-graph -T 'commit_id ++ "\n"'
 }
 
+fleet_vcs_main_ancestry() {
+  # In one jj view, require a candidate descended from a known main target
+  # (local alone at bootstrap), or exactly local main when pushing by name.
+  # Include every main target the candidate would drop in the answer: only
+  # the single expected commit id proves success, never a failed/empty read.
+  local known='bookmarks(exact:"main") | present(main@origin)' expected proof
+  [ -n "$2" ] || return 1
+  case $3 in
+    advance) expected="$2 & ($known)::" ;;
+    publish) expected='bookmarks(exact:"main")' ;;
+    *) return 1 ;;
+  esac
+  proof=$(jj -R "$1" log -r "($expected) | (($known) ~ ::$2)" \
+    --no-graph -T 'commit_id ++ "\n"') || return 1
+  [ "$proof" = "$2" ]
+}
+
+fleet_vcs_advance_main() {
+  # jj 0.48 only warns when moving a bookmark backwards or sideways.
+  if fleet_vcs_main_ancestry "$1" "$2" advance &&
+    jj -R "$1" bookmark set main -r "$2" >/dev/null; then
+    return 0
+  fi
+  printf 'roundhouse: could not move main to the new commit (cannot confirm descent from every main target); nothing published\n' >&2
+  return 65
+}
+
 fleet_vcs_conflicted() {
   # Non-empty output when the named revision carries a conflict.
   jj -R "$1" log -r "conflicts() & $2" --no-graph -T 'commit_id ++ "\n"'
@@ -501,8 +528,7 @@ $(fleet_vcs_trailers "$fleet_vcs_host" "$fleet_vcs_session" "$fleet_vcs_intent" 
   # Step 3. Workbench off the merge either way.
   jj -R "$fleet_vcs_repo" new "$fleet_vcs_merge" >/dev/null
   if [ -z "$(fleet_vcs_conflicted "$fleet_vcs_repo" "$fleet_vcs_merge")" ]; then
-    # A merge commit dominates every head and discards nothing.
-    jj -R "$fleet_vcs_repo" bookmark set main -r "$fleet_vcs_merge" >/dev/null
+    fleet_vcs_advance_main "$fleet_vcs_repo" "$fleet_vcs_merge" || return 65
     printf 'clean %s\n' "$fleet_vcs_merge"
   else
     printf 'conflicted %s\n' "$fleet_vcs_merge"
@@ -551,13 +577,7 @@ fleet_vcs_fold_resolution() {
   # commit that never merged `main@origin` and the dropped head's unpushed
   # content would be excluded from every later reconcile. Publication would
   # then fail non-fast-forward AFTER the run had already applied and journaled.
-  [ -z "$(jj -R "$1" log \
-    -r "(heads(bookmarks(exact:\"main\")) | present(main@origin)) ~ ::$fleet_vcs_merge" \
-    --no-graph -T 'commit_id ++ "\n"' 2>/dev/null)" ] || {
-    printf 'roundhouse: the folded merge does not dominate every main target; refusing to move the bookmark (§8.2)\n' >&2
-    return 65
-  }
-  jj -R "$1" bookmark set main -r "$fleet_vcs_merge" >/dev/null
+  fleet_vcs_advance_main "$1" "$fleet_vcs_merge" || return 65
   printf '%s\n' "$fleet_vcs_merge"
 }
 
@@ -586,7 +606,7 @@ fleet_vcs_publish() {
   # ever pushed; history MAY contain a commit that was conflicted and was
   # resolved in place, which is exactly what step 4 produces.
   #
-  # FOUR guards, and they live here rather than in the run because this is the
+  # The guards live here rather than in the run because this is the
   # only line in the system that pushes. A guard in the callers is a guard the
   # next caller forgets.
   #
@@ -635,6 +655,12 @@ fleet_vcs_publish() {
       "$(printf '%s' "$fleet_vcs_undescribed" | tr '\n' ' ')" >&2
     return 65
   }
+  # Push names the bookmark. Prove it still names exactly the checked commit
+  # and includes the known remote tip, even for callers that set main directly.
+  if ! fleet_vcs_main_ancestry "$1" "$2" publish; then
+    printf 'roundhouse: cannot verify main at the checked commit descending from main@origin; nothing published\n' >&2
+    return 65
+  fi
   # THE ONE LINE THAT PUSHES. A failed push is never dressed as success — but a
   # CONCURRENT REMOTE MOVE is not a failure, it is the routine case the §6.1
   # cycle absorbs: another host pushed since this host last fetched, so
