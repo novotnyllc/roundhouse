@@ -66,8 +66,20 @@ lane. Validation requires that sibling to be a configured `platform: wsl`,
 6. **Lane check** — run `"$CLI" privilege-lane-status HOST OUT.json`. Require
    `ready` before local privilege work. Report `disabled`, `legacy`,
    `unsupported`, `unreachable` or `needs_one_time_approval` as returned.
-   On `drifted`, get fresh consent before re-enrolling. Never edit the
-   protected tree.
+   On `drifted`, pause privileged submissions, including scheduled apt
+   work. Before upgrading an old queue or retrying interrupted enrollment,
+   keep the sealed plans and any `lane-pending.json`. Check each pending ID
+   against the original host's receipts, lane journal and fresh inventory
+   as described in `roundhouse:fleet-update`. Keep unknown outcomes on hold.
+   Never replay them or clear the pending plan by hand.
+
+   Verify the host and user again and get fresh consent before re-enrolling.
+   Enrollment moves the old `ingress` queue to `claims/ingress-v1` and opens
+   `ingress-v2`. Ordinary dispatch rejects retired requests, including v2
+   requests in the old queue. A refusal cannot settle a missing receipt
+   from a different helper. If queues conflict, stop for operator review.
+   Never recreate the old path or edit the protected tree. Require a fresh
+   `ready` status before resuming.
 7. **Browser automation** (consent; macOS and Linux hosts in the
    `browser-agents` group only) — after `roundhouse:fleet-agents` applies
    Ardia and the pinned `agentcookie`, pair out of band, and note that
