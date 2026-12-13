@@ -2,9 +2,12 @@
 
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, lstatSync, readdirSync, readFileSync, readlinkSync, realpathSync, statSync } from "node:fs";
-import { homedir } from "node:os";
-import { join, parse, resolve, sep } from "node:path";
+import {
+  accessSync, chmodSync, constants, lstatSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync,
+  rmSync, statSync, writeFileSync,
+} from "node:fs";
+import { homedir, tmpdir } from "node:os";
+import { delimiter, join, parse, resolve, sep } from "node:path";
 import { createInterface } from "node:readline";
 
 const TIMEOUT_MS = 15_000;
@@ -111,6 +114,80 @@ function treesIdentical(left, right, options = {}) {
   }
 }
 
+// Codex clones a Git marketplace with a plain `git clone` and gives up after
+// 30s ("git clone marketplace source timed out after 30s"). A full clone of a
+// big marketplace (impeccable: 1.1 GB, dotnet-agent-skills: 651 MB) cannot
+// finish in that on a slow link, so the marketplace is held for good: each
+// retry starts the same doomed clone. Codex reads only the checked-out tree,
+// never the history, so give the app server a `git` that clones with
+// `--filter=blob:none`: commits and trees come at once, and only the blobs
+// of the checked-out revision are fetched (impeccable: ~140 MB, a few
+// seconds). Every other git call passes through untouched. POSIX only; set
+// ROUNDHOUSE_CODEX_FULL_CLONE=1 to leave Codex's clone alone.
+const PARTIAL_CLONE_SHIM = (realGit) => `#!/bin/sh
+real='${realGit.replaceAll("'", "'\\''")}'
+for a in "$@"; do
+  case $a in
+    --filter|--filter=*) exec "$real" "$@" ;;
+  esac
+done
+n=$#
+seen=0
+skip=0
+while [ "$n" -gt 0 ]; do
+  a=$1
+  shift
+  n=$((n - 1))
+  set -- "$@" "$a"
+  if [ "$skip" = 1 ]; then
+    skip=0
+  elif [ "$seen" = 0 ]; then
+    case $a in
+      -c | -C) skip=1 ;;
+      clone)
+        seen=1
+        set -- "$@" --filter=blob:none
+        ;;
+      *) seen=2 ;;
+    esac
+  fi
+done
+exec "$real" "$@"
+`;
+
+function findExecutable(name, searchPath) {
+  for (const dir of (searchPath || "").split(delimiter)) {
+    if (!dir) continue;
+    const candidate = resolve(dir, name);
+    try {
+      if (!statSync(candidate).isFile()) continue;
+      accessSync(candidate, constants.X_OK);
+      return candidate;
+    } catch {
+      // Not here; try the next directory.
+    }
+  }
+  return null;
+}
+
+// A private directory holding the shim, and the environment that puts it
+// first on PATH. Null when there is nothing to do (Windows, opted out, no git).
+function partialCloneEnvironment() {
+  if (process.platform === "win32" || process.env.ROUNDHOUSE_CODEX_FULL_CLONE === "1") return null;
+  const realGit = findExecutable("git", process.env.PATH);
+  if (!realGit) return null;
+  let dir;
+  try {
+    dir = mkdtempSync(join(tmpdir(), "roundhouse-git-"));
+    writeFileSync(join(dir, "git"), PARTIAL_CLONE_SHIM(realGit), { mode: 0o700 });
+    chmodSync(join(dir, "git"), 0o700);
+  } catch {
+    if (dir) rmSync(dir, { recursive: true, force: true });
+    return null;
+  }
+  return { dir, env: { ...process.env, PATH: `${dir}${delimiter}${process.env.PATH}` } };
+}
+
 function spawnCodex(codexExecutable, args, options) {
   const shell = process.platform === "win32" && /\.(?:cmd|bat)$/i.test(codexExecutable);
   // cmd.exe receives a command string when shell is enabled, so preserve a
@@ -155,9 +232,11 @@ class AppServer {
     this.pending = new Map();
     this.stderr = "";
     this.warnings = [];
+    this.partialClone = partialCloneEnvironment();
     this.child = spawnCodex(codexExecutable, ["app-server", "--stdio"], {
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
+      ...(this.partialClone ? { env: this.partialClone.env } : {}),
     });
     this.child.stderr.setEncoding("utf8");
     this.child.stderr.on("data", (chunk) => {
@@ -239,12 +318,16 @@ class AppServer {
   }
 
   async close() {
-    if (this.child.exitCode != null) return;
-    this.child.stdin.end();
-    const exited = new Promise((resolve) => this.child.once("exit", resolve));
-    const timer = setTimeout(() => terminateCodexChild(this.child), 1_000);
-    await exited;
-    clearTimeout(timer);
+    try {
+      if (this.child.exitCode != null) return;
+      this.child.stdin.end();
+      const exited = new Promise((resolve) => this.child.once("exit", resolve));
+      const timer = setTimeout(() => terminateCodexChild(this.child), 1_000);
+      await exited;
+      clearTimeout(timer);
+    } finally {
+      if (this.partialClone) rmSync(this.partialClone.dir, { recursive: true, force: true });
+    }
   }
 }
 

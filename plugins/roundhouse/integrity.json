@@ -50,7 +50,7 @@
     },
     {
       "path": "scripts/codex-plugin-hooks.mjs",
-      "sha256": "901bc943cf15bf9eac41d10a895b5a044688c223ab1ad828badc877f0ddd117a"
+      "sha256": "c39f5fe4cd5fd4331fe7f28fa0c4d3dfb2f83df5dbef1d1c5dd53effec8d7d1d"
     },
     {
       "path": "scripts/codex-plugin-hooks.ps1",
