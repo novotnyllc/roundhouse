@@ -150,13 +150,15 @@ install_auth_artifact() (
   operation=$1
   config=$2
   target=$3
-  id=$(jq -r '.id' "$operation")
-  secret_ref=$(jq -r --arg id "$id" '.auth_artifacts[$id].secret_ref // empty' "$config")
+  # The apply loop calls this in a conditional, so errexit is suppressed.
+  id=$(jq -r '.id' "$operation") || return 64
+  secret_ref=$(jq -r --arg id "$id" '.auth_artifacts[$id].secret_ref // empty' "$config") || return 64
   destination=$(jq -r --arg id "$id" --arg target "$target" \
-    '.auth_artifacts[$id].paths[$target] // .auth_artifacts[$id].path // empty' "$config")
-  destination=$(expand_user_path "$destination")
-  mode=$(jq -r --arg id "$id" '.auth_artifacts[$id].mode // "0600"' "$config")
-  max_bytes=$(jq -r --arg id "$id" '.auth_artifacts[$id].max_bytes // 10485760' "$config")
+    '.auth_artifacts[$id].paths[$target] // .auth_artifacts[$id].path // empty' "$config") || return 64
+  [ -n "$destination" ] || return 64
+  destination=$(expand_user_path "$destination") || return 64
+  mode=$(jq -r --arg id "$id" '.auth_artifacts[$id].mode // "0600"' "$config") || return 64
+  max_bytes=$(jq -r --arg id "$id" '.auth_artifacts[$id].max_bytes // 10485760' "$config") || return 64
   jq -e --arg id "$id" --arg secret_ref "$secret_ref" --slurpfile operation "$operation" '
     .auth_artifacts[$id].strategy == "encrypted-install" and
     $secret_ref != "" and
@@ -176,7 +178,7 @@ install_auth_artifact() (
     printf 'roundhouse: 1Password CLI is unavailable\n' >&2
     return 69
   }
-  parent=$(dirname -- "$destination")
+  parent=$(dirname -- "$destination") || return 64
   [ -d "$parent" ] && [ ! -L "$parent" ] || {
     printf 'roundhouse: auth destination parent is not a regular directory\n' >&2
     return 64
@@ -186,13 +188,25 @@ install_auth_artifact() (
     return 64
   }
   if [ -e "$destination" ] || [ -L "$destination" ]; then
-    check_private_owned_file "$destination" "existing auth destination"
+    check_private_owned_file "$destination" "existing auth destination" || return 64
   fi
 
-  temporary=$(mktemp "$parent/.roundhouse-auth.XXXXXX")
+  verify_args=$(jq -er --arg id "$id" '.auth_artifacts[$id].verify[]' "$config") || {
+    printf 'roundhouse: encrypted auth install requires native verification\n' >&2
+    return 64
+  }
+  set --
+  while IFS= read -r argument; do
+    set -- "$@" "$argument"
+  done <<EOF
+$verify_args
+EOF
+  [ -n "${1:-}" ] || return 64
+
+  temporary=$(mktemp "$parent/.roundhouse-auth.XXXXXX") || return 70
   backup=
   installed=0
-  # shellcheck disable=SC2329 # invoked by EXIT and signal traps
+  # shellcheck disable=SC2329 # invoked by the EXIT trap
   cleanup_auth_install() {
     [ -z "$temporary" ] || rm -f "$temporary"
     temporary=
@@ -214,44 +228,33 @@ install_auth_artifact() (
     fi
   }
   trap cleanup_auth_install EXIT
-  trap 'cleanup_auth_install; exit 70' HUP INT TERM
-  chmod 600 "$temporary"
+  trap 'exit 70' HUP INT TERM
+  chmod 600 "$temporary" || return 70
   if ! op read "$secret_ref" >"$temporary"; then
     printf 'roundhouse: secret retrieval failed\n' >&2
     return 70
   fi
-  size=$(wc -c <"$temporary" | tr -d ' ')
+  size=$(wc -c <"$temporary") || return 70
   [ "$size" -gt 0 ] && [ "$size" -le "$max_bytes" ] || {
     printf 'roundhouse: retrieved auth artifact has an invalid size\n' >&2
     return 70
   }
-  chmod "$mode" "$temporary"
+  chmod "$mode" "$temporary" || return 70
   if [ -f "$destination" ]; then
-    backup=$(mktemp "$parent/.roundhouse-auth-backup.XXXXXX")
-    chmod 600 "$backup"
-    cp -p "$destination" "$backup"
+    backup=$(mktemp "$parent/.roundhouse-auth-backup.XXXXXX") || return 70
+    chmod 600 "$backup" || return 70
+    cp -p "$destination" "$backup" || return 70
   fi
-  mv -f "$temporary" "$destination"
-  temporary=
+  mv -f "$temporary" "$destination" || return 70
   installed=1
+  temporary=
 
-  verify_count=$(jq -r --arg id "$id" '.auth_artifacts[$id].verify // [] | length' "$config")
-  [ "$verify_count" -gt 0 ] || {
-    printf 'roundhouse: encrypted auth install requires native verification\n' >&2
-    return 64
-  }
-  set --
-  while IFS= read -r argument; do
-    set -- "$@" "$argument"
-  done <<EOF
-$(jq -r --arg id "$id" '.auth_artifacts[$id].verify[]' "$config")
-EOF
   if ! "$@" >/dev/null 2>&1; then
     printf 'roundhouse: auth verification failed; restoring prior state\n' >&2
     return 70
   fi
   installed=0
-  [ -z "$backup" ] || rm -f "$backup"
+  [ -z "$backup" ] || rm -f "$backup" || return 70
   backup=
   trap - EXIT HUP INT TERM
 )

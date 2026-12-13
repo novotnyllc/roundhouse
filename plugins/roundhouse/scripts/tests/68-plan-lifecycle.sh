@@ -951,6 +951,42 @@ t_next_second
 auth_rollback_plan_id=$(jq -r '.plan_id' "$tmp/auth-rollback-plan.json")
 cp "$tmp/home/.test-auth" "$tmp/auth-before-failed-verify"
 printf '%s\n' '{"portable":"invalid"}' >"$OP_SECRET_FILE"
+# The apply loop tests execute_plan_operation in a conditional, suppressing
+# errexit throughout the install. A failed replacement must never run verify.
+jq '.operations[0]' "$tmp/auth-rollback-plan.json" >"$tmp/auth-operation.json"
+for auth_fault in backup rename unsafe; do
+  (
+    # shellcheck source=../lib/host.sh
+    . "$script_dir/lib/host.sh"
+    # shellcheck source=../lib/plan-apply.sh
+    . "$script_dir/lib/plan-apply.sh"
+    HOME="$tmp/auth-fault-$auth_fault"
+    mkdir "$HOME"
+    cp "$tmp/auth-before-failed-verify" "$HOME/.test-auth"
+    chmod 600 "$HOME/.test-auth"
+    case $auth_fault in
+      backup) cp() { : >"$HOME/fault"; return 1; } ;;
+      rename) mv() { : >"$HOME/fault"; return 1; } ;;
+      unsafe) chmod 666 "$HOME/.test-auth" ;;
+    esac
+    auth_mode=$(test_file_mode "$HOME/.test-auth")
+    # Fail verification after a broken backup, but accept the stale file after a failed rename.
+    auth-check() { : >"$HOME/verified"; [ "$auth_fault" != backup ]; }
+    if execute_plan_operation "$tmp/auth-operation.json" "$tmp/config.json" test-host 2>/dev/null; then
+      fail "auth replacement reported success after $auth_fault failure"
+    fi
+    [ "$auth_fault" = unsafe ] || [ -e "$HOME/fault" ] ||
+      fail "auth replacement did not exercise $auth_fault failure"
+    cmp -s "$tmp/auth-before-failed-verify" "$HOME/.test-auth" &&
+      [ "$(test_file_mode "$HOME/.test-auth")" = "$auth_mode" ] ||
+      fail "auth $auth_fault failure changed the prior credential"
+    [ ! -e "$HOME/verified" ] || fail "auth $auth_fault failure ran verification"
+    if find "$HOME" -name '.roundhouse-auth*' -print -quit | grep -q .; then
+      fail "auth $auth_fault failure left a temporary or backup file"
+    fi
+  )
+done
+
 if AUTH_CHECK_FAIL=1 "$cli" apply-plan "$tmp/auth-rollback-plan.json" \
   "$auth_rollback_plan_id" "$tmp/auth-rollback-result.jsonl" >/dev/null 2>&1; then
   fail "encrypted auth install succeeded despite failed native verification"
