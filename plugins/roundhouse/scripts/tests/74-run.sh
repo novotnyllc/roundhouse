@@ -27,6 +27,23 @@ if [ -n "$fleet_fixture_yq" ]; then
     export ROUNDHOUSE_FLEET_STORE HOME
     mkdir -p "$HOME"
 
+    # A refused group scalar wipes out the fleet state before the host map
+    # replaces it. The host then defaults to enabled. Also keep the duplicate
+    # refused write held and the fully overridden item out of the hold set.
+    (
+      layers="$run_root/class-holds"
+      mkdir -p "$layers/before" "$layers/work" "$layers/reviewed/hosts" "$layers/reviewed/groups/new"
+      printf 'plugins: {x: {state: disabled}}\n' >"$layers/reviewed/fleet.yaml"
+      printf 'groups: [new]\nplugins: {x: {marketplace: approved}}\npackages: {masked: local}\n' \
+        >"$layers/reviewed/hosts/vireo.yaml"
+      printf 'packages: {joined: forbidden}\n' >"$layers/reviewed/groups/new.yaml"
+      printf 'plugins: {x: enabled}\npackages: {joined: forbidden, masked: forbidden}\n' \
+        >"$layers/reviewed/groups/new/extra.yaml"
+      held=$(fleet_run_changed_items "$layers/before" "$layers/reviewed" "$layers/reviewed" \
+        groups/new/extra.yaml "$layers/work" vireo)
+      [ "$held" = $'packages.joined\nplugins.x' ] || fail "wrong group class holds: $held"
+    )
+
     # --- the pass flush keeps current state and journals changes plus heartbeats ---
     (
       run_batch_store="$run_root/journal-batch/store"

@@ -1110,11 +1110,10 @@ fleet_run_file_items_at_change() (
 )
 
 fleet_run_changed_items() (
-  # BEFORE DENIED REVIEWED PATH WORKDIR HOST. Compare this layer's own
-  # values, including deletions, with today's higher-priority layers applied
-  # to each side. Lower layers cannot mask a change: two denied files could
-  # otherwise each supply the same value when the other is withdrawn.
-  local ns='' tree=$3 files file found=false before=$1/$4 denied=$2/$4
+  # BEFORE DENIED REVIEWED PATH WORKDIR HOST. Substitute each version of
+  # the file in the reviewed fold. A scalar can erase inherited map fields
+  # even when a higher layer replaces the scalar with another map.
+  local ns='' tree=$3 files file before=$1/$4 denied=$2/$4
   set -o pipefail
   printf '{}\n' >"$5/empty.yaml" || return 65
   [ -f "$before" ] || before=$5/empty.yaml
@@ -1131,27 +1130,33 @@ fleet_run_changed_items() (
       files=$(fleet_tier_files "$tree" definitions) || return 65 ;;
     *) files=$(fleet_layer_files "$tree" "$6") || return 65 ;;
   esac
-  local target="$tree/$4"
-  set --
+  local target="$tree/$4" start=-1 before_files=() denied_files=()
   while IFS= read -r file; do
     if [ "$file" = "$target" ]; then
-      found=true
-      set --
-    elif [ "$found" = true ]; then
-      set -- "$@" "$file"
+      start=${#before_files[@]}
+      before_files+=("$before")
+      denied_files+=("$denied")
+    else
+      before_files+=("$file")
+      denied_files+=("$file")
     fi
   done <<<"$files"
-  [ "$found" = true ] || return 0
-  {
-    fleet_fold_read "$fleet_fold_merge_program" "$before" "$@" || exit 65
-    fleet_fold_read "$fleet_fold_merge_program" "$denied" "$@" || exit 65
-  } | jq -sr --arg ns "$ns" '
-    if length != 2 or any(.[]; type != "object") then error("invalid layer")
+  [ "$start" -ge 0 ] || return 0
+  # Also compare from the changed file up so identical denied writes in
+  # lower layers cannot mask each other. Both comparisons keep host overrides.
+  local offset offsets=(0)
+  [ "$start" -eq 0 ] || offsets+=("$start")
+  for offset in "${offsets[@]}"; do
+    fleet_fold_read "$fleet_fold_merge_program" "${before_files[@]:offset}" || exit 65
+    fleet_fold_read "$fleet_fold_merge_program" "${denied_files[@]:offset}" || exit 65
+  done | jq -sr --arg ns "$ns" --argjson pairs "${#offsets[@]}" '
+    if length != 2 * $pairs or any(.[]; type != "object") then error("invalid layer")
     else . end |
-    . as [$before, $denied] |
+    . as [$before, $denied, $partial_before, $partial_denied] |
     map(to_entries[] | select(.value | type == "object") |
       .key as $c | .value | keys[] | [$c, .]) | unique[] as $p |
-    select(($before | getpath($p)) != ($denied | getpath($p))) |
+    select(($before | getpath($p)) != ($denied | getpath($p)) or
+      ($partial_before | getpath($p)) != ($partial_denied | getpath($p))) |
     $ns + ($p | join("."))'
 )
 
