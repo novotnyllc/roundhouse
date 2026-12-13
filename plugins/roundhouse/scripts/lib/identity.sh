@@ -12,10 +12,80 @@ identity_path() {
   fi
 }
 
+# Use OpenSSH's host spelling, including for hashed entries. Enrollment pins
+# a server key. A CA marker would authorize other keys with the same signer.
+write_automation_host_key() (
+  set -o pipefail
+  host=$(printf '%s' "$1" | LC_ALL=C tr '[:upper:]' '[:lower:]') || exit 64
+  port=$2
+  fingerprint=$3
+  known_hosts=$4
+  lookup=$host
+  [ "$port" = 22 ] || lookup="[$host]:$port"
+  ssh_keygen=$(system_ssh_keygen_path) || exit 69
+  key=$("$ssh_keygen" -F "$lookup" -f "$known_hosts" 2>/dev/null | awk '
+    /^#/ { next }
+    NF < 3 || $1 ~ /^@/ || $2 ~ /-cert/ { exit 1 }
+    {
+      candidate=$2 " " $3
+      if (key && key != candidate) exit 1
+      key=candidate
+    }
+    END { if (!key) exit 1; print key }
+  ') || {
+    printf 'roundhouse: automation known-hosts requires one unambiguous host key for %s\n' "$lookup" >&2
+    exit 64
+  }
+  observed=$(printf '%s\n' "$key" | "$ssh_keygen" -lf - -E sha256 2>/dev/null | awk '{ print $2 }') &&
+    [ "$observed" = "$fingerprint" ] || {
+      printf 'roundhouse: automation known-hosts fingerprint does not match route %s\n' "$lookup" >&2
+      exit 64
+    }
+  # A bare-host revocation also covers that key on other ports.
+  if [ "$port" != 22 ] && "$ssh_keygen" -F "$host" -f "$known_hosts" 2>/dev/null |
+    awk -v key="$key" '$1 == "@revoked" && ($3 " " $4) == key { revoked=1 } END { exit !revoked }'; then
+    printf 'roundhouse: automation host key is revoked for %s\n' "$host" >&2
+    exit 64
+  fi
+  printf '%s %s\n' "$lookup" "$key"
+)
+
+# Give the client only the verified key. OpenSSH can retry a nondefault port
+# against bare-host entries. HostKeyAlias would also rename certificate principals.
+invoke_pinned_ssh_client() (
+  route=$1
+  identity=$2
+  shift 2
+  host=$(printf '%s\n' "$route" | jq -er '.host') || exit 64
+  port=$(printf '%s\n' "$route" | jq -er '.port') || exit 64
+  fingerprint=$(printf '%s\n' "$route" | jq -er '.pinned_host_key_fingerprint') || exit 64
+  known_hosts=$(jq -r '.known_hosts_path' "$identity") || exit 64
+  # Keep SSH configuration tokens and whitespace out of UserKnownHostsFile.
+  pin_dir=$(mktemp -d /tmp/roundhouse-ssh.XXXXXX) || exit 64
+  trap 'rm -rf "$pin_dir"' EXIT
+  trap 'exit 64' HUP INT TERM
+  write_automation_host_key "$host" "$port" "$fingerprint" "$known_hosts" >"$pin_dir/known_hosts" || exit 64
+  # SFTP interprets an unbracketed colon as the start of a remote path.
+  case $1:$host in /usr/bin/sftp:*:*) host="[$host]" ;; esac
+  env -i HOME=/nonexistent PATH=/usr/bin:/bin LC_ALL=C LANG=C TZ=UTC SSH_AUTH_SOCK= \
+    "$@" -F /dev/null -i "$(jq -r '.private_key_path' "$identity")" \
+    -o "CertificateFile=$(jq -r '.certificate_path' "$identity")" \
+    -o "UserKnownHostsFile=$pin_dir/known_hosts" -o GlobalKnownHostsFile=/dev/null \
+    -o StrictHostKeyChecking=yes -o UpdateHostKeys=no -o VerifyHostKeyDNS=no \
+    -o CheckHostIP=no -o 'HostKeyAlgorithms=-*cert*' \
+    -o IdentitiesOnly=yes -o IdentityAgent=none -o BatchMode=yes \
+    -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no \
+    -o PreferredAuthentications=publickey -o NumberOfPasswordPrompts=0 \
+    -o ProxyCommand=none -o ProxyJump=none -o CanonicalizeHostname=no \
+    -o ClearAllForwardings=yes -o ControlMaster=no -o ControlPath=none -o PermitLocalCommand=no \
+    -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=2 \
+    -o "Port=$port" -o "User=$(printf '%s\n' "$route" | jq -r '.request_user')" -- "$host"
+)
+
 validate_node_identity_file() (
   identity=$1
   config=$2
-  check_private_owned_file "$identity" "node identity overlay"
+  check_private_owned_file "$identity" "node identity overlay" || exit 64
   jq -e --slurpfile config "$config" '
     . as $identity |
     type == "object" and
@@ -78,11 +148,11 @@ validate_node_identity_file() (
         ;;
     esac
   done
-  check_owner_only_file "$private_key" "node private key"
-  check_private_owned_file "$certificate" "node certificate"
-  check_private_owned_file "$known_hosts" "automation known-hosts file"
-  ssh_keygen=$(system_ssh_keygen_path)
-  tmp=$(mktemp -d "${TMPDIR:-/tmp}/roundhouse-identity.XXXXXX")
+  check_owner_only_file "$private_key" "node private key" || exit 64
+  check_private_owned_file "$certificate" "node certificate" || exit 64
+  check_private_owned_file "$known_hosts" "automation known-hosts file" || exit 64
+  ssh_keygen=$(system_ssh_keygen_path) || exit 69
+  tmp=$(mktemp -d "${TMPDIR:-/tmp}/roundhouse-identity.XXXXXX") || exit 64
   trap 'rm -rf "$tmp"' EXIT HUP INT TERM
   if ! {
     "$ssh_keygen" -y -f "$private_key" >"$tmp/private.pub" 2>/dev/null &&
@@ -154,34 +224,19 @@ validate_node_identity_file() (
   jq -r '
     .machines[] | .privilege_broker.automation_transport // empty |
     [.host,(.port | tostring),.pinned_host_key_fingerprint] | @tsv
-  ' "$config" >"$tmp/automation-routes"
-  route_number=0
+  ' "$config" >"$tmp/automation-routes" || exit 64
   tab=$(printf '\t')
   while IFS="$tab" read -r route_host route_port route_fingerprint; do
     [ -n "$route_host" ] || continue
-    route_number=$((route_number + 1))
-    route_lookup="[$route_host]:$route_port"
-    if ! "$ssh_keygen" -F "$route_lookup" -f "$known_hosts" \
-        >"$tmp/route-$route_number.matches" 2>/dev/null ||
-      ! "$ssh_keygen" -lf "$tmp/route-$route_number.matches" -E sha256 \
-        >"$tmp/route-$route_number.fingerprints" 2>/dev/null; then
-      printf 'roundhouse: automation known-hosts has no key for %s\n' "$route_lookup" >&2
-      exit 64
-    fi
-    awk '{ print $2 }' "$tmp/route-$route_number.fingerprints" | LC_ALL=C sort -u \
-      >"$tmp/route-$route_number.unique"
-    if [ "$(wc -l <"$tmp/route-$route_number.unique" | tr -d ' ')" -ne 1 ] ||
-      [ "$(sed -n '1p' "$tmp/route-$route_number.unique")" != "$route_fingerprint" ]; then
-      printf 'roundhouse: automation known-hosts fingerprint does not match route %s\n' "$route_lookup" >&2
-      exit 64
-    fi
+    write_automation_host_key "$route_host" "$route_port" "$route_fingerprint" "$known_hosts" \
+      >/dev/null || exit 64
   done <"$tmp/automation-routes"
 )
 
 public_node_identity() (
   identity=$1
   config=$2
-  validate_node_identity_file "$identity" "$config"
+  validate_node_identity_file "$identity" "$config" || return
   jq -S '{
     schema:"roundhouse.originating-node-identity",schema_version:1,
     fleet_domain,node_id,node_key_fingerprint,fleet_ca_fingerprint,ca_generation,

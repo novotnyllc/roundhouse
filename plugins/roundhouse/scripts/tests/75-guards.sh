@@ -182,7 +182,7 @@ if [ -n "$fleet_fixture_yq" ]; then
     cli_function_body fleet_remove_command |
       awk '/fleet_host_name_ok/ { seen = 1 } / rm -/ { exit(seen ? 0 : 1) }' ||
       fail "fleet-remove reaches an rm before it validates HOST"
-    for guard_verb in fleet_add_command fleet_renew_command \
+    for guard_verb in fleet_enroll_add fleet_renew_command \
       fleet_reconstitute_command; do
       cli_function_body "$guard_verb" | grep -q 'fleet_host_name_ok' ||
         fail "$guard_verb does not validate its host argument"
@@ -390,7 +390,7 @@ YAML
       fail "a hyphenated UUID in a remote URL false-positived as a secret"
 
     # --- enrollment ergonomics: identity vs transport, and the remote CLI ---
-    guard_add=$(cli_function_body fleet_add_command)
+    guard_add=$(cli_function_body fleet_enroll_add)
     printf '%s\n' "$guard_add" | grep -q 'add_remote_q=$(printf.*%q' ||
       fail "fleet-add does not shell-quote the remote before remote bootstrap"
     printf '%s\n' "$guard_add" | grep -q 'jj git clone --colocate \$add_remote_q' ||
@@ -647,7 +647,7 @@ JSONC
     # …and `fleet-add` consumes it as a REFUSAL that records nothing. The
     # verdict is read before any roster write, so a public remote never
     # acquires a roster line naming a new machine.
-    cli_function_body fleet_add_command >"$tmp/guards-add.sh"
+    cli_function_body fleet_enroll_add >"$tmp/guards-add.sh"
     grep -q 'fleet_remote_visibility_probe' "$tmp/guards-add.sh" ||
       fail "fleet-add does not establish the remote's posture at enrollment (§10.6 stays one manual step per host)"
     assert_ordered "$tmp/guards-add.sh" 'fleet_remote_visibility_probe' \
@@ -670,13 +670,8 @@ JSONC
     grep -q 'remote posture.*unverified' "$tmp/guards-add.sh" ||
       fail "fleet-add does not record the unverified posture path"
 
-    # --- §7.3a the host-name allowlist, the sink joins/<h>.yaml reaches ---
-    # A joins/ file is written by a NON-MEMBER, and its `.address` (and file
-    # name) reach `ssh_run` as a destination argv (fleet_enroll_process_joins).
-    # fleet_host_name_ok is the one predicate that gates it: a leading `-`
-    # becomes an ssh OPTION (`-oProxyCommand=…`), a metacharacter is shell
-    # injection, and `.`/`..`/empty are the path-escape names — all refused,
-    # only a real host/IP shape accepted.
+    # Both the join basename and configured SSH alias must be safe host names.
+    # The requested address must match the alias and never supplies SSH argv.
     for guard_badhost in '-oProxyCommand=curl|sh' '-oProxyCommand' \
         'a;rm -rf x' 'a b' 'a|b' 'a$(x)' 'a/../b' '' . ..; do
       ! fleet_host_name_ok "$guard_badhost" ||
@@ -686,6 +681,17 @@ JSONC
       fleet_host_name_ok "$guard_goodhost" ||
         fail "fleet_host_name_ok refused a legitimate host/IP: [$guard_goodhost]"
     done
+    mkdir -p "$guard_root/pending" "$guard_root/redirected"
+    ln -s "$guard_root/redirected" "$guard_root/pending/joins"
+    touch "$guard_root/redirected/wren.yaml" "$guard_root/pending/other.yaml"
+    ! fleet_enroll_clear_join "$guard_root/pending" wren &&
+      [ -f "$guard_root/redirected/wren.yaml" ] ||
+      fail "join cleanup followed a redirected joins directory"
+    rm "$guard_root/pending/joins"
+    mkdir "$guard_root/pending/joins"
+    ! fleet_enroll_clear_join "$guard_root/pending" ../other &&
+      [ -f "$guard_root/pending/other.yaml" ] ||
+      fail "join cleanup accepted a path outside joins"
 
     guard_long=$(awk 'BEGIN { while (n++ < 401) printf "x" }')
     [ "$(printf '%s' "$guard_long" | wc -c | tr -d ' ')" -eq 401 ] ||
@@ -896,7 +902,8 @@ OPLOG
 
     # --- §10.6 sync-adopt-pin: the containment carries, the record does not ---
     guard_pin="$guard_root/pin.json"
-    jq -n '{sha:"sha-rh-2", version:"9.9.9", updated_by:"wren"}' >"$guard_pin"
+    guard_sha=1234567890123456789012345678901234567890
+    jq -n --arg sha "$guard_sha" '{sha:$sha, version:"9.9.9", updated_by:"wren"}' >"$guard_pin"
     # roundhouse updating itself is gated on a peer already carrying the pin.
     guard_status=0
     guard_out=$("$cli" fleet-adopt-pin roundhouse "$guard_pin") || guard_status=$?
@@ -908,11 +915,20 @@ OPLOG
     # them would be a second policy to keep in step with the first.
     "$cli" fleet-adopt-pin ponytail "$guard_pin" >/dev/null ||
       fail "an ordinary plugin was contained like roundhouse"
-    # The evidence is applied/<updating-host>.yaml, and §7.3 says only that
-    # host could have written it.
-    fleet_applied_record "$guard_store" wren plugins.roundhouse sha-rh-2 "$(fleet_now)"
+    # Loose files have no verified author. The signed positive case lives in 93.
+    fleet_applied_record "$guard_store" wren plugins.roundhouse "$guard_sha" "$(fleet_now)"
+    guard_status=0
+    guard_out=$("$cli" fleet-adopt-pin roundhouse "$guard_pin" 2>/dev/null) || guard_status=$?
+    [ "$guard_status" -eq 65 ] && printf '%s\n' "$guard_out" | jq -e '.adopted == false' >/dev/null ||
+      fail "an unverified working-copy file authorized a self-update"
+    jq -n --arg v "$plugin_version" '{version:$v, updated_by:"missing"}' >"$guard_pin"
+    guard_status=0
+    guard_out=$("$cli" fleet-adopt-pin roundhouse "$guard_pin") || guard_status=$?
+    [ "$guard_status" -eq 65 ] && printf '%s\n' "$guard_out" | jq -e '.adopted == false' >/dev/null ||
+      fail "a missing pin SHA matched the running version or an absent record"
+    jq -n --arg v "$plugin_version" --arg sha "$guard_sha" '{version:$v, sha:$sha}' >"$guard_pin"
     guard_out=$("$cli" fleet-adopt-pin roundhouse "$guard_pin") ||
-      fail "roundhouse refused a pin a peer has applied"
+      fail "roundhouse refused the version already running here"
     [ "$(printf '%s\n' "$guard_out" | jq -r '.adopted')" = true ] ||
       fail "the adopt record does not say it adopted"
     # §14: the record is an ordinary item under the closed category set. v1

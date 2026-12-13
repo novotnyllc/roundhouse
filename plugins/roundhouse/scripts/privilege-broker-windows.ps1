@@ -1157,57 +1157,114 @@ function New-ReadinessProbeRequest([object]$ControlRequest, [object]$Generation,
     }
 }
 
+function Read-ReadinessPolicy([object]$Generation) {
+    $Bytes = [IO.File]::ReadAllBytes($Generation.Files.Policy)
+    $Policy = @(ConvertFrom-CanonicalAsciiBytes $Bytes 4096 "policy")
+    $Constraints = @(ConvertFrom-CanonicalAsciiBytes ([IO.File]::ReadAllBytes($Generation.Files.Constraints)) 32768 "constraints")
+    if ($Policy.Count -ne 12 -or $Policy[0] -cne "policy|1|catalog=1" -or
+        $Constraints[0] -cne "constraints|1|generation=$($Generation.Epoch)|policy-sha256=$(Get-Sha256Bytes $Bytes)") {
+        throw "invalid_readiness_policy"
+    }
+    # Validate even disabled rows. Tokenless inventory also reads the
+    # package IDs from this file, independently of mutation authorization.
+    $Previous = ""
+    $Seen = @{}
+    foreach ($Line in $Constraints | Select-Object -Skip 1) {
+        if ($Line.Length -gt 2048 -or [StringComparer]::Ordinal.Compare($Previous, $Line) -ge 0) {
+            throw "invalid_readiness_constraints"
+        }
+        $Previous = $Line
+        $Parts = $Line.Split('|')
+        if ($Parts[0] -ceq "profile") { continue }
+        if ($Parts[0] -notlike "winget-*" -and ($Parts.Count -lt 2 -or $Parts[1] -notlike "winget.*")) { continue }
+        $Upgrade = $Parts[0] -ceq "winget-upgrade"
+        $Verb = if ($Upgrade) { "upgrade" } else { "install" }
+        $Count = if ($Upgrade) { 16 } else { 14 }
+        $Version = '^[0-9A-Za-z][0-9A-Za-z.+:~_-]{0,127}$'
+        if ($Parts.Count -ne $Count -or $Parts[0] -cne "winget-$Verb" -or
+            $Parts[1] -cne "winget.$Verb-machine-package.v1" -or -not (Test-Token $Parts[2]) -or
+            $Seen.ContainsKey("$Verb|$($Parts[2])") -or $Parts[7] -cne "machine" -or
+            @($Parts[3..5 + 8..10] | Where-Object { -not (Test-Atom $_) }).Count -gt 0 -or
+            -not (Test-Digest $Parts[6]) -or $Parts[11] -cnotmatch $Version -or
+            $Parts[4] -cne $Generation.ProviderContext.SourceName -or
+            $Parts[5] -cne $Generation.ProviderContext.SourceId -or
+            $Parts[6] -cne $Generation.ProviderContext.SourceArgumentSha256 -or
+            ($Upgrade -and ($Parts[12] -cnotmatch $Version -or -not (Test-UInt $Parts[13]) -or
+                [long]$Parts[13] -gt 2147483647)) -or
+            $Parts[-2] -cne "provider-enforced-manifest-hash" -or $Parts[-1] -cne "source-delegated-all") {
+            throw "invalid_readiness_constraints"
+        }
+        $Seen["$Verb|$($Parts[2])"] = $true
+    }
+    return @{ Actions = $Policy; Constraints = $Constraints }
+}
+
+function Test-ReadinessActionEnabled([string[]]$PolicyLines, [string[]]$ConstraintLines,
+    [string]$Action, [string]$Context, [string]$Kind) {
+    $Rows = @($PolicyLines | Where-Object { $_.StartsWith("action|$Action|", [StringComparison]::Ordinal) })
+    if ($Rows.Count -ne 1) { throw "invalid_readiness_policy" }
+    $Policy = $Rows[0].Split('|')
+    if ($Policy.Count -ne 6 -or $Policy[2] -cne $Context -or $Policy[3] -cnotin @("enabled", "disabled") -or
+        $Policy[4] -cne $Kind) { throw "invalid_readiness_policy" }
+    # The policy catalog uses a dash for tokenless inventory and unconfigured
+    # actions. Profile actions share a group even if only one is enabled.
+    $Profile = $Action.StartsWith("profile.")
+    $Group = @($ConstraintLines | Select-Object -Skip 1 | Where-Object {
+        $Parts = $_.Split('|')
+        ($Profile -and $Parts[0] -ceq "profile") -or
+            ($Parts[0] -cne "profile" -and $Parts.Count -gt 1 -and $Parts[1] -ceq $Action)
+    })
+    if ($Policy[5] -ceq "-") {
+        if (($Kind -cne "none" -and $Policy[3] -ceq "enabled") -or
+            ($Group.Count -gt 0 -and (-not $Profile -or
+                -not ($PolicyLines -cmatch '^action\|profile\..*\|[0-9a-f]{64}$')))) {
+            throw "invalid_readiness_policy"
+        }
+    } elseif ($Kind -ceq "none" -or -not (Test-Digest $Policy[5]) -or $Group.Count -eq 0 -or
+        (Get-Sha256Bytes (ConvertTo-CanonicalAsciiBytes $Group)) -cne $Policy[5]) {
+        throw "invalid_readiness_policy"
+    }
+    return $Policy[3] -ceq "enabled"
+}
+
 function Get-EnabledWinGetReadinessBindings([object]$Generation) {
-    $PolicyLines = ConvertFrom-CanonicalAsciiBytes ([IO.File]::ReadAllBytes($Generation.Files.Policy)) 65536 "policy"
-    $ConstraintLines = ConvertFrom-CanonicalAsciiBytes ([IO.File]::ReadAllBytes($Generation.Files.Constraints)) 4194304 "constraints"
-    $Actions = @("winget.install-machine-package.v1", "winget.inventory-machine.v1", "winget.upgrade-machine-package.v1")
+    $Policy = Read-ReadinessPolicy $Generation
+    $ConstraintLines = $Policy.Constraints
+    $Actions = [ordered]@{
+        "winget.install-machine-package.v1" = "winget-package-version-set-sha256"
+        "winget.inventory-machine.v1" = "none"
+        "winget.upgrade-machine-package.v1" = "winget-package-channel-set-sha256"
+    }
     $Bindings = New-Object Collections.Generic.List[object]
-    foreach ($Action in $Actions) {
-        $Matches = @($PolicyLines | Where-Object {
-            $Parts = $_.Split('|'); $Parts.Count -eq 6 -and $Parts[0] -ceq "action" -and $Parts[1] -ceq $Action
-        })
-        if ($Matches.Count -ne 1) { throw "invalid_readiness_policy" }
-        $Policy = $Matches[0].Split('|')
-        if ($Policy[2] -cne "windows-system-v1" -or $Policy[3] -cnotin @("enabled", "disabled") -or
-            -not (Test-Token $Policy[4]) -or -not (Test-Digest $Policy[5])) { throw "invalid_readiness_policy" }
-        if ($Policy[3] -cne "enabled") { continue }
+    foreach ($Action in $Actions.Keys) {
+        if (-not (Test-ReadinessActionEnabled $Policy.Actions $ConstraintLines $Action "windows-system-v1" $Actions[$Action])) {
+            continue
+        }
         if ($Action -ceq "winget.inventory-machine.v1") {
-            [void]$Bindings.Add([pscustomobject]@{ Action = $Action; Token = "-"; Context = "windows-system-v1" })
+            [void]$Bindings.Add([pscustomobject]@{ Action = $Action; Token = "-"; Context = "windows-system-v1"
+                InventoryRows = $ConstraintLines })
             continue
         }
         $Prefix = if ($Action -ceq "winget.install-machine-package.v1") { "winget-install" } else { "winget-upgrade" }
-        $ExpectedCount = if ($Prefix -ceq "winget-install") { 14 } else { 16 }
-        $Tokens = @{}
         foreach ($Line in $ConstraintLines) {
             $Parts = $Line.Split('|')
-            if ($Parts.Count -lt 2 -or $Parts[0] -cne $Prefix -or $Parts[1] -cne $Action) { continue }
-            if ($Parts.Count -ne $ExpectedCount -or -not (Test-Token $Parts[2]) -or $Tokens.ContainsKey($Parts[2])) {
-                throw "invalid_readiness_constraints"
-            }
-            $Tokens[$Parts[2]] = $true
-            [void]$Bindings.Add([pscustomobject]@{ Action = $Action; Token = $Parts[2]; Context = "windows-system-v1" })
+            if ($Parts[0] -cne $Prefix) { continue }
+            [void]$Bindings.Add([pscustomobject]@{ Action = $Action; Token = $Parts[2]; Context = "windows-system-v1"
+                Constraint = $Parts })
         }
-        if ($Tokens.Count -eq 0) { throw "readiness_enabled_action_without_token" }
     }
     if ($Bindings.Count -gt $script:MaximumReadinessProbeBindings) { throw "readiness_probe_capacity_exceeded" }
     return @($Bindings | Sort-Object @{ Expression = { "$($_.Action)|$($_.Token)" }; Ascending = $true })
 }
 
 function Get-EnabledProfileReadinessBindings([object]$Generation) {
-    $PolicyLines = ConvertFrom-CanonicalAsciiBytes ([IO.File]::ReadAllBytes($Generation.Files.Policy)) 65536 "policy"
-    $ConstraintLines = ConvertFrom-CanonicalAsciiBytes ([IO.File]::ReadAllBytes($Generation.Files.Constraints)) 4194304 "constraints"
+    $Policy = Read-ReadinessPolicy $Generation
+    $ConstraintLines = $Policy.Constraints
     $Actions = New-Object Collections.Generic.List[string]
     foreach ($Action in @("profile.apply-managed-bundle.v1", "profile.inventory-managed-state.v1")) {
-        $Matches = @($PolicyLines | Where-Object {
-            $Parts = $_.Split('|'); $Parts.Count -eq 6 -and $Parts[0] -ceq "action" -and $Parts[1] -ceq $Action
-        })
-        if ($Matches.Count -ne 1) { throw "invalid_readiness_policy" }
-        $Policy = $Matches[0].Split('|')
-        if ($Policy[2] -cne "windows-user-s4u-v1" -or $Policy[3] -cnotin @("enabled", "disabled") -or
-            $Policy[4] -cne "profile-bundle-set-sha256" -or -not (Test-Digest $Policy[5])) {
-            throw "invalid_readiness_policy"
+        if (Test-ReadinessActionEnabled $Policy.Actions $ConstraintLines $Action "windows-user-s4u-v1" "profile-bundle-set-sha256") {
+            [void]$Actions.Add($Action)
         }
-        if ($Policy[3] -ceq "enabled") { [void]$Actions.Add($Action) }
     }
     if ($Actions.Count -eq 0) { return @() }
     $Tokens = New-Object Collections.Generic.List[string]; $Seen = @{}
@@ -1312,6 +1369,22 @@ function Get-WinGetStateAuthoritySha256([int]$Epoch, [object]$Generation, [objec
         "end-state-authority|"))
 }
 
+function Get-WinGetInstallerRequirements([string[]]$Fields) {
+    $ExpectedCount = if ($Fields[0] -ceq "winget-install") { 14 } else { 16 }
+    $InstallerTypes = @(if ($Fields.Count -eq $ExpectedCount) { $Fields[10].Split(',') })
+    $AllowedInstallerTypes = @("burn", "exe", "inno", "msi", "msix", "nullsoft", "portable", "wix", "zip")
+    if ($Fields.Count -ne $ExpectedCount -or $Fields[7] -cne "machine" -or
+        $Fields[8] -cnotin @("x86", "x64", "arm", "arm64", "neutral") -or
+        $Fields[9] -notmatch '^[A-Za-z][A-Za-z0-9-]{1,19}$' -or $InstallerTypes.Count -lt 1 -or
+        @($InstallerTypes | Where-Object { $AllowedInstallerTypes -cnotcontains $_ }).Count -ne 0 -or
+        (@($InstallerTypes | Sort-Object -Unique) -join ',') -cne ($InstallerTypes -join ',')) {
+        throw "invalid_winget_constraints"
+    }
+    $QuotedTypes = ($InstallerTypes | ForEach-Object { '"' + $_ + '"' }) -join ','
+    return ',"architectures":["' + $Fields[8] + '"],"locale":["' + $Fields[9] +
+        '"],"installerTypes":[' + $QuotedTypes + ']'
+}
+
 function Get-WinGetExpectedSettingsSha256([object]$Request, [object]$Generation) {
     $Requirements = '"scope":"machine"'
     if ($Request.Fields.'action-id' -cne "winget.inventory-machine.v1") {
@@ -1329,19 +1402,7 @@ function Get-WinGetExpectedSettingsSha256([object]$Request, [object]$Generation)
         })
         if ($Matches.Count -ne 1) { throw "invalid_winget_constraints" }
         $Fields = $Matches[0].Split('|')
-        $ExpectedCount = if ($Prefix -ceq "winget-install") { 14 } else { 16 }
-        $InstallerTypes = if ($Fields.Count -eq $ExpectedCount) { @($Fields[10].Split(',')) } else { @() }
-        $AllowedInstallerTypes = @("burn", "exe", "inno", "msi", "msix", "nullsoft", "portable", "wix", "zip")
-        if ($Fields.Count -ne $ExpectedCount -or $Fields[7] -cne "machine" -or
-            $Fields[8] -cnotin @("x86", "x64", "arm", "arm64", "neutral") -or
-            $Fields[9] -notmatch '^[A-Za-z][A-Za-z0-9-]{1,19}$' -or $InstallerTypes.Count -lt 1 -or
-            @($InstallerTypes | Where-Object { $AllowedInstallerTypes -cnotcontains $_ }).Count -ne 0 -or
-            (@($InstallerTypes | Sort-Object -Unique) -join ',') -cne ($InstallerTypes -join ',')) {
-            throw "invalid_winget_constraints"
-        }
-        $QuotedTypes = ($InstallerTypes | ForEach-Object { '"' + $_ + '"' }) -join ','
-        $Requirements += ',"architectures":["' + $Fields[8] + '"],"locale":["' + $Fields[9] +
-            '"],"installerTypes":[' + $QuotedTypes + ']'
+        $Requirements += Get-WinGetInstallerRequirements $Fields
     }
     $Settings = '{"$schema":"https://aka.ms/winget-settings.schema.json","source":{' +
         '"autoUpdateIntervalInMinutes":0},"interactivity":{"disable":true},"installBehavior":{' +
@@ -1449,21 +1510,12 @@ function Open-ProtectedWinGetModule([string]$Root, [object]$Generation, [switch]
         IdentitySha256 = $IdentitySha256; Version = $Lock.Version }
 }
 
-function Get-WinGetModuleConstraint([object]$Request, [object]$Generation) {
-    if ($Request.Fields.'action-id' -ceq "winget.inventory-machine.v1") { return $null }
-    [void](Get-WinGetExpectedSettingsSha256 $Request $Generation)
-    $Prefix = if ($Request.Fields.'action-id' -ceq "winget.install-machine-package.v1") {
-        "winget-install"
-    } elseif ($Request.Fields.'action-id' -ceq "winget.upgrade-machine-package.v1") {
-        "winget-upgrade"
-    } else { throw "invalid_winget_action" }
-    $Matches = @(ConvertFrom-CanonicalAsciiBytes ([IO.File]::ReadAllBytes($Generation.Files.Constraints)) `
-        4194304 "constraints" | Where-Object {
-            $Parts = $_.Split('|'); $Parts.Count -ge 3 -and $Parts[0] -ceq $Prefix -and
-                $Parts[1] -ceq $Request.Fields.'action-id' -and $Parts[2] -ceq $Request.Fields.'policy-token'
-        })
-    if ($Matches.Count -ne 1) { throw "invalid_winget_constraints" }
-    $Fields = $Matches[0].Split('|')
+function Get-WinGetModuleConstraint([object]$Binding) {
+    # Execute the exact row authorized by Read-ReadinessPolicy, even if a
+    # generation file changes between the policy check and module lookup.
+    if ($Binding.Action -ceq "winget.inventory-machine.v1") { return $null }
+    $Fields = $Binding.Constraint
+    [void](Get-WinGetInstallerRequirements $Fields)
     if ($Fields[8] -ceq "neutral") { throw "unsupported_architecture" }
     if ($Fields[10].Contains(',')) { throw "unsupported_installer_type_set" }
     return $Fields
@@ -1489,7 +1541,7 @@ function Get-WinGetPackageStateSha256([string]$PackageId, [string]$InstalledVers
         "source-state-sha256|$SourceStateSha256", "end-package-state|"))
 }
 
-function Resolve-WinGetModulePackage([object]$Generation, [string[]]$Constraint) {
+function Resolve-WinGetModulePackage([object]$Generation, [string[]]$Constraint, [switch]$ReadinessProbe) {
     $Id = $Constraint[3]; $Source = $Constraint[4]
     $Found = @(Microsoft.WinGet.Client\Find-WinGetPackage -Id $Id -Source $Source `
         -MatchOption EqualsCaseInsensitive -ErrorAction Stop)
@@ -1501,16 +1553,22 @@ function Resolve-WinGetModulePackage([object]$Generation, [string[]]$Constraint)
     if ($Installed.Count -gt 1 -or ($Installed.Count -eq 1 -and $Installed[0].Id -cne $Id)) {
         throw "installed_state_drift"
     }
+    return Resolve-WinGetPackageState $Generation $Constraint $Found[0] $Installed -ReadinessProbe:$ReadinessProbe
+}
+
+function Resolve-WinGetPackageState([object]$Generation, [string[]]$Constraint, [object]$Catalog,
+    [object[]]$Installed, [switch]$ReadinessProbe) {
+    $Id = $Constraint[3]
     $InstalledVersion = if ($Installed.Count -eq 1) { [string]$Installed[0].InstalledVersion } else { "-" }
     if ($Constraint[0] -ceq "winget-install") {
         $Candidate = $Constraint[11]
-        if ($Found[0].AvailableVersions -cnotcontains $Candidate) { throw "unsupported_version" }
+        if ($Catalog.AvailableVersions -cnotcontains $Candidate) { throw "unsupported_version" }
     } else {
         if ($Installed.Count -ne 1) { throw "package_state_drift" }
         $Candidate = $null; $SelectedInfo = $null
-        foreach ($Version in @($Found[0].AvailableVersions)) {
+        foreach ($Version in @($Catalog.AvailableVersions)) {
             if ($Version -notmatch '^[A-Za-z0-9][A-Za-z0-9.+:_~-]{0,127}$') { continue }
-            $Info = $Found[0].GetPackageVersionInfo($Version)
+            $Info = $Catalog.GetPackageVersionInfo($Version)
             if ($Info.CompareToVersion($Constraint[11]) -ceq "Lesser" -or
                 $Info.CompareToVersion($Constraint[12]) -ceq "Greater") { continue }
             [int]$Major = 0
@@ -1520,39 +1578,44 @@ function Resolve-WinGetModulePackage([object]$Generation, [string[]]$Constraint)
                 $Candidate = $Version; $SelectedInfo = $Info
             }
         }
-        if ($null -eq $Candidate -or $Installed[0].CompareToVersion($Candidate) -cne "Lesser") {
-            throw "unsupported_version"
-        }
+        # A successful upgrade must still allow read-only post-inventory.
+        # Keep the mutation path strictly forward-only.
+        if ($null -eq $Candidate) { throw "unsupported_version" }
+        if ($InstalledVersion -ceq $Candidate) {
+            if (-not $ReadinessProbe) { throw "unsupported_version" }
+        } elseif ($Installed[0].CompareToVersion($Candidate) -cne "Lesser") { throw "unsupported_version" }
     }
     $SourceState = Get-WinGetSourceStateSha256 $Generation.ProviderContext
     $PreState = Get-WinGetPackageStateSha256 $Id $InstalledVersion $Candidate $Constraint[8] `
         $Constraint[9] $Constraint[10] $SourceState
-    return [pscustomobject]@{ Found = $Found[0]; InstalledVersion = $InstalledVersion
+    return [pscustomobject]@{ Found = $Catalog; InstalledVersion = $InstalledVersion
         CandidateVersion = $Candidate; PreStateSha256 = $PreState; SourceStateSha256 = $SourceState }
 }
 
-function Get-WinGetModulePrecondition([string]$Root, [object]$Request, [object]$Generation) {
+function Get-WinGetModulePrecondition([string]$Root, [object]$Binding, [object]$Generation) {
+    $Constraint = Get-WinGetModuleConstraint $Binding
     [void](Open-ProtectedWinGetModule $Root $Generation -Import)
-    $Constraint = Get-WinGetModuleConstraint $Request $Generation
     if ($null -eq $Constraint) { return Get-WinGetSourceStateSha256 $Generation.ProviderContext }
-    return (Resolve-WinGetModulePackage $Generation $Constraint).PreStateSha256
+    return (Resolve-WinGetModulePackage $Generation $Constraint -ReadinessProbe).PreStateSha256
 }
 
 function Invoke-WinGetModuleOperation([string]$Root, [object]$Request, [object]$Generation,
     [ref]$LaunchCommitted) {
+    $Authorized = @(Get-EnabledWinGetReadinessBindings $Generation | Where-Object {
+        $_.Action -ceq $Request.Fields.'action-id' -and $_.Token -ceq $Request.Fields.'policy-token'
+    })
+    if ($Authorized.Count -ne 1) { throw "invalid_readiness_policy" }
+    $Constraint = Get-WinGetModuleConstraint $Authorized[0]
     $Attestation = Open-ProtectedWinGetModule $Root $Generation -Import
     $Context = $Generation.ProviderContext
-    $Constraint = Get-WinGetModuleConstraint $Request $Generation
     $Packages = New-Object Collections.Generic.List[string]
     $SourceState = Get-WinGetSourceStateSha256 $Context
     $PreState = $SourceState; $PostState = $SourceState
     $ProviderStatus = "not-applicable"; $ExtendedError = "-"; $InstallerError = "-"
     $RebootRequired = $false; $State = "completed"; $Reason = "inventory_verified"
     if ($null -eq $Constraint) {
-        $ConstraintLines = ConvertFrom-CanonicalAsciiBytes ([IO.File]::ReadAllBytes($Generation.Files.Constraints)) `
-            4194304 "constraints"
         $Seen = @{}; $Index = 0
-        foreach ($Line in $ConstraintLines) {
+        foreach ($Line in $Authorized[0].InventoryRows) {
             $Fields = $Line.Split('|')
             if ($Fields.Count -lt 11 -or $Fields[0] -cnotin @("winget-install", "winget-upgrade")) { continue }
             $Key = "$($Fields[3])|$($Fields[4])"
@@ -3964,8 +4027,8 @@ function Invoke-BrokerReadinessProbes {
     if ($null -eq $Request.PSObject.Properties["IsReadiness"] -or -not $Request.IsReadiness) {
         throw "invalid_readiness_control"
     }
-    $WinGetBindings = Get-EnabledWinGetReadinessBindings $Generation
-    $ProfileBindings = Get-EnabledProfileReadinessBindings $Generation
+    $WinGetBindings = @(Get-EnabledWinGetReadinessBindings $Generation)
+    $ProfileBindings = @(Get-EnabledProfileReadinessBindings $Generation)
     $AllBindingCount = $WinGetBindings.Count + $ProfileBindings.Count
     if ($AllBindingCount -lt 1 -or $AllBindingCount -gt $script:MaximumReadinessProbeBindings) {
         throw "readiness_probe_capacity_exceeded"
@@ -3974,9 +4037,9 @@ function Invoke-BrokerReadinessProbes {
     $ProfileRows = New-Object Collections.Generic.List[string]
     if ($WinGetBindings.Count -gt 0) {
         foreach ($Binding in $WinGetBindings) {
-            $ProbeRequest = New-ReadinessProbeRequest $Request $Generation $Binding.Action $Binding.Token `
-                $Binding.Context $script:EmptySha256
-            $Precondition = Get-WinGetModulePrecondition $Root $ProbeRequest $Generation
+            [void](New-ReadinessProbeRequest $Request $Generation $Binding.Action $Binding.Token `
+                $Binding.Context $script:EmptySha256)
+            $Precondition = Get-WinGetModulePrecondition $Root $Binding $Generation
             [void]$ActionRows.Add("action|$($Binding.Action)|$($Binding.Context)|$($Binding.Token)|$Precondition")
         }
     }
@@ -4441,6 +4504,92 @@ function Invoke-SelfTest {
         if ((Get-WinGetStateAuthoritySha256 7 $FixtureGeneration $ProviderContext) -cne $VectorAuthority) {
             throw "WinGet state authority parity self-test failed"
         }
+        # Exercise the same policy and empty generation used at enrollment,
+        # then add a single pinned channel and probe it after convergence.
+        $DefaultPolicy = [IO.File]::ReadAllLines((Join-Path $PSScriptRoot "../references/privilege-policy.default"))
+        $PolicyPath = Join-Path $Root "fixture.policy"
+        $ConstraintsPath = Join-Path $Root "fixture.constraints"
+        $BindingGeneration = [pscustomobject]@{ Epoch = 1; ProviderContext = $ProviderContext
+            Files = @{ Policy = $PolicyPath; Constraints = $ConstraintsPath } }
+        function Set-FixturePolicy([string[]]$Lines, [string[]]$Rows = @()) {
+            $PolicyBytes = ConvertTo-CanonicalAsciiBytes $Lines
+            [IO.File]::WriteAllBytes($PolicyPath, $PolicyBytes)
+            $Header = "constraints|1|generation=1|policy-sha256=$(Get-Sha256Bytes $PolicyBytes)"
+            [IO.File]::WriteAllBytes($ConstraintsPath, (ConvertTo-CanonicalAsciiBytes (@($Header) + $Rows)))
+        }
+        Set-FixturePolicy $DefaultPolicy
+        $DefaultBindings = @(Get-EnabledWinGetReadinessBindings $BindingGeneration)
+        if ($DefaultBindings.Count -ne 1 -or $DefaultBindings[0].Action -cne "winget.inventory-machine.v1" -or
+            $DefaultBindings[0].Token -cne "-" -or @(Get-EnabledProfileReadinessBindings $BindingGeneration).Count -ne 0) {
+            throw "default readiness bindings self-test failed"
+        }
+        $Channel = "winget-upgrade|winget.upgrade-machine-package.v1|fixture|Example.Package|catalog-name|catalog-id|" +
+            "$($ProviderContext.SourceArgumentSha256)|machine|x64|en-US|msi|1.0|2.0|2|provider-enforced-manifest-hash|source-delegated-all"
+        $ChannelDigest = Get-Sha256Bytes (ConvertTo-CanonicalAsciiBytes @($Channel))
+        $ChannelPolicy = $DefaultPolicy.Replace("disabled|winget-package-channel-set-sha256|-",
+            "enabled|winget-package-channel-set-sha256|$ChannelDigest")
+        Set-FixturePolicy $ChannelPolicy $Channel
+        $ChannelBindings = @(Get-EnabledWinGetReadinessBindings $BindingGeneration)
+        $UpgradeRequest = [pscustomobject]@{ Fields = @{
+            'action-id' = "winget.upgrade-machine-package.v1"; 'policy-token' = "fixture" } }
+        if ($ChannelBindings.Count -ne 2 -or $ChannelBindings[1].Token -cne "fixture" -or
+            (Get-WinGetModuleConstraint $ChannelBindings[1])[10] -cne "msi") {
+            throw "pinned channel readiness self-test failed"
+        }
+        # Recompute both hashes so only the binding to the attested source can fail.
+        foreach ($OtherCatalog in @(
+            $Channel.Replace("catalog-name", "Catalog-name"),
+            $Channel.Replace("catalog-id", "other-id"),
+            $Channel.Replace($ProviderContext.SourceArgumentSha256, ("a" * 64)))) {
+            $OtherDigest = Get-Sha256Bytes (ConvertTo-CanonicalAsciiBytes @($OtherCatalog))
+            Set-FixturePolicy $ChannelPolicy.Replace($ChannelDigest, $OtherDigest) $OtherCatalog
+            foreach ($ActionRequest in @($Request, $UpgradeRequest)) {
+                $Rejected = $false; $Committed = $false
+                try { [void](Invoke-WinGetModuleOperation $Root $ActionRequest $BindingGeneration ([ref]$Committed)) }
+                catch { $Rejected = $_.Exception.Message -ceq "invalid_readiness_constraints" }
+                if (-not $Rejected -or $Committed) { throw "WinGet accepted a different catalog" }
+            }
+        }
+        if (((Get-WinGetModuleConstraint $ChannelBindings[1]) -join "|") -cne $Channel -or
+            $ChannelBindings[0].InventoryRows[1] -cne $Channel) { throw "WinGet reread an unbound constraint" }
+        Set-FixturePolicy $ChannelPolicy.Replace("enabled|", "disabled|") $Channel
+        if (@(Get-EnabledWinGetReadinessBindings $BindingGeneration).Count -ne 0) {
+            throw "disabled action advertised"
+        }
+        foreach ($Disabled in @($Request, $UpgradeRequest)) {
+            $Rejected = $false; $Committed = $false
+            try { [void](Invoke-WinGetModuleOperation $Root $Disabled $BindingGeneration ([ref]$Committed)) }
+            catch { $Rejected = $_.Exception.Message -ceq "invalid_readiness_policy" }
+            if (-not $Rejected -or $Committed) { throw "disabled action authorized" }
+        }
+        foreach ($InvalidPolicy in @(
+            $ChannelPolicy.Replace($ChannelDigest, "-"),
+            $ChannelPolicy.Replace($ChannelDigest, ("b" * 64)),
+            $ChannelPolicy.Replace("enabled|none|-", "enabled|none|$ChannelDigest"))) {
+            Set-FixturePolicy $InvalidPolicy $Channel
+            $Rejected = $false
+            try { [void](Get-EnabledWinGetReadinessBindings $BindingGeneration) }
+            catch { $Rejected = $_.Exception.Message -ceq "invalid_readiness_policy" }
+            if (-not $Rejected) { throw "invalid readiness policy self-test failed" }
+        }
+        $Catalog = [pscustomobject]@{ AvailableVersions = @("2.0") }
+        $Catalog | Add-Member ScriptMethod GetPackageVersionInfo {
+            $Info = [pscustomobject]@{}
+            $Info | Add-Member ScriptMethod CompareToVersion { if ($args[0] -ceq "2.0") { "Equal" } else { "Greater" } }
+            return $Info
+        }
+        $Current = [pscustomobject]@{ InstalledVersion = "2.0" }
+        $Current | Add-Member ScriptMethod CompareToVersion { "Equal" }
+        $Verified = Resolve-WinGetPackageState $FixtureGeneration $Channel.Split('|') $Catalog @($Current) -ReadinessProbe
+        $PostState = Get-WinGetPackageStateSha256 "Example.Package" "2.0" "2.0" "x64" "en-US" "msi" `
+            (Get-WinGetSourceStateSha256 $ProviderContext)
+        if ($Verified.CandidateVersion -cne "2.0" -or $Verified.PreStateSha256 -cne $PostState) {
+            throw "already-current readiness self-test failed"
+        }
+        $Rejected = $false
+        try { [void](Resolve-WinGetPackageState $FixtureGeneration $Channel.Split('|') $Catalog @($Current)) }
+        catch { $Rejected = $_.Exception.Message -ceq "unsupported_version" }
+        if (-not $Rejected) { throw "already-current mutation self-test failed" }
         $SettingsSha256 = Get-WinGetExpectedSettingsSha256 $Request $FixtureGeneration
         $StateIdentifierSha256 = Get-Sha256Utf8Text $ProviderContext.StateIdentifier
         $SourceLine = "source|catalog-id|catalog-name|Microsoft.PreIndexed.Package|" +

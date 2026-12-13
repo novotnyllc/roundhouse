@@ -247,6 +247,9 @@ assert_contains "$fleet_agents_text" '**Revocation lives in the chain, and posit
 assert_contains "$fleet_agents_text" '**The KRL is the emergency lever, not the default.**'
 assert_contains "$fleet_agents_text" 'freeze at position in
 history'
+assert_contains "$fleet_agents_text" 'fleet-adopt-pin PLUGIN PIN.json` is advisory'
+assert_contains "$fleet_agents_text" 'Clear stale join requests'
+assert_contains "$fleet_agents_text" 'Require fresh consent'
 # Checkpoints are tags and the archive is part of the protocol.
 assert_contains "$fleet_agents_text" '**A
 bookmark does not do this.**'
@@ -326,6 +329,10 @@ assert_contains "$fleet_update_text" 'roundhouse fleet-schedule install'
 assert_contains "$fleet_update_text" 'systemd **user** timer pair'
 assert_contains "$fleet_update_text" 'per-user** scheduled task'
 case $fleet_update_text in
+  *'Windows hook helper exits 69'*'`PATH node`'*'`CODEX-BUNDLED node`'*'`Claude-bundled node`'*'WSL interop recovery'*) ;;
+  *) fail "fleet-update omits Windows hook runtime diagnostics or WSL recovery" ;;
+esac
+case $fleet_update_text in
   *'three-phase sync run'*)
     fail "fleet-update still schedules the deleted three-phase sync run"
     ;;
@@ -342,10 +349,21 @@ assert_contains "$fleet_update_text" 'a second run finds the lock
 held and exits 0 without acting'
 assert_contains "$fleet_update_text" 'Exit 75 is the STALE-lock refusal'
 assert_contains "$fleet_update_text" 'whose `meta.json` is missing so its age cannot be read'
-assert_contains "$fleet_update_text" 'Unattended runs route privileged package work through the
-host'
-assert_contains "$fleet_update_text" 'After every plugin `install`, `update`, or `enable` operation'
-assert_contains "$fleet_update_text" 'scripts/codex-plugin-hooks.ps1 approve PLUGIN@MARKETPLACE'
+# A scheduled run may carry verified trust, never grant first-time approval.
+assert_contains "$fleet_update_text" 'managed automatic path'
+assert_contains "$fleet_update_text" 'Automatic approval only carries existing trust'
+assert_contains "$fleet_update_text" 'Manual approval requires explicit consent'
+case $fleet_update_text in
+  *'approve-codex-plugin-hooks'*|*'codex-plugin-hooks.ps1 approve'*|*'codex-plugin-hooks.mjs approve'*)
+    fail "fleet-update directs the operator to a bare hook approval command" ;;
+esac
+assert_contains "$fleet_update_text" '`privilege_lane: "disabled"` or a `legacy` route'
+assert_contains "$fleet_update_text" 'opts out of scheduled apt actions'
+assert_contains "$fleet_update_text" 'lookup-privilege-result PLAN INDEX OUTPUT'
+assert_contains "$fleet_update_text" 'Never resubmit'
+assert_contains "$fleet_update_text" '`install_scope: "user"`'
+assert_contains "$fleet_update_text" '`--scope user`'
+assert_contains "$fleet_update_text" 'Refuse remote mixed plans containing ordinary operations'
 assert_contains "$fleet_update_text" '$SHELL -lc'
 
 # fleet-hosts carries the store-credential lifecycle and the restore sequence.
@@ -357,6 +375,11 @@ assert_contains "$fleet_hosts_text" '**Never embed
    the credential in the remote URL**'
 assert_contains "$fleet_hosts_text" 'Scope it to the single private
    store repository and reuse it for nothing else'
+assert_contains "$fleet_hosts_text" '`expected_hostname` and `expected_user`'
+assert_contains "$fleet_hosts_text" 'consent for persistent access'
+assert_contains "$fleet_hosts_text" 'Removal cascades to those leaves'
+assert_contains "$fleet_hosts_text" '`joins/<host>.yaml`'
+assert_ordered "$fleet_hosts_skill" 'fleet-remove HOST' '**Config removal**'
 assert_contains "$fleet_hosts_text" '**Revoke the store credential alongside SSH trust**'
 assert_contains "$fleet_hosts_text" '## Restore a host'
 assert_contains "$fleet_hosts_text" 'configs plus a shopping list'

@@ -120,13 +120,15 @@ function Test-PrivilegePolicy([string[]]$Lines) {
         if ($Line -notmatch '^[\x20-\x7e]+$') { return $false }
         $Fields = $Line.Split('|')
         if ($Fields.Count -ne 6 -or $Fields[0] -cne "action" -or
-            -not $Expected.Contains($Fields[1]) -or $Seen.ContainsKey($Fields[1]) -or
+            $Fields[1] -cnotin $Expected.Keys -or $Seen.ContainsKey($Fields[1]) -or
             ($Previous.Length -gt 0 -and [StringComparer]::Ordinal.Compare($Previous, $Fields[1]) -ge 0) -or
             $Fields[2] -cne $Expected[$Fields[1]][0] -or
             $Fields[4] -cne $Expected[$Fields[1]][1] -or
-            $Fields[3] -notin @("enabled", "disabled") -or
+            $Fields[3] -cnotin @("enabled", "disabled") -or
             ($Fields[4] -eq "none" -and $Fields[5] -cne "-") -or
-            ($Fields[4] -ne "none" -and $Fields[5] -cne "-" -and $Fields[5] -notmatch '^[0-9a-f]{64}$')) {
+            ($Fields[4] -ne "none" -and $Fields[5] -cne "-" -and $Fields[5] -cnotmatch '^[0-9a-f]{64}$') -or
+            ($Fields[4] -ne "none" -and $Fields[3] -ceq "enabled" -and $Fields[5] -ceq "-" -and
+                $Fields[2].StartsWith("windows-"))) {
             return $false
         }
         $Seen[$Fields[1]] = $true
@@ -149,7 +151,7 @@ function Get-CanonicalAsciiLines([string]$Path, [int]$MaximumBytes) {
 
 function Test-PrivilegeConstraints([string[]]$PolicyLines, [string[]]$Lines, [string]$FileDigest) {
     if ($null -eq $Lines -or $Lines.Count -lt 1 -or
-        $Lines[0] -notmatch '^constraints\|1\|generation=([1-9][0-9]{0,9})\|policy-sha256=([0-9a-f]{64})$') {
+        $Lines[0] -cnotmatch '^constraints\|1\|generation=([1-9][0-9]{0,9})\|policy-sha256=([0-9a-f]{64})$') {
         return $null
     }
     [int64]$Generation = $Matches[1]
@@ -216,16 +218,16 @@ function Test-PrivilegeConstraints([string[]]$PolicyLines, [string[]]$Lines, [st
             "profile" {
                 [int64]$Entries = 0; [int64]$Bytes = 0
                 if ($Fields.Count -ne 9 -or $Fields[1] -notmatch $Token -or
-                    $Fields[2] -notmatch '^S-[0-9]+(-[0-9]+){1,14}$' -or $Fields[3] -notmatch $Atom -or
-                    $Fields[4] -notmatch $Digest -or $Fields[5] -notmatch $Digest -or
-                    $Fields[6] -notin @("managed-only", "managed-and-prune") -or
+                    $Fields[2] -notmatch '^S-[0-9]+(-[0-9]+){1,14}$' -or $Fields[3] -cnotmatch $Digest -or
+                    $Fields[4] -cnotmatch $Digest -or $Fields[5] -cnotmatch $Digest -or
+                    $Fields[6] -cnotin @("managed-only", "managed-and-prune") -or
                     -not [int64]::TryParse($Fields[7], [ref]$Entries) -or $Entries -lt 1 -or $Entries -gt 100000 -or
                     -not [int64]::TryParse($Fields[8], [ref]$Bytes) -or $Bytes -lt 1 -or $Bytes -gt 1073741824) { return $null }
             }
             "winget-install" {
                 if ($Fields.Count -ne 14 -or $Fields[1] -cne "winget.install-machine-package.v1" -or
                     $Fields[2] -notmatch $Token -or @($Fields[3..5] | Where-Object { $_ -notmatch $Atom }).Count -gt 0 -or
-                    $Fields[6] -notmatch $Digest -or $Fields[7] -cne "machine" -or
+                    $Fields[6] -cnotmatch $Digest -or $Fields[7] -cne "machine" -or
                     @($Fields[8..10] | Where-Object { $_ -notmatch $Atom }).Count -gt 0 -or
                     $Fields[11] -notmatch $Version -or $Fields[12] -cne "provider-enforced-manifest-hash" -or
                     $Fields[13] -cne "source-delegated-all") { return $null }
@@ -234,10 +236,11 @@ function Test-PrivilegeConstraints([string[]]$PolicyLines, [string[]]$Lines, [st
                 [int64]$Major = 0
                 if ($Fields.Count -ne 16 -or $Fields[1] -cne "winget.upgrade-machine-package.v1" -or
                     $Fields[2] -notmatch $Token -or @($Fields[3..5] | Where-Object { $_ -notmatch $Atom }).Count -gt 0 -or
-                    $Fields[6] -notmatch $Digest -or $Fields[7] -cne "machine" -or
+                    $Fields[6] -cnotmatch $Digest -or $Fields[7] -cne "machine" -or
                     @($Fields[8..10] | Where-Object { $_ -notmatch $Atom }).Count -gt 0 -or
                     $Fields[11] -notmatch $Version -or $Fields[12] -notmatch $Version -or
-                    -not [int64]::TryParse($Fields[13], [ref]$Major) -or $Major -lt 0 -or $Major -gt 2147483647 -or
+                    $Fields[13] -cnotmatch '^(0|[1-9][0-9]{0,9})$' -or
+                    -not [int64]::TryParse($Fields[13], [ref]$Major) -or $Major -gt 2147483647 -or
                     $Fields[14] -cne "provider-enforced-manifest-hash" -or $Fields[15] -cne "source-delegated-all") { return $null }
             }
             default { return $null }
@@ -257,7 +260,9 @@ function Test-PrivilegeConstraints([string[]]$PolicyLines, [string[]]$Lines, [st
         $PolicyFields = @($PolicyLines | Where-Object { $_.Split('|')[1] -ceq $Action })[0].Split('|')
         if ($PolicyFields[5] -cne "-" -and
             ($Group.Count -eq 0 -or (Get-TextSha256 (($Group -join "`n") + "`n")) -cne $PolicyFields[5])) { return $null }
-        if ($PolicyFields[5] -ceq "-" -and $Group.Count -gt 0 -and -not $Action.StartsWith("profile.")) { return $null }
+        if ($PolicyFields[5] -ceq "-" -and $Group.Count -gt 0 -and
+            (-not $Action.StartsWith("profile.") -or
+             -not ($PolicyLines -cmatch '^action\|profile\..*\|[0-9a-f]{64}$'))) { return $null }
         $Tokens[$Action] = @($Group | ForEach-Object {
             $Parts = $_.Split('|'); if ($Parts[0] -ceq "profile") { $Parts[1] } else { $Parts[2] }
         } | Sort-Object -Unique)
@@ -888,17 +893,28 @@ function Test-NodeIdentity([object]$Identity, [string]$IdentityPath, [object]$Ro
                 $KnownHosts = @(& $SshKeygen -lf ([string]$Identity.known_hosts_path) -E sha256 2>$null)
                 if ($LASTEXITCODE -ne 0 -or $KnownHosts.Count -eq 0) { return $false }
             } else {
-                $Lookup = "[" + [string]$Route.host + "]:" + [string]$Route.port
+                $Lookup = ([string]$Route.host).ToLowerInvariant()
+                if ($Route.port -ne 22) { $Lookup = "[" + $Lookup + "]:" + [string]$Route.port }
                 $RouteKeys = @(& $SshKeygen -F $Lookup -f ([string]$Identity.known_hosts_path) 2>$null)
                 if ($LASTEXITCODE -ne 0 -or $RouteKeys.Count -eq 0) { return $false }
-                $RouteKeys | Set-Content -LiteralPath $TemporaryHostKeys -Encoding ascii
+                # Only a raw server key can satisfy the broker pin.
+                $HostKey = $null
+                foreach ($Line in $RouteKeys) {
+                    if ($Line.StartsWith("#")) { continue }
+                    $Fields = $Line.Trim() -split '\s+'
+                    if ($Fields.Count -lt 3 -or $Fields[0].StartsWith("@") -or
+                        $Fields[1] -cmatch '-cert') { return $false }
+                    $Candidate = $Fields[1] + " " + $Fields[2]
+                    if ($HostKey -and $HostKey -cne $Candidate) { return $false }
+                    $HostKey = $Candidate
+                }
+                if (-not $HostKey) { return $false }
+                $HostKey | Set-Content -LiteralPath $TemporaryHostKeys -Encoding ascii
                 $RouteFingerprints = @(& $SshKeygen -lf $TemporaryHostKeys -E sha256 2>$null)
-                if ($LASTEXITCODE -ne 0) { return $false }
-                $UniqueFingerprints = @($RouteFingerprints | ForEach-Object {
-                    [regex]::Match($_, 'SHA256:[A-Za-z0-9+/]{43}=?').Value
-                } | Where-Object { $_.Length -gt 0 } | Sort-Object -Unique)
-                if ($UniqueFingerprints.Count -ne 1 -or
-                    $UniqueFingerprints[0] -cne [string]$Route.pinned_host_key_fingerprint) { return $false }
+                if ($LASTEXITCODE -ne 0 -or $RouteFingerprints.Count -ne 1 -or
+                    ($RouteFingerprints[0] -split '\s+')[1] -cne [string]$Route.pinned_host_key_fingerprint) {
+                    return $false
+                }
             }
         } finally {
             Remove-Item -LiteralPath $TemporaryPublic -Force -ErrorAction SilentlyContinue
@@ -1111,7 +1127,7 @@ function Add-PrivilegeReadiness([object]$Value, [object]$ConfiguredMachine) {
             $ProtectedArtifactsReady = $true
             $ObservedContexts = @($PolicyLines | Select-Object -Skip 1 | ForEach-Object {
                 $Fields = $_.Split('|')
-                if ($Fields[3] -eq "enabled") {
+                if ($Fields[2].StartsWith("windows-") -and $Fields[3] -ceq "enabled") {
                     [ordered]@{
                         action_id = $Fields[1]
                         context_id = $Fields[2]
@@ -2088,6 +2104,16 @@ function Get-WingetUpgradeCandidates([string[]]$Lines, [object]$Export) {
     return $Candidates
 }
 
+function Get-ScopedWingetCandidates([string]$Scope, [object]$Export) {
+    # A list query never selects an installer. Bind its rows to the same
+    # export as the unscoped table, including source and installed version.
+    try {
+        $Lines = @(& winget list --upgrade-available --scope $Scope --accept-source-agreements --disable-interactivity 2>&1)
+        if (-not $? -or $LASTEXITCODE -ne 0) { return $null }
+        return Get-WingetUpgradeCandidates $Lines $Export
+    } catch { return $null }
+}
+
 # The Node runtime source on Windows is fnm, exactly as on POSIX
 # (docs/specs/2026-09-28-npm-global-manager.md §7.7); its discovery is
 # node-fnm-windows.ps1's. The winget MSI may stay installed (removing it needs
@@ -2563,6 +2589,11 @@ if (Test-Section "packages") {
                             )
                         }
                     }
+                    $UserCandidates = $MachineCandidates = $null
+                    if ($Candidates.Count -gt 0) {
+                        $UserCandidates = Get-ScopedWingetCandidates "user" $Export
+                        $MachineCandidates = Get-ScopedWingetCandidates "machine" $Export
+                    }
                     foreach ($Source in @($Export.Sources)) {
                         foreach ($Package in @($Source.Packages)) {
                             $Name = Limit-Text $Package.PackageIdentifier
@@ -2580,6 +2611,15 @@ if (Test-Section "packages") {
                                     $null -ne $Candidate -and $Candidate -ne [string]$Package.Version
                                 } else { $null }
                                 source = Limit-Text $Source.SourceDetails.Name
+                                install_scope = $null
+                            }
+                            $Id = [string]$Package.PackageIdentifier
+                            if ($null -ne $Candidate -and $null -ne $UserCandidates -and $null -ne $MachineCandidates) {
+                                if ($UserCandidates[$Id] -ceq $Candidates[$Id] -and -not $MachineCandidates.ContainsKey($Id)) {
+                                    $PackageData.install_scope = "user"
+                                } elseif ($MachineCandidates[$Id] -ceq $Candidates[$Id] -and -not $UserCandidates.ContainsKey($Id)) {
+                                    $PackageData.install_scope = "machine"
+                                }
                             }
                             if ([string]$Package.PackageIdentifier -ceq "OpenJS.NodeJS") {
                                 # The Node runtime: its gating pin (the line it
@@ -2591,7 +2631,12 @@ if (Test-Section "packages") {
                                 $PinSucceeded = $? -and ($null -eq $LASTEXITCODE -or $LASTEXITCODE -eq 0)
                                 $PackageData.pin = $(if ($PinSucceeded) { Get-WingetPinFromLines $PinLines "OpenJS.NodeJS" } else { $null })
                                 $PackageData.pin_query = $(if ($PinSucceeded) { "ok" } else { "failed" })
-                                $PackageData.install_scope = Get-NodeInstallScope
+                                $NodeScope = Get-NodeInstallScope
+                                if ($null -eq $Candidate -or $NodeScope -ceq "machine") {
+                                    $PackageData.install_scope = $NodeScope
+                                } elseif ($NodeScope -cne $PackageData.install_scope) {
+                                    $PackageData.install_scope = $null
+                                }
                                 $PackageData.line = Limit-Text (([string]$Package.Version) -split '\.')[0]
                                 Set-NodeMsiShadowing $PackageData ($null -ne $script:FnmRuntimeRoot)
                             }

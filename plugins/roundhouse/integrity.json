@@ -30,7 +30,7 @@
     },
     {
       "path": "references/ssh-automation-identity.md",
-      "sha256": "d3a5887aecdef11b84ecbc4b073f53d4f9f62275d8491ca045b91f8696555754"
+      "sha256": "522e31a1cd91be9c1f578ad57ff9fc2849872a15a2dfd531ada2d60bd70caa63"
     },
     {
       "path": "references/windows-sftp.md",
@@ -42,11 +42,11 @@
     },
     {
       "path": "scripts/apply-windows.ps1",
-      "sha256": "c40d38527a404fbcb0fb594a944134963fe8b2c60d4f844121e239750c742c37"
+      "sha256": "2b19da51f1a01261474182f760839191d803baad5f6de14f22cbbd51e4e64a46"
     },
     {
       "path": "scripts/certify-ssh-node",
-      "sha256": "f9c61163f3ded06b8ea1272c2810c7c7827032cdbbe4d6bd02a0871174f66f24"
+      "sha256": "a642aa44798820f809e3649f01fbb58efec86c7988de435280fc55e10dc796e2"
     },
     {
       "path": "scripts/codex-plugin-hooks.mjs",
@@ -62,7 +62,7 @@
     },
     {
       "path": "scripts/collect-windows.ps1",
-      "sha256": "c9aa28c417962580ad50f6fb17ae2f46fb10ec9f56792cd542285e877c42c4bf"
+      "sha256": "05a45e161e889cd28c95359ce8d87a206f821de6c237dbd6bcdd77ce9099c530"
     },
     {
       "path": "scripts/enroll-privilege-posix",
@@ -102,15 +102,15 @@
     },
     {
       "path": "scripts/lib/apply-commands.sh",
-      "sha256": "e1be4b89402aac9d62865078adba6879af400977349d5cfcbbc4c88e99f6a617"
+      "sha256": "5d76049a4da8b35fa56eb04b813f4fa2019e02b61688eefd6af9eee9858b437d"
     },
     {
       "path": "scripts/lib/broker-posix.sh",
-      "sha256": "3d71328876202ee9de344ca48d2d879561b85598516df857efe3ea242f0e8c3d"
+      "sha256": "6185fbdbf9d13ae86ecc8e18f623cd70988a522fd63982a5afb0a9330fb7d2cb"
     },
     {
       "path": "scripts/lib/broker-windows.sh",
-      "sha256": "ab6ff9a923f1d210f8e2ef4aa3b849f480b55aeb6d94c8f9bad6f819ac115608"
+      "sha256": "b7b4fb4422642fe5ad8339d188c7b536d7125f5d7a8f90fa8149836abc16d7c8"
     },
     {
       "path": "scripts/lib/config.sh",
@@ -122,15 +122,15 @@
     },
     {
       "path": "scripts/lib/fleet-doctor.sh",
-      "sha256": "bbddfd1dff31a98ec449c330a94d206543006348a1e98c2c032137bf5e9cdf97"
+      "sha256": "8ac5303977b39ac3b5dc066bf16ee69d1f5786c26abfc9fe4626f99b88bb4244"
     },
     {
       "path": "scripts/lib/fleet-fold.sh",
-      "sha256": "8b2db559040ab39b714418133b059c50b3e4ec840a583327e42dfe002c0e1f20"
+      "sha256": "bb4900d20161396f244ea21e684079333d2a15859db310ea38557db118b0d80c"
     },
     {
       "path": "scripts/lib/fleet-init.sh",
-      "sha256": "76554951ad2250081c7fa082618e44d8fb1aaa5811f224743b0237ecb8e5601e"
+      "sha256": "503f93a290eb33881d55c19f8a4d0a5aea4101ca73c34257294d19e7d5314f66"
     },
     {
       "path": "scripts/lib/fleet-liveness.sh",
@@ -146,7 +146,7 @@
     },
     {
       "path": "scripts/lib/fleet-records.sh",
-      "sha256": "7e1e5b3f631811a7e6b1ea7693e3d417dd558c4f96f569c604ccaef9e053c119"
+      "sha256": "099cfa17d4bc3e4a8310331cb7eaa8dbed50310a0bd5b35b044fa041528f9f9d"
     },
     {
       "path": "scripts/lib/fleet-resolve.sh",
@@ -154,7 +154,7 @@
     },
     {
       "path": "scripts/lib/fleet-run.sh",
-      "sha256": "b301ce0dba45ad9704b858d85b986ed1a0e6196047f5a6aaf89fb590d8854a35"
+      "sha256": "f6e08db37e8e1ec32885032767c1e4e9d45693c4ff86040c3b45cca45f18c91a"
     },
     {
       "path": "scripts/lib/fleet-schedule-plan.sh",
@@ -174,7 +174,7 @@
     },
     {
       "path": "scripts/lib/fleet-trigger.sh",
-      "sha256": "5f2934b994621f5a6268761637d7e4e21bc2d328a32cc876d614b74444e1449e"
+      "sha256": "f7ee85a5376eab32a5141ebb4fb408ade0c0473232c0d57377208728318da749"
     },
     {
       "path": "scripts/lib/fleet-trust-migrate.sh",
@@ -182,19 +182,19 @@
     },
     {
       "path": "scripts/lib/fleet-trust.sh",
-      "sha256": "617ffb5f84ae1000e634f97ecf2eb0af362045000fdf3499b0010d60e0aa5187"
+      "sha256": "4c8ffabf08465cca81380288ae188f817fcbef668106b499ae165d9ed1af18be"
     },
     {
       "path": "scripts/lib/fleet-vcs.sh",
-      "sha256": "8c31d3195263a21cf50dd00c6833295262dbe3e9a77563c3e161e0125aef0bc0"
+      "sha256": "3bd27312f985fe594e436ffad0d44bdc76b80b798c99f0a419014db64716de3b"
     },
     {
       "path": "scripts/lib/host.sh",
-      "sha256": "495048c70031dc408451b608639d90ee1180822ab5dd7f792a35753624d0b8ef"
+      "sha256": "3f5715a6cd6f27bf0713c713d45026d05ca387561bb1016f613a5720fed35bf6"
     },
     {
       "path": "scripts/lib/identity.sh",
-      "sha256": "66b265b5ae84373c1251c8925d4a783b8bb9c0306a2bee19a57ca74806b3dc4a"
+      "sha256": "bdb97b7e515d0cc82ed91bd1fffd2deec688ae19cd8acee2735d122429c1d6a2"
     },
     {
       "path": "scripts/lib/interop.sh",
@@ -206,7 +206,7 @@
     },
     {
       "path": "scripts/lib/lane.sh",
-      "sha256": "f6759ec3ff4a2555af17bf715b9ff7fb5aac717846491dd56e765a4c783add9c"
+      "sha256": "6abc574d10d9811936019eb19bc3f07ea94cddc637a94d91330863de98ec21bb"
     },
     {
       "path": "scripts/lib/local-plan.sh",
@@ -222,7 +222,7 @@
     },
     {
       "path": "scripts/lib/plan-apply.sh",
-      "sha256": "f35f850c3f8ff19e248c201e95ceb0f4ab3d13d032c2c3eda8f7f580c8d894dd"
+      "sha256": "e443211fe128409c4da8c37ab17030d015ca4f62f7beb275101748e12e2048dd"
     },
     {
       "path": "scripts/lib/plan-contracts.sh",
@@ -230,11 +230,11 @@
     },
     {
       "path": "scripts/lib/plan-seal.sh",
-      "sha256": "ad201275454f261222957209c092148c7fe3d567f9bd719ac63e55b2069b4cf9"
+      "sha256": "a5b914f98e01ac649e689543d2f0382282b931871818bab8d7b3220811f2fbdf"
     },
     {
       "path": "scripts/lib/plan-verify.sh",
-      "sha256": "e72c8945db9621600e934bf5315f4f05a3311c06d9c5384c530462ad033fb2c0"
+      "sha256": "2538b41f851d675a4aa3434d909a01ddfcb20d910bd0738fe58d10e2d3e556e8"
     },
     {
       "path": "scripts/lib/timeout.sh",
@@ -266,19 +266,19 @@
     },
     {
       "path": "scripts/prepare-ssh-identity",
-      "sha256": "db98bd1675d5eeb73292c1c41b9ea2fd45545d6edd760d1408c3e2b782724942"
+      "sha256": "93164d9479218cf07e984a4cbda10d95f20949f26e3d07d9b4a24234adc046b0"
     },
     {
       "path": "scripts/privilege-broker-posix",
-      "sha256": "dd982d7286166847ed6f4524b4a356fc2cc85f0e7e99f9be67f26dc08bd4fb84"
+      "sha256": "1bdc8eebb5f93fb9caade0b4281ad48c2c9bed5925082e8f2eb963d563f9c20e"
     },
     {
       "path": "scripts/privilege-broker-windows.ps1",
-      "sha256": "613202344c52cb41de7a622465bcb68e308ddaa3ac6db3d0c7859681dffb7a54"
+      "sha256": "b6a6011d582c4b447661a7b848f6969313459d46c5c3557fae3b1d4e3159b17d"
     },
     {
       "path": "scripts/privilege-lane-posix",
-      "sha256": "ca81b2b06c9044ca3ab7c1a255a312a88fa58fb6a37d09423515f4664656e0da"
+      "sha256": "b25fc3d3b9a317adff589f487de6dd6cf8f77c528d0623c7f32ce6e59a863be4"
     },
     {
       "path": "scripts/profile-worker-windows.ps1",
@@ -294,7 +294,7 @@
     },
     {
       "path": "scripts/roundhouse-trustd",
-      "sha256": "0c6fd7a42ab886a49c7afb474afdee274f3a5428a19e6ea39c1fd84f646a4cfb"
+      "sha256": "6789edec33bcc7bccf7a02cb6f6976cfd115b30b2e2d1c109858e195b878cb8c"
     },
     {
       "path": "scripts/schedule-windows.ps1",
@@ -310,7 +310,7 @@
     },
     {
       "path": "skills/fleet-agents/SKILL.md",
-      "sha256": "35a7daeca5985cab1ad2325cf856f19c0d675fd7ad3fa28302230972d6d3a994"
+      "sha256": "d840509eed90e57db79f03e4e72e7abe5153efea6c49a470cfc4a95a777e5796"
     },
     {
       "path": "skills/fleet-agents/agents/openai.yaml",
@@ -326,7 +326,7 @@
     },
     {
       "path": "skills/fleet-hosts/SKILL.md",
-      "sha256": "6569d0bd835cdcac6e43f0fed4f7220844da83a7c458af227401595c37f51e3b"
+      "sha256": "2869e05b22bed4ba4cee372fa9c9b52b6f0130a074766e68a1662aa0013b42a8"
     },
     {
       "path": "skills/fleet-inventory/SKILL.md",
@@ -354,7 +354,7 @@
     },
     {
       "path": "skills/fleet-update/SKILL.md",
-      "sha256": "253fd890e7137ab2492ac63f7e50ba69de610af943711f5b1442382eee9016b3"
+      "sha256": "ab0c95d81ccd904262e6739aff2e8e722cb3eaf2d876923980786ed99fe318d9"
     },
     {
       "path": "skills/fleet-update/agents/openai.yaml",

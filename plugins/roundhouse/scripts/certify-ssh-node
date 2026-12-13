@@ -125,32 +125,34 @@ safe_permissions() {
   case ${permissions#?} in *2*|*3*|*6*|*7*) return 1 ;; esac
 }
 safe_extended_acl() {
-  # A mode suffix of `+` only says that an access ACL exists.  A deny-only
-  # macOS ACL is protective and remains acceptable; every effective grant is
-  # rejected.  Linux rejects default ACLs and named grants with permissions.
-  local mode acl_tool acl
-  mode=$(/bin/ls -ld "$1" 2>/dev/null) || return 1
-  mode=${mode%%[[:space:]]*}
-  [ -n "$mode" ] || return 1
-  case $mode in
-    *+*) ;;
-    *) return 0 ;;
-  esac
+  local mode acl_tool
   case $host_os in
     Darwin)
-      acl=$(/bin/ls -led "$1" 2>/dev/null | /usr/bin/awk '
-        NR == 1 { next }
-        /^[[:space:]]*[0-9]+:/ {
-          if (NF < 4) exit 1
-          if ($3 == "deny") next
-          exit 1
+      # An xattr masks the ACL marker with @. Always list entries, with
+      # numeric principals and escaped filenames so each entry is one row.
+      # Only deny entries are safe. Reject diagnostics and truncated listings.
+      /bin/ls -ldeqn -- "$1" 2>&1 | /usr/bin/awk '
+        NR == 1 {
+          if (NF < 9 || $1 !~ /^[-bcdlps][rwxStTs-]+[+@]?$/) exit 1
+          marked = ($1 ~ /[+]$/)
+          next
         }
+        $1 != (NR - 2) ":" { exit 1 }
+        NF == 4 && $3 == "deny" { next }
+        NF == 5 && $3 == "inherited" && $4 == "deny" { next }
         { exit 1 }
-        END { if (NR == 1) exit 1 }
-      ') || return 1
-      : "$acl"
+        END { if (!NR || (marked && NR == 1)) exit 1 }
+      ' || return 1
       ;;
     Linux)
+      # Only Linux can use the mode suffix to skip getfacl.
+      mode=$(/bin/ls -ld "$1" 2>/dev/null) || return 1
+      mode=${mode%%[[:space:]]*}
+      case $mode in
+        '') return 1 ;;
+        *+*) ;;
+        *) return 0 ;;
+      esac
       for acl_tool in /usr/bin/getfacl /bin/getfacl; do
         [ -x "$acl_tool" ] && break
         acl_tool=
@@ -2471,9 +2473,12 @@ self_test() {
   /bin/rm -f "$root/policy-hardlink" || return 1
   parse_policy "$signer_fixture/$policy_name" || return 1
   if [ "$host_os" = Darwin ]; then
+    ! safe_extended_acl "$root/missing-acl-target" || return 1
+    /usr/bin/xattr -w org.roundhouse.acl-test fixture "$signer_fixture/$policy_name" || return 1
+    safe_extended_acl "$signer_fixture/$policy_name" || return 1
     /bin/chmod +a 'group:everyone deny delete' "$signer_fixture/$policy_name" || return 1
     parse_policy "$signer_fixture/$policy_name" || return 1
-    /bin/chmod -N "$signer_fixture/$policy_name" || return 1
+    # An allow after a protective deny must still invalidate the policy.
     /bin/chmod +a 'group:everyone allow read' "$signer_fixture/$policy_name" || return 1
     ! parse_policy "$signer_fixture/$policy_name" || return 1
     /bin/chmod -N "$signer_fixture/$policy_name" || return 1

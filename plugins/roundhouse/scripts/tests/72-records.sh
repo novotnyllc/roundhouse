@@ -511,6 +511,9 @@ YAML
       fail "the folded policy did not win over the default"
     [ "$(fleet_policy_get "$rec_fold" canary_group)" = canary ] ||
       fail "a policy key the store does not state did not fall back to the default"
+    [ "$(fleet_policy_get '{"policy":{"push_nudge":false}}' push_nudge || printf true)" = false ] &&
+      [ "$(fleet_policy_get '{}' push_nudge || printf true)" = true ] ||
+      fail "push_nudge did not distinguish explicit false from an omitted switch"
     [ "$(fleet_policy_get '{}' max_removals_per_run)" = 5 ] &&
       [ "$(fleet_policy_get '{}' max_removal_fraction)" = 0.25 ] ||
       fail "the removal caps have no default"

@@ -97,40 +97,34 @@ safe_permissions() {
 }
 
 safe_extended_acl() {
-  # A `+` means an access ACL exists, but it does not say whether that ACL
-  # grants access.  macOS deny-only entries (for example, a protective
-  # `group:everyone deny delete`) do not weaken the owner boundary and are
-  # therefore permitted.  Any macOS allow entry, every default POSIX ACL, and
-  # every named POSIX grant are rejected.
-  local mode acl_tool acl
-  mode=$(/bin/ls -ld "$1" 2>/dev/null) || return 1
-  mode=${mode%%[[:space:]]*}
-  [ -n "$mode" ] || return 1
-  case $mode in
-    *+*) ;;
-    *) return 0 ;;
-  esac
+  local mode acl_tool
   case $host_os in
     Darwin)
-      # The first line is the normal ls record.  A non-empty ACL record has
-      # the stable numeric-index/principal/allow-or-deny shape below.  Treat a
-      # parser mismatch as unsafe instead of silently accepting a new format.
-      acl=$(/bin/ls -led "$1" 2>/dev/null | /usr/bin/awk '
-        NR == 1 { next }
-        /^[[:space:]]*[0-9]+:/ {
-          if (NF < 4) exit 1
-          if ($3 == "deny") next
-          exit 1
+      # An xattr masks the ACL marker with @. Always list entries, with
+      # numeric principals and escaped filenames so each entry is one row.
+      # Only deny entries are safe. Reject diagnostics and truncated listings.
+      /bin/ls -ldeqn -- "$1" 2>&1 | /usr/bin/awk '
+        NR == 1 {
+          if (NF < 9 || $1 !~ /^[-bcdlps][rwxStTs-]+[+@]?$/) exit 1
+          marked = ($1 ~ /[+]$/)
+          next
         }
+        $1 != (NR - 2) ":" { exit 1 }
+        NF == 4 && $3 == "deny" { next }
+        NF == 5 && $3 == "inherited" && $4 == "deny" { next }
         { exit 1 }
-        END { if (NR == 1) exit 1 }
-      ') || return 1
-      # The value is deliberately unused: successful parsing proves every
-      # effective entry was a deny entry.
-      : "$acl"
-      return 0
+        END { if (!NR || (marked && NR == 1)) exit 1 }
+      ' || return 1
       ;;
     Linux)
+      # Only Linux can use the mode suffix to skip getfacl.
+      mode=$(/bin/ls -ld "$1" 2>/dev/null) || return 1
+      mode=${mode%%[[:space:]]*}
+      case $mode in
+        '') return 1 ;;
+        *+*) ;;
+        *) return 0 ;;
+      esac
       for acl_tool in /usr/bin/getfacl /bin/getfacl; do
         [ -x "$acl_tool" ] && break
         acl_tool=
@@ -1792,6 +1786,9 @@ self_test() {
   if [ "$host_os" = Darwin ]; then
     # Protective macOS denies do not grant a different principal access;
     # effective allow entries still invalidate every protected object.
+    ! safe_extended_acl "$test_root/missing-acl-target" || return 1
+    /usr/bin/xattr -w org.roundhouse.acl-test fixture "$current/$key_name" || return 1
+    safe_extended_acl "$current/$key_name" || return 1
     /bin/chmod +a 'group:everyone deny delete' "$current/$key_name" || return 1
     validate_identity_directory "$current" fleet.example node-a 'mu-posix,mu-request' '10.0.0.0/8,192.0.2.0/24' || return 1
     /bin/chmod -N "$current/$key_name" || return 1

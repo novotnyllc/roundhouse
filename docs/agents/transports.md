@@ -22,16 +22,26 @@
 
 ## Privileged lanes
 
-On Linux and WSL, `roundhouse privilege-enroll HOST` requires a one-time
-OS approval. It installs a root-owned helper and an owner-only queue.
-The helper accepts a fixed set of apt actions and records their results.
-The [privilege lane](../specs/2026-10-01-hands-off-privilege-lane.md)
-doesn’t cover macOS or native Windows.
+Choose one privileged route per host. SSH access, store enrollment and an
+update request do not authorize persistent elevation.
 
-For the optional certificate-based broker, set
-`privilege_broker.automation_transport.mode` to `posix-ssh` on Linux or
-macOS, or `windows-sftp` on native Windows. WSL doesn’t support this
-broker. SSH access alone grants no elevation.
+- **Local privilege lane (Linux and WSL)** — before `roundhouse privilege-enroll HOST`,
+  verify `expected_hostname` and `expected_user` and get separate explicit
+  consent for that host and account. The owner's OS approval installs a
+  root-owned helper, an owner-only queue and a persistent passwordless sudoers
+  grant for the helper's `dispatch` command. Processes running as that user can
+  request the fixed apt actions without further prompts until revoked. The
+  [privilege lane](../specs/2026-10-01-hands-off-privilege-lane.md) records results.
+  Set `privilege_lane: "disabled"` to opt out. This does not revoke an
+  installed grant. Both scheduled apt passes honor the disabled and legacy
+  routes in the host's own inventory. A controller-only opt-out cannot
+  disable a separately scheduled host without that configuration.
+- **Certificate broker** — configuring `privilege_broker.automation_transport`
+  selects the `legacy` route exclusively. Set its `mode` to `posix-ssh` on Linux
+  or macOS and `windows-sftp` on native Windows. WSL cannot use this broker. Obtain
+  separate consent for broker enrollment. Never fall back to the local lane
+  or combine both grants. Revoke the previous enrollment before switching.
+
 See the [SSH identity reference](../../plugins/roundhouse/references/ssh-automation-identity.md)
 for certificate enrollment.
 

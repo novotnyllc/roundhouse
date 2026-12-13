@@ -537,8 +537,54 @@ winget_row() {
 winget_state_version=
 [ -z "${WINGET_STATE_FILE:-}" ] || [ ! -s "$WINGET_STATE_FILE" ] ||
   winget_state_version=$(cat "$WINGET_STATE_FILE")
+if [ "${1:-}" = list ] && [ -n "${WINGET_QUERY_LOG:-}" ]; then
+  printf '%s\n' "$*" >>"$WINGET_QUERY_LOG"
+fi
+if [ "$*" = 'list --upgrade-available --accept-source-agreements --disable-interactivity' ]; then
+  [ "${WINGET_MODE:-valid}" != failed ] || exit 1
+  set -- upgrade
+fi
+if [ "${1:-}" = list ] && [ "${2:-}" = --id ]; then
+  [ "$3 $4" = 'Example.Package --exact' ] || exit 64
+  case " $* " in
+    *" --scope user "*) scope=user ;;
+    *" --scope machine "*) scope=machine ;;
+    *) scope=all ;;
+  esac
+  case ${WINGET_SCOPE:-user}:$scope in
+    failed:machine) exit 1 ;;
+    absent:*) ;;
+    *:all|both:*|user:user|machine:machine)
+      winget_row Name Id Version Available Source
+      printf '%s\n' '----------------------------------------------------------------------------'
+      winget_row Example Example.Package 1.0.0 2.0.0 winget
+      exit 0 ;;
+  esac
+  printf '%s\n' 'No installed package found matching input criteria.'
+  exit 0
+fi
+if [ "${1:-}" = list ]; then
+  [ "$2 $3" = '--upgrade-available --scope' ] || exit 64
+  case ${WINGET_SCOPE:-user} in
+    failed) exit 1 ;;
+    mismatch)
+      [ "$4" = user ] || { printf '%s\n' 'No applicable upgrade found.'; exit 0; }
+      WINGET_MODE=native-installed-mismatch ;;
+    both) ;;
+    "$4") ;;
+    *) printf '%s\n' 'No installed package found matching input criteria.'; exit 0 ;;
+  esac
+  set -- upgrade
+fi
+if [ -n "${WINGET_CHANGE_LOG:-}" ] && [ "${2:-}" = --id ]; then
+  printf '%s\n' "$*" >>"$WINGET_CHANGE_LOG"
+  exit 0
+fi
 case ${1:-} in
   upgrade)
+    if [ "${2:-}" = --id ]; then
+      case " $* " in *" --scope user "*) ;; *) exit 64 ;; esac
+    fi
     # WINGET_UPGRADE_FAILURE (opt-in) makes an exact upgrade fail the way a
     # real installer does: styled progress on stdout, a secret-shaped line and
     # then the named error on stderr, and a non-zero exit.

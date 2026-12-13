@@ -100,10 +100,13 @@ test_u1_contracts() {
     -n 'future-c@fleet.example,roundhouse-posix,roundhouse-windows' -V '+1h:+2h' \
     -O source-address=192.0.2.0/24 -O no-agent-forwarding -O no-port-forwarding -O no-pty \
     -O no-user-rc -O no-X11-forwarding "$tmp/identity-future/node-key.pub"
-  awk 'NR == FNR { key=$0; next } END {
-    print "[linux.example.invalid]:22 " key
-    print "[windows.example.invalid]:22 " key
-  }' "$tmp/route-host-key.pub" "$tmp/route-host-key.pub" >"$tmp/identity-a/known-hosts"
+  awk '{
+    print "linux.example.invalid " $0
+    print "windows.example.invalid " $0
+    print "2001:db8::1 " $0
+  }' "$tmp/route-host-key.pub" >"$tmp/identity-a/known-hosts"
+  awk '{print "[linux.example.invalid]:2222 " $0}' "$tmp/identity-b/node-key.pub" \
+    >>"$tmp/identity-a/known-hosts"
   cp "$tmp/identity-a/known-hosts" "$tmp/identity-b/known-hosts"
   cp "$tmp/identity-a/known-hosts" "$tmp/identity-future/known-hosts"
   "$ssh_keygen" -H -f "$tmp/identity-a/known-hosts" >/dev/null 2>&1
@@ -213,15 +216,127 @@ test_u1_contracts() {
   if ROUNDHOUSE_IDENTITY="$tmp/u1-tampered-identity.json" "$cli" validate-config >/dev/null 2>&1; then
     fail "U1 trusted claimed identity metadata over OpenSSH key material"
   fi
-  awk '{print "[wrong-host.example.invalid]:22 " $0}' "$tmp/route-host-key.pub" \
-    >"$tmp/wrong-hosts"
+  # The legacy port-22 entries match the pins, but OpenSSH sees different keys.
+  awk '{print "[linux.example.invalid]:22 " $0; print "[windows.example.invalid]:22 " $0}' \
+    "$tmp/route-host-key.pub" >"$tmp/wrong-hosts"
+  awk '{print "linux.example.invalid " $0; print "windows.example.invalid " $0}' \
+    "$tmp/identity-b/node-key.pub" >>"$tmp/wrong-hosts"
+  "$ssh_keygen" -H -f "$tmp/wrong-hosts" >/dev/null 2>&1
   chmod 600 "$tmp/wrong-hosts"
   jq --arg hosts "$tmp/wrong-hosts" '.known_hosts_path=$hosts' "$tmp/identity-a.json" \
     >"$tmp/u1-wrong-host-identity.json"
   chmod 600 "$tmp/u1-wrong-host-identity.json"
   if ROUNDHOUSE_IDENTITY="$tmp/u1-wrong-host-identity.json" "$cli" validate-config >/dev/null 2>&1; then
-    fail "U1 accepted known-hosts without the configured host and port"
+    fail "U1 trusted bracketed port-22 pins over the actual bare host keys"
   fi
+  (
+    # shellcheck source=/dev/null
+    ROUNDHOUSE_LIB_ONLY=1 . "$cli"
+    u1_root=$tmp
+    # Capture both clients at the final invocation, while the pin still exists.
+    env() {
+      printf '%s\n' "$@" >"$u1_root/client.args"
+      : >"$u1_root/client.hosts"
+      for arg do
+        case $arg in
+          UserKnownHostsFile=*) cp "${arg#*=}" "$u1_root/client.hosts" ;;
+        esac
+      done
+    }
+    assert_client_pin() {
+      grep -Fqx "Port=$1" "$u1_root/client.args" &&
+        grep -Fqx "User=$2" "$u1_root/client.args" &&
+        grep -Fqx "CertificateFile=$u1_root/identity-a/node-key-cert.pub" "$u1_root/client.args" &&
+        grep -Fqx 'GlobalKnownHostsFile=/dev/null' "$u1_root/client.args" &&
+        grep -Fqx 'UpdateHostKeys=no' "$u1_root/client.args" &&
+        grep -Fqx 'VerifyHostKeyDNS=no' "$u1_root/client.args" &&
+        grep -Fqx 'StrictHostKeyChecking=yes' "$u1_root/client.args" &&
+        grep -Fqx 'HostKeyAlgorithms=-*cert*' "$u1_root/client.args" &&
+        ! grep -q 'HostKeyAlias' "$u1_root/client.args" &&
+        [ "$(cat "$u1_root/client.hosts")" = "$3 $(awk '{print $1, $2}' "$4")" ] ||
+        fail "U1 client was not restricted to the verified key for $3"
+      [ ! -e "$(sed -n 's/^UserKnownHostsFile=//p' "$u1_root/client.args")" ] ||
+        fail "U1 left the temporary pin behind"
+    }
+    jq --arg pin "$target_fingerprint" '
+      .machines["test-apt"].privilege_broker.automation_transport |=
+        (.port=2222 | .pinned_host_key_fingerprint=$pin)
+    ' "$tmp/config.json" >"$tmp/u1-nondefault.json"
+    chmod 600 "$tmp/u1-nondefault.json"
+    : >"$tmp/request"
+    invoke_fixed_posix_dispatch test-apt "$tmp/request" "$tmp/response"
+    assert_client_pin 22 roundhouse linux.example.invalid "$tmp/route-host-key.pub"
+    ROUNDHOUSE_CONFIG="$tmp/u1-nondefault.json" invoke_fixed_posix_dispatch test-apt "$tmp/request" "$tmp/response"
+    assert_client_pin 2222 roundhouse '[linux.example.invalid]:2222' "$tmp/identity-b/node-key.pub"
+    windows_route=$(jq -c '.machines["test-windows"].privilege_broker.automation_transport' "$tmp/config.json")
+    invoke_windows_sftp_batch "$windows_route" "$ROUNDHOUSE_IDENTITY" "$tmp/request"
+    assert_client_pin 22 RoundhouseRequest windows.example.invalid "$tmp/route-host-key.pub"
+    invoke_windows_sftp_batch "$(printf '%s\n' "$windows_route" | jq -c '.host="2001:db8::1"')" \
+      "$ROUNDHOUSE_IDENTITY" "$tmp/request"
+    grep -Fqx '[2001:db8::1]' "$tmp/client.args" || fail "U1 SFTP split an IPv6 address at the colon"
+    assert_client_pin 22 RoundhouseRequest '2001:db8::1' "$tmp/route-host-key.pub"
+    if invoke_windows_sftp_batch "$windows_route" "$tmp/u1-wrong-host-identity.json" "$tmp/request" 2>/dev/null; then
+      fail "U1 sent a batch with a different bare host key"
+    fi
+    # Both transports validate in conditionals. Keep the keys, signature and
+    # route pins valid so only the file safety check can stop the client.
+    mkdir "$tmp/u1-slot"
+    make_windows_readiness_slot test-windows "$tmp/u1-slot"
+    windows_sftp_submit_slot test-windows "$tmp/u1-slot"
+    assert_client_pin 22 RoundhouseRequest windows.example.invalid "$tmp/route-host-key.pub"
+    rm "$tmp/u1-slot/submit.batch" "$tmp/client.args"
+    for unsafe in overlay private-key certificate known-hosts; do
+      (
+        export ROUNDHOUSE_IDENTITY="$tmp/u1-unsafe-$unsafe.json"
+        cp "$tmp/identity-a.json" "$ROUNDHOUSE_IDENTITY"
+        case $unsafe in
+          overlay) chmod 666 "$ROUNDHOUSE_IDENTITY" ;;
+          private-key)
+            # A mode-0600 key can still have the wrong owner.
+            file_owner() {
+              if [ "$1" = "$u1_root/identity-a/node-key" ]; then printf 'other-owner\n'; else id -un; fi
+            } ;;
+          certificate|known-hosts)
+            field=certificate_path
+            [ "$unsafe" != known-hosts ] || field=known_hosts_path
+            ln -s "$(jq -r --arg field "$field" '.[$field]' "$tmp/identity-a.json")" "$tmp/u1-$unsafe"
+            jq --arg field "$field" --arg link "$tmp/u1-$unsafe" '.[$field]=$link' \
+              "$tmp/identity-a.json" >"$ROUNDHOUSE_IDENTITY" ;;
+        esac
+        if public_node_identity "$ROUNDHOUSE_IDENTITY" "$tmp/config.json" >/dev/null 2>&1; then
+          fail "U1 projected unsafe $unsafe"
+        fi
+        ssh_rc=0
+        sftp_rc=0
+        invoke_fixed_posix_dispatch test-apt "$tmp/request" "$tmp/response" 2>/dev/null || ssh_rc=$?
+        windows_sftp_submit_slot test-windows "$tmp/u1-slot" 2>/dev/null || sftp_rc=$?
+        [ "$ssh_rc" = 64 ] && [ "$sftp_rc" = 64 ] && [ ! -e "$tmp/client.args" ] ||
+          fail "U1 protected transport accepted unsafe $unsafe (SSH $ssh_rc, SFTP $sftp_rc)"
+      )
+    done
+    if write_automation_host_key linux.example.invalid 2223 "$host_fingerprint" \
+        "$tmp/identity-a/known-hosts" >/dev/null 2>&1; then
+      fail "U1 fell back to bare host trust on a nondefault port"
+    fi
+    cp "$tmp/identity-a/known-hosts" "$tmp/conflicting-hosts"
+    printf '@revoked linux.example.invalid %s\n' "$(cat "$tmp/identity-b/node-key.pub")" >>"$tmp/conflicting-hosts"
+    if write_automation_host_key linux.example.invalid 2222 "$target_fingerprint" \
+        "$tmp/conflicting-hosts" >/dev/null 2>&1; then
+      fail "U1 discarded a bare-host revocation on a nondefault port"
+    fi
+    for marker in '@cert-authority' '@revoked' ''; do
+      cp "$tmp/identity-a/known-hosts" "$tmp/conflicting-hosts"
+      if [ -n "$marker" ]; then
+        printf '%s linux.example.invalid %s\n' "$marker" "$(cat "$tmp/route-host-key.pub")"
+      else
+        printf 'linux.example.invalid %s\n' "$(cat "$tmp/identity-b/node-key.pub")"
+      fi >>"$tmp/conflicting-hosts"
+      if write_automation_host_key linux.example.invalid 22 "$host_fingerprint" \
+          "$tmp/conflicting-hosts" >/dev/null 2>&1; then
+        fail "U1 accepted alternate or revoked host trust"
+      fi
+    done
+  )
   jq --arg fingerprint "$target_fingerprint" \
     '.machines["test-apt"].privilege_broker.automation_transport.pinned_host_key_fingerprint=$fingerprint' \
     "$tmp/config.json" >"$tmp/u1-wrong-host-fingerprint.json"

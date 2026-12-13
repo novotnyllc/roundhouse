@@ -320,6 +320,9 @@ fleet_trigger_converge() {
       fleet_trigger_status=$converge_pass_status
     fleet_trigger_last_stamp=$(fleet_trigger_stamp_state)
     [ "$converge_pass_status" -lt 128 ] || break
+    # End the entire run under its lock, including the release-time handoff.
+    # Other temporary failures can still consume a pending trigger.
+    fleet_enroll_reconciled || exit 75
     [ "$converge_extra" -lt 3 ] || break
     [ "$fleet_trigger_last_stamp" != "$converge_seen" ] || break
     [ "$(fleet_lock_identity "$converge_lock")" = "$converge_nonce" ] || {

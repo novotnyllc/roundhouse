@@ -462,6 +462,190 @@ YAML
       'good vireo@fleet.example.invalid vireo@fleet.example.invalid' ] ||
       fail "the one-template read did not answer status, principal and committer together"
 
+
+    # Replay across an ordinary retirement with and without a checkpoint.
+    # Keep this history on its own branch off the clean bootstrap.
+    (
+      hist=$rjj/history
+      mkdir -p "$hist"
+      fleet_run_state_dir() { printf '%s/state\n' "$hist"; }
+      hist_as() {
+        jj -R "$store" config set --repo user.email "$1@fleet.example.invalid"
+        jj -R "$store" config set --repo signing.key "$rjj/$1-key"
+        jj -R "$store" new "$2" >/dev/null
+      }
+      hist_check() {
+        fleet_run_export "$store" "$1" "$hist/$2/layers" &&
+          fleet_run_verify_reference "$store" "$1" vireo "$hist/$2/layers" "$hist/$2" \
+            >"$hist/$2/holds" || fail "could not walk $2"
+      }
+      hist_clean() {
+        hist_check "$1" "$2"
+        [ ! -s "$hist/$2/holds" ] && [ -s "$hist/$2/authorization-key" ] ||
+          fail "$2 rejected signed history: $(cat "$hist/$2/holds")"
+        printf '%s\n' "$1" | fleet_run_memo_write "$hist/state/authorized" \
+          "$(cat "$hist/$2/authorization-key")"
+      }
+      hist_as vireo "$integrity_good"
+      rjj_roster "$store/trust/signers.yaml" 2 vireo:durable corvid:durable
+      hist_base=$(integrity_commit 'add durable sponsor')
+      hist_as corvid "$hist_base"
+      rjj_roster "$store/trust/signers.yaml" 3 vireo:durable corvid:durable leaf:ephemeral
+      printf 'platform: linux\n' >"$store/hosts/leaf.yaml"
+      fleet_applied_record "$store" corvid packages.probe prior
+      hist_sponsor=$(integrity_commit 'sponsor leaf and record evidence')
+      hist_clean "$hist_sponsor" sponsored
+      hist_as vireo "$hist_sponsor"
+      fleet_enroll_retire "$store/trust/signers.yaml" corvid "$hist_sponsor"
+      rm "$store/hosts/corvid.yaml"
+      hist_retired=$(integrity_commit 'retire sponsor')
+      hist_clean "$hist_retired" retired
+      [ -d "$hist/retired/rosters/roster.$hist_sponsor" ] ||
+        fail "membership change reused the old authorization checkpoint"
+      jj -R "$store" bookmark create retirement-test -r "$hist_retired" >/dev/null ||
+        fail "could not expose retired history to a fresh clone"
+      jj git clone --colocate "$store" "$hist/clone" >/dev/null 2>&1 ||
+        fail "could not clone retired history"
+      (
+        store=$hist/clone
+        fleet_run_state_dir() { printf '%s/clone-state\n' "$hist"; }
+        hist_check "$hist_retired" cold
+        [ ! -s "$hist/cold/holds" ] && [ -s "$hist/cold/authorization-key" ] &&
+          [ -d "$hist/cold/rosters/roster.$hist_sponsor" ] ||
+          fail "fresh clone rejected or skipped the retired sponsor"
+      ) || fail "cold authorization after retirement"
+      hist_as vireo "$hist_retired"
+      printf '# next\n' >>"$store/fleet.yaml"
+      hist_next=$(integrity_commit 'advance after retirement')
+      hist_clean "$hist_next" warm
+      [ -d "$hist/warm/rosters/roster.$hist_next" ] &&
+        [ ! -d "$hist/warm/rosters/roster.$hist_sponsor" ] ||
+        fail "warm replay rewalked the retired signer or skipped a new change"
+      (
+        mkdir -p "$hist/verifier/lib"
+        cp "$script_dir/roundhouse" "$hist/verifier/"
+        printf '# changed verifier\n' >"$hist/verifier/lib/rules.sh"
+        script_dir=$hist/verifier
+        hist_check "$hist_next" upgraded
+        [ -d "$hist/upgraded/rosters/roster.$hist_sponsor" ] ||
+          fail "a verifier change left the checkpoint usable"
+      ) || fail "authorization key code binding"
+      hist_as vireo "$hist_next"
+      printf 'platform: linux\n' >"$store/hosts/another.yaml"
+      hist_hosts=$(integrity_commit 'change only the enrolled host table')
+      hist_check "$hist_hosts" added
+      [ -d "$hist/added/rosters/roster.$hist_sponsor" ] ||
+        fail "an enrolled-host change left the checkpoint usable"
+      hist_as corvid "$hist_sponsor"
+      fleet_applied_record "$store" corvid packages.probe late
+      hist_late=$(integrity_commit 'late divergent evidence')
+      ! integrity_hold_of "$hist_late" "$hist/cold/reviewed-roster" >/dev/null ||
+        fail "a retired key signed a divergent branch off its last good commit"
+
+      # Rebuild A to B, let B sign a roster edit too, then retire B. A cold
+      # reader needs both signatures and each key's own last good commit.
+      rjj_key replacement
+      hist_as vireo "$hist_sponsor"
+      fleet_enroll_retire "$store/trust/signers.yaml" corvid "$hist_sponsor"
+      fleet_enroll_block "$store/trust/signers.yaml" durable corvid "$(jq -cn \
+        --arg key "$(rjj_signer replacement)" '{key:$key, principal:"corvid@fleet.example.invalid",
+          enrolled_at:"2020-01-01T00:00:00Z", channel_auth:"known_hosts"}')"
+      fleet_enroll_bump "$store/trust/signers.yaml"
+      hist_rebuilt=$(integrity_commit 'rebuild sponsor')
+      jj -R "$store" config set --repo user.email corvid@fleet.example.invalid
+      jj -R "$store" config set --repo signing.key "$rjj/replacement-key"
+      jj -R "$store" new "$hist_rebuilt" >/dev/null
+      fleet_enroll_bump "$store/trust/signers.yaml"
+      hist_second=$(integrity_commit 'replacement edits roster')
+      jj -R "$store" new "$hist_second" >/dev/null
+      fleet_applied_record "$store" corvid packages.probe divergent
+      hist_second_late=$(integrity_commit 'late replacement evidence')
+      hist_as vireo "$hist_second"
+      fleet_enroll_retire "$store/trust/signers.yaml" corvid "$hist_second"
+      rm "$store/hosts/corvid.yaml"
+      fleet_enroll_bump "$store/trust/signers.yaml"
+      hist_twice=$(integrity_commit 'retire replacement')
+      jj -R "$store" bookmark create second-retirement -r "$hist_twice" >/dev/null
+      jj git clone --colocate "$store" "$hist/second-clone" >/dev/null 2>&1
+      (
+        store=$hist/second-clone
+        fleet_run_state_dir() { printf '%s/second-state\n' "$hist"; }
+        hist_check "$hist_twice" twice
+        [ ! -s "$hist/twice/holds" ] && [ -s "$hist/twice/authorization-key" ] &&
+          [ "$(cat "$hist/twice/rosters/roster.$hist_sponsor/historical")" = "$hist_sponsor" ] &&
+          [ "$(cat "$hist/twice/rosters/roster.$hist_second/historical")" = "$hist_second" ] ||
+          fail "cold replay lost a retirement boundary: $(cat "$hist/twice/holds")"
+      ) || fail "cold authorization after two transitions"
+      for divergent in "$hist_late" "$hist_second_late"; do
+        reason=$(integrity_hold_of "$divergent" "$hist/twice/reviewed-roster") &&
+          fail "retirement allowed divergent work by $divergent"
+        case $reason in *'no longer in the roster'*) ;; *) fail "unexpected refusal: $reason" ;; esac
+      done
+
+      # A group initially unselected and a host override both hide a
+      # refused item. Re-evaluate it when the host joins and unmasks it.
+      hist_as vireo "$hist_next"
+      mkdir -p "$store/groups"
+      printf 'policy:\n  push_nudge: false\n' >"$store/fleet.yaml"
+      printf 'packages:\n  masked: local\n' >>"$store/hosts/vireo.yaml"
+      hist_before=$(integrity_commit 'mask group edit and disable nudges')
+      hist_as leaf "$hist_before"
+      printf 'packages:\n  masked: forbidden\n  joined: forbidden\n' >"$store/groups/new.yaml"
+      # Two identical disputed writes must not appear to mask each other.
+      mkdir -p "$store/groups/new"
+      printf 'packages:\n  joined: forbidden\n' >"$store/groups/new/extra.yaml"
+      rm "$store/fleet.yaml"
+      hist_bad=$(integrity_commit 'leaf edits an unselected group and deletes false')
+      hist_check "$hist_bad" hidden
+      grep -q '^policy.push_nudge ' "$hist/hidden/holds" &&
+        ! grep -q '^packages\.' "$hist/hidden/holds" &&
+        [ ! -f "$hist/hidden/authorization-key" ] || fail "wrong holds before joining"
+      hist_as vireo "$hist_bad"
+      printf 'groups: [new]\n' >>"$store/hosts/vireo.yaml"
+      hist_join=$(integrity_commit 'join group with override')
+      hist_check "$hist_join" joined
+      grep -q '^packages.joined ' "$hist/joined/holds" &&
+        ! grep -q '^packages.masked ' "$hist/joined/holds" || fail "wrong holds after joining"
+      hist_as vireo "$hist_join"
+      yq -i 'del(.packages)' "$store/hosts/vireo.yaml"
+      hist_drop=$(integrity_commit 'drop masking override')
+      hist_check "$hist_drop" dropped
+      grep -q '^packages.masked ' "$hist/dropped/holds" || fail "override removal lost refusal"
+      hist_as vireo "$hist_drop"
+      printf 'packages:\n  masked: repaired\n  joined: repaired\n' >"$store/groups/new.yaml"
+      printf 'policy:\n  push_nudge: false\n' >"$store/fleet.yaml"
+      rm "$store/groups/new/extra.yaml"
+      hist_repaired=$(integrity_commit 'replace disputed fields')
+      hist_clean "$hist_repaired" repaired
+
+      hist_as leaf "$hist_repaired"
+      mkdir -p "$store/proposals"
+      for n in {1..12}; do printf '{}\n' >"$store/proposals/$n.yaml"; done
+      hist_many=$(integrity_commit 'many denied proposal paths')
+      jj() {
+        case " $* " in
+          *"parents($hist_many) ~ root()"*) printf 'parents\n' >>"$hist/calls" ;;
+          *"$hist_many+::"*) printf 'descendants\n' >>"$hist/calls" ;;
+        esac
+        "$real_jj" "$@"
+      }
+      for pass in first repeat; do
+        : >"$hist/calls"
+        hist_check "$hist_many" "$pass"
+        [ "$(grep -c '^!hold .*proposals/' "$hist/$pass/holds")" -eq 12 ] &&
+          [ "$(cat "$hist/calls")" = parents ] || fail "per-path history queries on $pass"
+      done
+      hist_as vireo "$hist_many"
+      rm "$store/proposals/1.yaml"
+      hist_partial=$(integrity_commit 'withdraw only one proposal')
+      : >"$hist/calls"
+      hist_check "$hist_partial" partial
+      [ "$(grep -c '^!hold .*proposals/' "$hist/partial/holds")" -eq 11 ] &&
+        [ "$(grep -c '^descendants$' "$hist/calls")" -eq 1 ] ||
+        fail "repair lookup did not batch or lost path scope"
+      hist_as vireo "$integrity_good"
+    ) || fail "historical authorization"
+
     # 2. Unsigned — its own message, and it names no principal. `drop` is how a
     #    hand edit made outside roundhouse reaches the store.
     jj -R "$store" new -m '' >/dev/null

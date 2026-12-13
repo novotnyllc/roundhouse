@@ -260,7 +260,7 @@ fleet_item_value() {
   printf '%s\n' "$1" | jq -c \
     --arg c "$(printf '%s\n' "$value_split" | sed -n 1p)" \
     --arg n "$(printf '%s\n' "$value_split" | sed -n 2p)" \
-    'getpath([$c, $n]) // empty'
+    'getpath([$c, $n]) | select(. != null)'
 }
 
 # Canonicalize numbers with jq arithmetic (`. + 0`) so number FORM never binds a
@@ -311,7 +311,7 @@ fleet_item_digest() {
 # Measured on a 550-item host: 2,200 spawns and ~30 s before the run had
 # reviewed anything. The batch forms below run each STAGE once over the whole
 # set and are defined to print exactly what the one-item forms print: the
-# item split, the `// empty` drop and the digest pipeline are the same
+# item split, the null drop and the digest pipeline are the same
 # expressions, and any stage that fails falls back to the one-item path
 # rather than guessing.
 
@@ -327,7 +327,7 @@ fleet_item_value_jq='
     else null end;
   def fleet_item_value($doc):
     fleet_item_split as $s |
-    if $s == null then empty else ($doc | getpath($s) // empty) end;'
+    if $s == null then empty else ($doc | getpath($s) | select(. != null)) end;'
 
 fleet_fold_item_values() {
   # fleet_fold_item_values FOLD -> `<item>\t<compact value>` for every item
@@ -1114,6 +1114,115 @@ fleet_user_space_manager() {
   return 1
 }
 
+fleet_winget_user_context() (
+  # Native Windows and WSL may both reach WinGet. Check the Windows token,
+  # never the POSIX uid, and hold if its elevation cannot be determined.
+  for win_ps in pwsh.exe powershell.exe pwsh; do
+    command -v "$win_ps" >/dev/null 2>&1 || continue
+    win_token=$(bounded_query "$win_ps" -NoLogo -NoProfile -NonInteractive -Command '
+      $ErrorActionPreference = "Stop"
+      $principal = [Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
+      if ($principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { exit 1 }
+      Write-Output "unelevated"' 2>/dev/null </dev/null) || exit 75
+    [ "${win_token%$'\r'}" = unelevated ] || exit 75
+    exit 0
+  done
+  exit 75
+)
+
+# Parse only complete WinGet upgrade tables. Normalize the identity and
+# version columns so an exact query can confirm the same candidate even
+# when column widths differ. The summary includes the explicit-target table.
+fleet_winget_upgrade_rows() {
+  LC_ALL=C awk -v mode="$1" '
+    function invalid() { bad = 1; exit 1 }
+    function field(start, stop,    value) {
+      value = substr($0, start, stop - start)
+      if (value ~ /^ / || !sub(/ +$/, "", value) || value ~ /[^ -~]|\.\.\./) invalid()
+      return value
+    }
+    BEGIN { header = 1 }
+    { sub(/\r$/, ""); sub(/ +$/, "") }
+    !length { next }
+    /^(No installed package found matching input criteria|No applicable upgrade found)\.?$/ {
+      if (mode != "inventory" || !header || targeted || empty) invalid()
+      empty = 1; next
+    }
+    empty { invalid() }
+    header {
+      if ($0 !~ /^Name +Id +Version +Available +Source$/) invalid()
+      id = index($0, "Id"); ver = index($0, "Version")
+      avail = index($0, "Available"); src = index($0, "Source")
+      if (getline <= 0) invalid()
+      sub(/ *\r?$/, "")
+      if ($0 !~ /^---+( +-+ +-+ +-+ +-+)?$/ || length < src + 5) invalid()
+      header = 0; rows = 0; next
+    }
+    /^[0-9]+ upgrades? available\.$/ {
+      if (mode != "inventory" || summary || !rows || !$1) invalid()
+      summary = $1; next
+    }
+    summary && !targeted {
+      if ($0 != "The following packages have an upgrade available, but require explicit targeting for upgrade:") invalid()
+      targeted = header = 1; next
+    }
+    {
+      # Anchor at Source to allow non-ASCII display names.
+      if (!match($0, /[^ ]+$/)) invalid()
+      shift = RSTART - src
+      if (id + shift <= 1 || substr($0, id + shift - 1, 1) != " ") invalid()
+      name = field(id + shift, ver + shift)
+      installed = field(ver + shift, avail + shift)
+      candidate = field(avail + shift, src + shift)
+      source = substr($0, src + shift)
+      if (name !~ /^[A-Za-z0-9._+-]+$/ || source !~ /^[!-~]+$/ || source ~ /\.\.\./ ||
+          seen[tolower(name)]++) invalid()
+      print name "\t" installed "\t" candidate "\t" source
+      rows++; total++
+    }
+    END {
+      if (bad || (!empty && (header || !rows || total != (mode == "inventory" ? summary : 1)))) exit 1
+    }'
+}
+
+fleet_winget_change() (
+  # install can implicitly upgrade. Only a proven absence may skip the
+  # existing-package checks, and then forbid that implicit upgrade.
+  verb=$1 name=$2 version=${3:-} candidates=${4:-}
+  fleet_winget_user_context || exit 75
+  set -- --id "$name" --exact --accept-source-agreements --disable-interactivity
+  installed=$(bounded_query winget list "$@" 2>&1 </dev/null) || exit 75
+  absent='No installed package found matching input criteria.'
+  if [ "${installed%$'\r'}" = "$absent" ]; then
+    [ "$verb" = install ] || exit 75
+    set -- "$@" --no-upgrade
+  else
+    # Require one exact, unambiguous row and the same row under user
+    # scope. A failed query, warning or second registration is a hold.
+    printf '%s\n' "$installed" | LC_ALL=C awk -v id="$name" '
+      { sub(/\r$/, "") }
+      NR == 1 && /^Name +Id +Version( +Available)?( +Source)? *$/ {
+        start = index($0, "Id"); width = index($0, "Version") - start
+      }
+      NR == 2 && /^---+ *$/ { separator = 1 }
+      NR == 3 && start && width > 0 {
+        field = substr($0, start, width)
+        match_id = sub(/ +$/, "", field) && field == id && substr($0, start + width, 1) ~ /[^ ]/
+      }
+      END { exit !(NR == 3 && separator && match_id) }' || exit 75
+    if [ "$verb" = upgrade ]; then
+      row=$(printf '%s\n' "$installed" | fleet_winget_upgrade_rows exact) || exit 75
+      case $candidates in *$'\n'"$row"$'\n'*) ;; *) exit 75 ;; esac
+    fi
+    user=$(bounded_query winget list "$@" --scope user 2>&1 </dev/null) || exit 75
+    [ "$user" = "$installed" ] || exit 75
+    machine=$(bounded_query winget list "$@" --scope machine 2>&1 </dev/null) || exit 75
+    [ "${machine%$'\r'}" = "$absent" ] || exit 75
+  fi
+  [ -z "$version" ] || set -- "$@" --version "$version"
+  bounded_verb winget "$verb" "$@" --scope user --silent --accept-package-agreements >/dev/null 2>&1 </dev/null
+)
+
 fleet_install_package() {
   # fleet_install_package MANAGER NAME CASK [VERSION] — one user-space install,
   # silent on success. Attributes ride through from the definition, so a new
@@ -1142,16 +1251,7 @@ fleet_install_package() {
         bounded_verb brew install "$2" >/dev/null 2>&1 </dev/null
       fi
       ;;
-    winget)
-      if [ -n "${4:-}" ]; then
-        bounded_verb winget install --id "$2" --version "$4" --silent \
-          --accept-package-agreements --accept-source-agreements \
-          >/dev/null 2>&1 </dev/null
-      else
-        bounded_verb winget install --id "$2" --silent --accept-package-agreements \
-          --accept-source-agreements >/dev/null 2>&1 </dev/null
-      fi
-      ;;
+    winget) fleet_winget_change install "$2" "${4:-}" ;;
     scoop) bounded_verb scoop install "$2" >/dev/null 2>&1 </dev/null ;;
     # apt needs root. After the host's one-time approval that root work goes
     # through the local privilege lane (lib/lane.sh); before it, the same loud

@@ -635,9 +635,9 @@ fleet_set_remote_command() (
     }
   fi
 
-  move_base=$(fleet_vcs_heads_local "$move_store" | head -1)
-  [ -n "$move_base" ] || {
-    printf 'roundhouse: the store has no main to move\n' >&2
+  move_base=$(fleet_vcs_heads_local "$move_store") || exit 65
+  [[ -n $move_base && $move_base != *$'\n'* ]] || {
+    printf 'roundhouse: moving the store requires a single local main\n' >&2
     exit 65
   }
   fleet_alert_write "$move_store" "$move_host" store-moved store-moved \
@@ -647,11 +647,11 @@ fleet_set_remote_command() (
   }
   jj -R "$move_store" describe -r @ -m "move the store remote to $move_url
 
-$(fleet_vcs_trailers "$move_host" migration 'store remote moved' -)" >/dev/null
+$(fleet_vcs_trailers "$move_host" migration 'store remote moved' -)" >/dev/null || exit 65
   # Capture the migration commit ONCE, before main or origin change: a later
   # `jj log` failing under set -e must not exit after the mutation, before rollback.
-  move_tip=$(jj -R "$move_store" log -r @ --no-graph -T 'commit_id')
-  jj -R "$move_store" bookmark set main -r "$move_tip" >/dev/null
+  move_tip=$(jj -R "$move_store" log -r @ --no-graph -T 'commit_id') || exit 65
+  fleet_vcs_advance_main "$move_store" "$move_tip" || exit 65
 
   if [ -n "$move_old" ]; then
     jj -R "$move_store" git remote set-url origin "$move_url" >/dev/null
@@ -1304,7 +1304,7 @@ fleet_doctor_command() (
     # bytes, asked of the same commits and the same roster again and again.
     fleet_trust_memo=$doctor_tmp/trust-memo
     doctor_reviewed=$doctor_tmp/reviewed-roster
-    fleet_trust_roster_at_head "$doctor_store" "$doctor_target" "$doctor_reviewed"
+    fleet_trust_replay_roster "$doctor_store" "$doctor_target" "$doctor_reviewed" || return 65
     for doctor_head in $doctor_heads; do
       doctor_hold=$(fleet_trust_commit_hold "$doctor_store" "$doctor_head" \
         "$doctor_tmp/rw.$doctor_head" "$doctor_reviewed") ||

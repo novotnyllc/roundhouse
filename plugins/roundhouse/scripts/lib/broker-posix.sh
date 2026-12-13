@@ -121,31 +121,18 @@ invoke_fixed_posix_dispatch() (
   config=$(config_path)
   identity=$(identity_path)
   validate_config_file
-  check_private_owned_file "$config" "collection configuration"
-  validate_node_identity_file "$identity" "$config"
+  check_private_owned_file "$config" "collection configuration" || return 64
+  validate_node_identity_file "$identity" "$config" || return 64
   [ -f "$request" ] && [ ! -L "$request" ] || return 64
-  route=$(jq -c --arg target "$target" '.machines[$target] | select(.platform | IN("linux","macos")) |
+  route=$(jq -ce --arg target "$target" '.machines[$target] | select(.platform | IN("linux","macos")) |
     .privilege_broker.automation_transport | select(.mode == "posix-ssh")' "$config") || {
       printf 'roundhouse: target has no dedicated POSIX SSH route\n' >&2
       return 64
     }
-  ssh_client=$(system_ssh_path)
-  env -i HOME=/nonexistent PATH=/usr/bin:/bin LC_ALL=C LANG=C TZ=UTC SSH_AUTH_SOCK= \
-    "$ssh_client" -F /dev/null -p "$(printf '%s\n' "$route" | jq -r '.port')" \
-    -i "$(jq -r '.private_key_path' "$identity")" \
-    -o "CertificateFile=$(jq -r '.certificate_path' "$identity")" \
-    -o "UserKnownHostsFile=$(jq -r '.known_hosts_path' "$identity")" \
-    -o GlobalKnownHostsFile=/dev/null -o StrictHostKeyChecking=yes -o UpdateHostKeys=no \
-    -o IdentitiesOnly=yes -o IdentityAgent=none -o BatchMode=yes \
-    -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no \
-    -o PreferredAuthentications=publickey -o NumberOfPasswordPrompts=0 \
-    -o ProxyCommand=none -o ProxyJump=none -o CanonicalizeHostname=no \
+  ssh_client=$(system_ssh_path) || return 69
+  invoke_pinned_ssh_client "$route" "$identity" "$ssh_client" \
     -o RequestTTY=no -o RemoteCommand=none -o EscapeChar=none \
-    -o ClearAllForwardings=yes -o ForwardAgent=no -o ForwardX11=no \
-    -o ControlMaster=no -o ControlPath=none -o PermitLocalCommand=no \
-    -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=2 \
-    -l "$(printf '%s\n' "$route" | jq -r '.request_user')" -- \
-    "$(printf '%s\n' "$route" | jq -r '.host')" <"$request" >"$output"
+    -o ForwardAgent=no -o ForwardX11=no <"$request" >"$output"
 )
 
 prepare_posix_readiness_worker_config() (
@@ -451,7 +438,7 @@ make_posix_broker_envelope() (
   esac
   config=$(config_path)
   identity=$(identity_path)
-  validate_node_identity_file "$identity" "$config"
+  validate_node_identity_file "$identity" "$config" || return
   tmp=$(mktemp -d "${TMPDIR:-/tmp}/roundhouse-posix-envelope.XXXXXX")
   trap 'rm -rf "$tmp"' EXIT HUP INT TERM
   jq -e --argjson index "$index" '
@@ -739,6 +726,19 @@ posix_broker_terminal_result() {
     function fail() { exit 1 }
     function digest(value) { return value ~ /^[0-9a-f]{64}$/ }
     function dash_digest(value) { return value == "-" || digest(value) }
+    function action_evidence_valid(    artifact, closure, members) {
+      artifact=value["artifact-sha256"]
+      closure=value["closure-sha256"]
+      members=value["closure-members-sha256"]
+      if (action == "apt.install-package-version.v1" || action == "macos.install-signed-pkg.v1") {
+        if (!digest(artifact)) return 0
+      } else if (artifact != "-") return 0
+      if (action == "apt.install-package-version.v1" || action == "apt.upgrade-package.v1")
+        return digest(closure) && ("x" closure) == ("x" members)
+      return (action == "apt.update-metadata.v1" || action == "apt.autoremove.v1" ||
+              action == "macos.apply-system-setting.v1" || action == "macos.install-signed-pkg.v1") &&
+             closure == "-" && members == "-"
+    }
     function uint(value) { return value ~ /^(0|[1-9][0-9]{0,19})$/ }
     NR == 1 {
       if ($0 == "result|1") mode="result"
@@ -801,10 +801,14 @@ posix_broker_terminal_result() {
       if (mode == "result" && NR == 5) print state "|" reason
       else if (mode == "journal" && NR == 55) {
         if ((state == "completed" &&
-             (value["effect-phase"] != "verified" || value["launch-record-sha256"] == "-" ||
-              value["native-pid"] == "-" || value["native-pgid"] == "-" ||
+             (reason != "post_state_verified" || value["effect-phase"] != "verified" ||
+              value["broker-sha256"] == "-" || value["policy-sha256"] == "-" ||
+              value["constraints-sha256"] == "-" || value["precondition-sha256"] == "-" ||
+              value["context-canary-sha256"] == "-" || value["source-addresses-sha256"] == "-" ||
+              value["launch-record-sha256"] == "-" || !action_evidence_valid() ||
+              value["native-pid"] !~ /^[1-9]/ || value["native-pgid"] !~ /^[1-9]/ ||
               value["native-process-start"] == "-" || value["native-boot"] == "-" ||
-              value["native-exit"] == "-" || value["request-sha256"] == "-" ||
+              value["native-exit"] != "0" || value["request-sha256"] == "-" ||
               value["certificate-sha256"] == "-" || value["signature-sha256"] == "-" ||
               value["action-evidence-sha256"] == "-" || value["metadata-sha256"] == "-" ||
               value["pre-state-sha256"] == "-" || value["post-state-sha256"] == "-")) ||

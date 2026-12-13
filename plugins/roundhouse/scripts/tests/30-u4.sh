@@ -5,6 +5,50 @@
 # standalone test file. See that driver for why.
 # shellcheck shell=bash
 
+# Use the broker's field reader and journal renderer without its privileged
+# entrypoint. Only native execution evidence is synthetic. A query can only
+# return the journal previously rendered from the signed mutation.
+u4_fixture_broker() (
+  touch "$u4_endpoint/calls"
+  request_tmp=$u4_endpoint/request
+  : >"$request_tmp"
+  reject() { fail "U4 fixture broker rejected the envelope: $1"; }
+  # shellcheck source=/dev/null
+  . "$u4_endpoint/broker.sh" <"$1"
+  [[ $plan_id =~ ^plan-[0-9a-f]{16}$ && $request_id =~ ^request-[0-9a-f]{32}$ ]] ||
+    reject invalid_identity
+  awk '/^signature-begin$/{inside=1; next} /^end-envelope$/{exit} inside {print}' \
+    "$1" >"$u4_endpoint/signature"
+  /usr/bin/ssh-keygen -Y verify -f "$u4_endpoint/signers" -I origin-a@fleet.example \
+    -n roundhouse-request -s "$u4_endpoint/signature" <"$request_tmp" >/dev/null ||
+    reject invalid_signature
+  printf '%s|%s|%s|%s|%s|%s|%s\n' "$plan_id" "$request_id" "$action_id" "$target_host_id" \
+    "$target_uid" "$request_principal" "$required_context" >>"$u4_endpoint/calls"
+  journal=$u4_endpoint/$plan_id-$request_id
+  if [ "$action_id" = broker.query-result.v1 ]; then
+    cp "$journal" "$2"
+    return
+  fi
+  [ ! -e "$journal" ] || reject duplicate_mutation
+  request_digest=$(sha256_file "$request_tmp")
+  signature_digest=$(sha256_file "$u4_endpoint/signature")
+  certificate_digest=$(awk '/^certificate\|/{sub(/^certificate\|/,""); print $1, $2}' "$1" | sha256_stream)
+  source_addresses_digest=$(printf '%s\n' "$requested_source_addresses" | sha256_stream)
+  actual_broker_digest=$requested_broker_digest
+  actual_policy_digest=$requested_policy_digest
+  actual_constraints_digest=$requested_constraints_digest
+  actual_context_digest=$requested_context_digest
+  active_epoch=$requested_epoch
+  retain_until=$((expires_at + 300))
+  effect_phase=verified
+  placeholder=$(printf 'a%.0s' {1..64})
+  action_evidence_digest=$placeholder launch_record_digest=$placeholder
+  native_pid=123 native_pgid=123 native_start=$placeholder admission_boot=$placeholder native_exit=0
+  metadata_digest=$placeholder pre_state_digest=$placeholder post_state_digest=$placeholder
+  artifact_digest=- closure_digest=- closure_members_digest=-
+  render_journal "$journal" completed post_state_verified 1 && cp "$journal" "$2"
+)
+
 test_u4_contracts() {
   # U4 builds on the signed U1 fixture but adds only the protected fields that
   # a live U2 collector publishes. It never enrolls or invokes the real sudo
@@ -65,6 +109,119 @@ test_u4_contracts() {
   [ "$(jq -r '.precondition_digest.value == ("f" * 64) and
     .privilege.precondition.digest.value == ("f" * 64)' "$tmp/u4-schema3-posix-plan.json")" = true ] ||
     fail "U4 schema-3 POSIX sealing did not retain the action-specific precondition"
+  u4_endpoint=$tmp/u4-endpoint
+  mkdir "$u4_endpoint"
+  sed -n '/^read_field() {/,/^}/p; /^read_field [a-z0-9-]* [a-z_]*$/p; /^render_journal() {/,/^}/p' \
+    "$plugin_cache/scripts/privilege-broker-posix" >"$u4_endpoint/broker.sh"
+  awk 'NR == 1 { print "origin-a@fleet.example cert-authority", $1, $2 }' \
+    "$tmp/fleet-ca.pub" >"$u4_endpoint/signers"
+  (
+    # Drive the apply wrappers, including their conditional preflight calls.
+    # Only inventory, the local manager and the protected endpoint are fake.
+    # shellcheck source=/dev/null
+    ROUNDHOUSE_LIB_ONLY=1 . "$cli"
+    plugin_root=$plugin_cache
+    export U4_APPLY=$tmp/u4-apply
+    mkdir "$U4_APPLY"
+    script_dir=$U4_APPLY
+    cat >"$script_dir/roundhouse" <<'SH'
+#!/bin/sh
+set -eu
+[ "$1 $2 $3 $4 $5 $6 $7 $8" = "collect --target test-apt --section host --section packages --output" ] || exit 64
+touch "$U4_APPLY/collected"
+cp "$U4_APPLY/fresh" "$9"
+SH
+    chmod +x "$script_dir/roundhouse"
+    cp "$tmp/u4-fresh.jsonl" "$U4_APPLY/fresh"
+    brew() { [ "$*" = update ] && touch "$U4_APPLY/controller"; }
+    invoke_fixed_posix_broker() { u4_fixture_broker "$@"; }
+    invoke_fixed_posix_dispatch() (
+      [ "$1" = test-apt ] || fail "U4 dispatched to the wrong target"
+      uname() { printf 'Linux\n'; }
+      dispatch_posix_request_command <"$2" >"$3"
+    )
+    posix_dispatch_readiness_snapshot() {
+      [ "$1" = test-apt ] && cp "$U4_APPLY/fresh" "$2"
+    }
+    u4_run_apply() {
+      rm -f "$U4_APPLY/controller" "$u4_endpoint/calls" "$U4_APPLY/collected" "$U4_APPLY/result"
+      errexit_capture u4_rc "$1" "$2" "$(jq -r '.plan_id' "$2")" "$U4_APPLY/result" \
+        2>"$U4_APPLY/stderr"
+      [ "$u4_rc" -eq "$3" ] || { cat "$U4_APPLY/stderr" >&2; fail "U4 $1 $2 returned $u4_rc, expected $3"; }
+    }
+    u4_run_apply submit_privilege_plan_command "$tmp/u4-plan.json" 0
+    [ -e "$U4_APPLY/controller" ] && [ "$(cut -d '|' -f3 "$u4_endpoint/calls")" = apt.update-metadata.v1 ] &&
+      jq -se 'any(.[]; .data.index == 1 and .data.authoritative_result_evidence.kind == "posix-journal-sha256")' \
+        "$U4_APPLY/result" >/dev/null ||
+      fail "U4 local mixed plan did not reach both executors"
+    jq '.planning_observed_at |= (fromdateiso8601 - 1 | todateiso8601)' "$tmp/u4-plan.json" >"$U4_APPLY/changed"
+    u4_run_apply submit_privilege_plan_command "$U4_APPLY/changed" 65
+    [ ! -e "$U4_APPLY/collected" ] && [ ! -e "$U4_APPLY/controller" ] && [ ! -e "$u4_endpoint/calls" ] ||
+      fail "U4 changed plan reached inventory or execution with its original ID"
+    jq '.machines["test-apt"].groups = []' "$tmp/config.json" >"$U4_APPLY/drift"
+    ROUNDHOUSE_CONFIG="$U4_APPLY/drift" u4_run_apply apply_plan_command "$tmp/u4-plan.json" 70
+    [ ! -e "$U4_APPLY/controller" ] && [ ! -e "$u4_endpoint/calls" ] &&
+      jq -se 'any(.[]; .data.result_reason == "preflight_verification_failed")' "$U4_APPLY/result" >/dev/null ||
+      fail "U4 configuration drift did not stop the first ordinary operation"
+    (
+      verify_executor_requirement() { return 65; }
+      u4_run_apply apply_plan_command "$tmp/u4-plan.json" 70
+      [ ! -e "$U4_APPLY/controller" ] && [ ! -e "$u4_endpoint/calls" ] ||
+        fail "U4 executor mismatch reached an operation"
+    )
+    (
+      verify_mixed_privilege_readiness() { return 65; }
+      u4_run_apply apply_plan_command "$tmp/u4-plan.json" 70
+      [ ! -e "$U4_APPLY/controller" ] && [ ! -e "$u4_endpoint/calls" ] ||
+        fail "U4 broker readiness failure reached an operation"
+    )
+
+    export ROUNDHOUSE_CONFIG=$U4_APPLY/remote
+    jq '.machines["test-apt"] += {transport:"ssh",ssh_alias:"fake-host"}' "$tmp/config.json" >"$ROUNDHOUSE_CONFIG"
+    jq '.operations |= reverse' "$tmp/u4-draft.json" >"$U4_APPLY/broker-first"
+    "$cli" seal-plan "$U4_APPLY/broker-first" "$tmp/u4-ready.jsonl" "$U4_APPLY/mixed"
+    u4_run_apply apply_plan_command "$U4_APPLY/mixed" 69
+    [ ! -e "$U4_APPLY/collected" ] && [ ! -e "$U4_APPLY/controller" ] && [ ! -e "$u4_endpoint/calls" ] ||
+      fail "U4 mixed SSH plan started before rejecting the ordinary operation"
+    # Standalone normalization must use the protected target UID, even when
+    # the controller's UID differs. Lookup starts from the original v3 plan.
+    u4_remote_uid=$((u4_uid + 1))
+    jq --argjson uid "$u4_remote_uid" 'if .kind == "privilege_broker" then
+      .data.protected_identity.uid=$uid else . end' "$tmp/u4-ready.jsonl" >"$U4_APPLY/ready"
+    jq '.snapshot_id="u4-standalone-fresh"' "$U4_APPLY/ready" >"$U4_APPLY/fresh"
+    "$cli" seal-plan "$tmp/u4-schema3-posix-draft.json" "$U4_APPLY/ready" "$U4_APPLY/standalone"
+    u4_plan_id=$(jq -er '.plan_id' "$U4_APPLY/standalone")
+    u4_request_id=$(jq -er '.privilege.request.id' "$U4_APPLY/standalone")
+    u4_binding="test-apt|$u4_remote_uid|roundhouse|posix-root-v1"
+    u4_run_apply submit_privilege_plan_command "$U4_APPLY/standalone" 0
+    u4_digest=$(sha256_file "$u4_endpoint/$u4_plan_id-$u4_request_id")
+    printf '%s\n' "$u4_plan_id|$u4_request_id|apt.update-metadata.v1|$u4_binding" >"$U4_APPLY/expected"
+    [ ! -e "$U4_APPLY/controller" ] && cmp -s "$U4_APPLY/expected" "$u4_endpoint/calls" &&
+      jq -se --arg digest "$u4_digest" 'any(.[]; .data.phase == "verify" and .data.operation_status == "completed")
+        and any(.[]; .data.index == 0 and .data.broker_state == "completed" and
+          .data.authoritative_result_evidence.kind == "posix-journal-sha256" and
+          .data.authoritative_result_evidence.digest.value == $digest)' "$U4_APPLY/result" >/dev/null ||
+      fail "U4 standalone SSH plan did not complete through the broker"
+    lookup_privilege_result_command "$U4_APPLY/standalone" 0 "$U4_APPLY/lookup"
+    printf '%s\n' "$u4_plan_id|$u4_request_id|broker.query-result.v1|$u4_binding" >>"$U4_APPLY/expected"
+    cmp -s "$U4_APPLY/expected" "$u4_endpoint/calls" &&
+      [ "$(cat "$U4_APPLY/lookup")" = "completed|post_state_verified|posix-journal-sha256|$u4_digest|$u4_digest" ] ||
+      fail "U4 standalone lookup did not recover the same journal with exactly one query"
+    jq 'if .kind == "privilege_broker" then
+      .data.observed_action_contexts += [(.data.observed_action_contexts[0] | .action_id="apt.autoremove.v1")] |
+      .data.observed_preconditions += [(.data.observed_preconditions[0] | .action_id="apt.autoremove.v1")]
+      else . end' "$tmp/u4-ready.jsonl" >"$U4_APPLY/ready"
+    jq '.snapshot_id="u4-two-actions"' "$U4_APPLY/ready" >"$U4_APPLY/fresh"
+    jq '.operations = [.operations[1], (.operations[1] | .id="apt.autoremove.v1" |
+      .privilege_request.action_id=.id | .privilege_request.request_id="request-4123456789abcdef0123456789abcdef")]' \
+      "$tmp/u4-draft.json" >"$U4_APPLY/two-actions"
+    "$cli" seal-plan "$U4_APPLY/two-actions" "$U4_APPLY/ready" "$U4_APPLY/protected"
+    u4_run_apply apply_plan_command "$U4_APPLY/protected" 0
+    [ ! -e "$U4_APPLY/controller" ] &&
+      [ "$(cut -d '|' -f3 "$u4_endpoint/calls" | paste -sd, -)" = apt.update-metadata.v1,apt.autoremove.v1 ] &&
+      jq -se '[.[] | select(.data.phase == "apply") | .data.index] == [0,1]' "$U4_APPLY/result" >/dev/null ||
+      fail "U4 protected SSH plan did not dispatch both broker operations in order"
+  )
   (
     # shellcheck source=/dev/null
     ROUNDHOUSE_LIB_ONLY=1 . "$cli"
@@ -82,6 +239,11 @@ test_u4_contracts() {
     }
     normalize_privileged_plan_for_broker_execution "$tmp/u4-schema3-posix-plan.json" \
       "$tmp/u4-fresh.jsonl" "$tmp/u4-schema3-posix-executable.json"
+    ln -s "$ROUNDHOUSE_IDENTITY" "$tmp/u4-linked-overlay"
+    if ROUNDHOUSE_IDENTITY="$tmp/u4-linked-overlay" make_posix_broker_envelope \
+      "$tmp/u4-schema3-posix-executable.json" 0 apt.update-metadata.v1 "$tmp/u4-unsafe-envelope" 2>/dev/null; then
+      fail "U4 signed a request with an unsafe identity overlay"
+    fi
     mkdir "$tmp/u4-schema3-posix-work"
     set +e
     execute_sealed_posix_broker_operation "$tmp/u4-schema3-posix-executable.json" 0 \
@@ -164,63 +326,8 @@ test_u4_contracts() {
     u4_recovery_target=$(jq -r '.target' "$tmp/u4-recovery-plan.json")
     u4_recovery_uid=$(jq -r '.operations[1].privilege.request.target_uid' "$tmp/u4-recovery-plan.json")
     u4_recovery_principal=$(jq -r '.operations[1].privilege.request.principal' "$tmp/u4-recovery-plan.json")
-    u4_recovery_broker_version=$(jq -r '.operations[1].privilege.broker.version' "$tmp/u4-recovery-plan.json")
-    u4_recovery_broker_digest=$(jq -r '.operations[1].privilege.broker.digest.value' "$tmp/u4-recovery-plan.json")
-    u4_recovery_policy_digest=$(jq -r '.operations[1].privilege.policy.digest.value' "$tmp/u4-recovery-plan.json")
-    u4_recovery_constraints_digest=$(jq -r '.operations[1].privilege.policy.constraints_digest.value' "$tmp/u4-recovery-plan.json")
-    u4_recovery_precondition_digest=$(jq -r '.operations[1].privilege.precondition.digest.value' "$tmp/u4-recovery-plan.json")
-    u4_recovery_context_digest=$(jq -r '.operations[1].privilege.context.canary_digest.value' "$tmp/u4-recovery-plan.json")
-    u4_recovery_host_fingerprint=$(jq -r '.operations[1].privilege.enrollment.pinned_host_key_fingerprint' "$tmp/u4-recovery-plan.json")
-    u4_recovery_node_id=$(jq -r '.operations[1].privilege.request.originating_node_id' "$tmp/u4-recovery-plan.json")
-    u4_recovery_domain=$(jq -r '.operations[1].privilege.enrollment.fleet_domain' "$tmp/u4-recovery-plan.json")
-    u4_recovery_ca_fingerprint=$(jq -r '.operations[1].privilege.enrollment.fleet_ca_fingerprint' "$tmp/u4-recovery-plan.json")
-    u4_recovery_ca_generation=$(jq -r '.operations[1].privilege.enrollment.ca_generation' "$tmp/u4-recovery-plan.json")
-    u4_recovery_node_fingerprint=$(jq -r '.operations[1].privilege.request.node_key_fingerprint' "$tmp/u4-recovery-plan.json")
-    u4_recovery_certificate_serial=$(jq -r '.operations[1].privilege.request.certificate_serial' "$tmp/u4-recovery-plan.json")
-    u4_recovery_certificate_after=$(jq -r '.operations[1].privilege.enrollment.certificate_valid_after | fromdateiso8601 | strftime("%Y%m%dT%H%M%SZ")' "$tmp/u4-recovery-plan.json")
-    u4_recovery_certificate_before=$(jq -r '.operations[1].privilege.enrollment.certificate_valid_before | fromdateiso8601 | strftime("%Y%m%dT%H%M%SZ")' "$tmp/u4-recovery-plan.json")
-    u4_recovery_placeholder=$(printf 'a%.0s' {1..64})
     u4_query_calls=$tmp/u4-query-calls
     : >"$u4_query_calls"
-    u4_expected_journal_value() {
-      awk -F '|' -v key="$1" '$1 == key { print $2; exit }' \
-        "$tmp/u4-recovery-work/journal-expectations-1"
-    }
-    u4_write_terminal_journal() {
-      u4_journal_output=$1
-      {
-        printf '%s\n' 'journal|2' 'sequence|1' 'state|completed' 'reason|post_state_verified' \
-          'effect-phase|verified' "retain-until|$((u4_original_expires + 300))"
-        printf '%s\n' "request-id|$u4_recovery_request_id" "plan-id|$u4_recovery_plan_id" \
-          'action-id|apt.update-metadata.v1' 'broker-protocol|1' \
-          "target-host-id|$u4_recovery_target" "target-uid|$u4_recovery_uid" \
-          "broker-version|$u4_recovery_broker_version" "broker-sha256|$u4_recovery_broker_digest" \
-          "policy-sha256|$u4_recovery_policy_digest" "constraints-sha256|$u4_recovery_constraints_digest" \
-          "precondition-sha256|$u4_recovery_precondition_digest" "created-at|$u4_original_created" \
-          "expires-at|$u4_original_expires" 'transport|posix-ssh' \
-          "request-principal|$u4_recovery_principal" 'required-context|posix-root-v1' \
-          'observed-execution-principal|root' 'console-session-state|none' 'platform-boundary|linux' \
-          'enrollment-epoch|1' "context-canary-sha256|$u4_recovery_context_digest" \
-          "pinned-host-key-fingerprint|$u4_recovery_host_fingerprint" \
-          "originating-node-id|$u4_recovery_node_id" "fleet-domain|$u4_recovery_domain" \
-          "fleet-ca-fingerprint|$u4_recovery_ca_fingerprint" "ca-generation|$u4_recovery_ca_generation" \
-          "node-key-fingerprint|$u4_recovery_node_fingerprint" \
-          "certificate-serial|$u4_recovery_certificate_serial" \
-          "certificate-valid-after|$u4_recovery_certificate_after" \
-          "certificate-valid-before|$u4_recovery_certificate_before" \
-          "source-addresses-sha256|$(u4_expected_journal_value source-addresses-sha256)" \
-          'manager-source-identity|not-applicable' \
-          "request-sha256|$(u4_expected_journal_value request-sha256)" \
-          "certificate-sha256|$(u4_expected_journal_value certificate-sha256)" \
-          "signature-sha256|$(u4_expected_journal_value signature-sha256)" \
-          "action-evidence-sha256|$u4_recovery_placeholder" \
-          "launch-record-sha256|$u4_recovery_placeholder" 'native-pid|123' 'native-pgid|123' \
-          "native-process-start|$u4_recovery_placeholder" "native-boot|$u4_recovery_placeholder" 'native-exit|0' \
-          "metadata-sha256|$u4_recovery_placeholder" "pre-state-sha256|$u4_recovery_placeholder" \
-          "post-state-sha256|$u4_recovery_placeholder" 'artifact-sha256|-' 'closure-sha256|-' \
-          'closure-members-sha256|-' 'end-journal|'
-      } >"$u4_journal_output"
-    }
     invoke_fixed_posix_broker() {
       u4_envelope=$1
       u4_broker_output=$2
@@ -229,6 +336,7 @@ test_u4_contracts() {
         apt.update-metadata.v1)
           u4_original_envelope_created=$(awk -F '|' '$1 == "created-at" { print $2; exit }' "$u4_envelope")
           [ $(( $(/bin/date -u +%s) - u4_original_envelope_created )) -gt 300 ] || return 70
+          u4_fixture_broker "$u4_envelope" "$u4_broker_output" || return 70
           printf '%s\n' 'transport-interrupted' >"$u4_broker_output"
           return 70
           ;;
@@ -249,17 +357,8 @@ test_u4_contracts() {
             END { for (key in ok) if (seen[key] != 1 || !ok[key]) exit 1
               exit !(seen["request-id"] && seen["plan-id"] && seen["target-host-id"] && seen["target-uid"] && seen["request-principal"]) }
           ' "$u4_envelope" || return 70
-          awk '/^certificate\|/{exit} {print}' "$u4_envelope" >"$tmp/u4-recovery-query-request"
-          awk '/^signature-begin$/{inside=1; next} /^end-envelope$/{exit} inside {print}' \
-            "$u4_envelope" >"$tmp/u4-recovery-query-signature"
-          awk -v identity="$u4_recovery_node_id@$u4_recovery_domain" \
-            'NR == 1 { print identity " cert-authority " $1 " " $2 }' "$tmp/fleet-ca.pub" \
-            >"$tmp/u4-recovery-allowed-signers"
-          /usr/bin/ssh-keygen -Y verify -f "$tmp/u4-recovery-allowed-signers" \
-            -I "$u4_recovery_node_id@$u4_recovery_domain" -n roundhouse-request \
-            -s "$tmp/u4-recovery-query-signature" <"$tmp/u4-recovery-query-request" >/dev/null || return 70
+          u4_fixture_broker "$u4_envelope" "$u4_broker_output" || return 70
           printf '%s\n' query >>"$u4_query_calls"
-          u4_write_terminal_journal "$u4_broker_output"
           ;;
         *) return 70 ;;
       esac
@@ -524,6 +623,10 @@ EOF
         "$tmp/u4-schema3-base-$u4_schema3_number.json" >"$tmp/u4-schema3-$u4_schema3_number.json"
       validate_privileged_plan_file "$tmp/u4-schema3-$u4_schema3_number.json" ||
         fail "U4 did not retain a valid standalone schema-3 contract for $u4_schema3_action"
+      if [ "$u4_schema3_action" = winget.inventory-machine.v1 ]; then
+        cp "$tmp/u4-schema3-$u4_schema3_number.json" "$tmp/u4-windows-standalone.json"
+        chmod 600 "$tmp/u4-windows-standalone.json"
+      fi
       if [ "$u4_schema3_boundary" = windows ]; then
         u4_schema3_observed_token=$u4_schema3_policy_token
         [ "$u4_schema3_observed_token" != null ] || u4_schema3_observed_token=-
@@ -825,7 +928,7 @@ EOF
     u4_windows_plan_path=$tmp/u4-windows-plan.json
     make_windows_broker_slot "$tmp/u4-windows-plan.json" 1 - "$tmp/u4-windows-slot"
     [ ! -s "$tmp/u4-windows-slot/payload" ] || fail "U4 machine request carried payload bytes"
-    invoke_windows_sftp_batch() { cp "$7" "$tmp/u4-windows-submit.batch"; }
+    invoke_windows_sftp_batch() { cp "$3" "$tmp/u4-windows-submit.batch"; }
     windows_sftp_submit_slot test-windows "$tmp/u4-windows-slot"
     awk -F '"' '{ print $4 }' "$tmp/u4-windows-submit.batch" >"$tmp/u4-windows-remotes"
     printf '%s\n' '/ingress/slot/request' '/ingress/slot/request.sig' \
@@ -836,7 +939,7 @@ EOF
         "$tmp/u4-windows-submit.batch" ||
       fail "U4 Windows SFTP submission did not use the four canonical slot paths with commit last"
     invoke_windows_sftp_batch() {
-      u4_poll_local=$(awk -F '"' 'NR == 1 { print $4 }' "$7")
+      u4_poll_local=$(awk -F '"' 'NR == 1 { print $4 }' "$3")
       {
         printf '%s\n' 'windows-broker-public|1' 'state|completed' 'reason|post_state_verified'
         printf 'request-id|%s\n' "$(jq -r '.operations[1].privilege.request.id' "$u4_windows_plan_path")"
@@ -846,7 +949,7 @@ EOF
         printf '%s\n' 'end-public|'
       } >"$u4_poll_local"
       cp "$u4_poll_local" "$u4_windows_fixture_root/u4-windows-public-result"
-      cp "$7" "$u4_windows_fixture_root/u4-windows-poll.batch"
+      cp "$3" "$u4_windows_fixture_root/u4-windows-poll.batch"
     }
     windows_sftp_poll_result test-windows "$tmp/u4-windows-plan.json" 1 "$tmp/u4-windows-outcome"
     IFS='|' read -r u4_windows_state u4_windows_reason u4_windows_kind \
@@ -898,7 +1001,7 @@ EOF
     : >"$u4_windows_fixture_root/u4-windows-poll-calls"
     invoke_windows_sftp_batch() {
       printf x >>"$u4_windows_fixture_root/u4-windows-poll-calls"
-      cp "$7" "$u4_windows_fixture_root/u4-windows-miss.batch"
+      cp "$3" "$u4_windows_fixture_root/u4-windows-miss.batch"
       return 1
     }
     windows_poll_sleep() { :; }
@@ -931,25 +1034,56 @@ EOF
         'stale|windows_result_expired_without_terminal|-|-|-' ] ||
       fail "U4 Windows result expiry did not terminate before transport"
     invoke_windows_sftp_batch() {
-      u4_lookup_local=$(awk -F '"' 'NR == 1 { print $4 }' "$7")
+      u4_lookup_local=$(awk -F '"' 'NR == 1 { print $4 }' "$3")
       {
         printf '%s\n' 'windows-broker-public|1' 'state|completed' 'reason|post_state_verified'
-        printf 'request-id|%s\n' "$(jq -r '.operations[1].privilege.request.id' "$u4_windows_plan_path")"
-        printf 'plan-id|%s\n' "$u4_windows_plan_id"
+        printf 'request-id|%s\n' "$(jq -r '(.privilege // .operations[1].privilege).request.id' "$u4_windows_plan_path")"
+        printf 'plan-id|%s\n' "$(jq -r '.plan_id' "$u4_windows_plan_path")"
         printf '%s\n' 'action-id|winget.inventory-machine.v1' 'enrollment-epoch|1'
         printf 'protected-result-sha256|%s\n' "$(printf '8%.0s' {1..64})"
         printf '%s\n' 'end-public|'
       } >"$u4_lookup_local"
-      cp "$7" "$u4_windows_fixture_root/u4-windows-expired-lookup.batch"
+      cp "$3" "$u4_windows_fixture_root/u4-windows-expired-lookup.batch"
     }
-    lookup_privilege_result_command "$tmp/u4-windows-plan.json" 1 \
-      "$tmp/u4-windows-expired-lookup-outcome"
+    # Unrelated inventory edits and client renewal preserve the server binding.
+    jq '.machines["test-host"].expected_hostname="unrelated"' "$tmp/config.json" >"$tmp/u4-other-host.json"
+    chmod 600 "$tmp/u4-other-host.json"
+    ROUNDHOUSE_CONFIG="$tmp/u4-other-host.json" ROUNDHOUSE_IDENTITY="$tmp/identity-a-renewed.json" \
+      lookup_privilege_result_command "$tmp/u4-windows-plan.json" 1 "$tmp/u4-windows-expired-lookup-outcome"
     [ "$(cut -d '|' -f 1 "$tmp/u4-windows-expired-lookup-outcome")" = completed ] &&
       [ "$(wc -l <"$tmp/u4-windows-expired-lookup.batch" | tr -d ' ')" -eq 1 ] &&
       grep -Eq '^get "/results/request-[0-9a-f]{32}[.]result" "[^"]+"$' \
         "$tmp/u4-windows-expired-lookup.batch" &&
       ! grep -Eq '(^|[[:space:]])put([[:space:]]|$)' "$tmp/u4-windows-expired-lookup.batch" ||
       fail "U4 expired Windows result lookup did not remain a bounded result-only poll"
+    u4_windows_plan_path=$tmp/u4-windows-standalone.json
+    lookup_privilege_result_command "$u4_windows_plan_path" 0 "$tmp/u4-standalone-outcome"
+    [ "$(cut -d '|' -f 1 "$tmp/u4-standalone-outcome")" = completed ] ||
+      fail "U4 could not recover the standalone Windows result on the sealed route"
+
+    # Rotate the route and known-hosts together. The replacement authenticates
+    # against current inventory, but cannot attest either historical plan.
+    awk '{print "linux.example.invalid " $0}' "$tmp/route-host-key.pub" >"$tmp/u4-rotated-hosts"
+    awk '{print "windows.example.invalid " $0}' "$tmp/identity-b/node-key.pub" >>"$tmp/u4-rotated-hosts"
+    jq --arg hosts "$tmp/u4-rotated-hosts" '.known_hosts_path=$hosts' "$tmp/identity-a.json" \
+      >"$tmp/u4-rotated-identity.json"
+    jq --arg pin "$(jq -r '.node_key_fingerprint' "$tmp/identity-b.json")" \
+      '.machines["test-windows"].privilege_broker.automation_transport.pinned_host_key_fingerprint=$pin' \
+      "$tmp/config.json" >"$tmp/u4-rotated-config.json"
+    chmod 600 "$tmp/u4-rotated-hosts" "$tmp/u4-rotated-identity.json" "$tmp/u4-rotated-config.json"
+    export ROUNDHOUSE_CONFIG="$tmp/u4-rotated-config.json" ROUNDHOUSE_IDENTITY="$tmp/u4-rotated-identity.json"
+    validate_node_identity_file "$ROUNDHOUSE_IDENTITY" "$ROUNDHOUSE_CONFIG"
+    invoke_windows_sftp_batch() { : >"$u4_windows_fixture_root/u4-rotated-contacted"; return 1; }
+    for u4_lookup_index in 0 1; do
+      u4_lookup_plan=$tmp/u4-windows-plan.json
+      [ "$u4_lookup_index" != 0 ] || u4_lookup_plan=$tmp/u4-windows-standalone.json
+      u4_lookup_outcome=$tmp/u4-rotated-result-$u4_lookup_index
+      u4_lookup_rc=0
+      errexit_capture u4_lookup_rc lookup_privilege_result_command "$u4_lookup_plan" "$u4_lookup_index" "$u4_lookup_outcome"
+      [ "$u4_lookup_rc" -eq 70 ] && [ ! -e "$tmp/u4-rotated-contacted" ] &&
+        [ "$(cat "$u4_lookup_outcome")" = 'stale|windows_result_route_mismatch|-|-|-' ] ||
+        fail "U4 Windows result lookup trusted a replacement server at index $u4_lookup_index"
+    done
   )
 
   (

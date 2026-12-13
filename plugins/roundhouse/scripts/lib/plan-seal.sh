@@ -227,21 +227,20 @@ seal_plan_command() {
       printf 'roundhouse: hold: Node.js (winget OpenJS.NodeJS) is shadowed by fnm, this host'"'"'s Node runtime source; the MSI is unmanaged and never upgraded (the fnm:node switch carries runtimes.node)\n' >&2
       exit 69
     }
-    # Without fnm, Node on Windows is winget's OpenJS.NodeJS MSI, installed
-    # machine-wide: its upgrade needs elevation (UAC), which the ordinary lane
-    # never attempts. Only a user-scope install observed as such may upgrade
-    # here; a machine-scope one goes through the protected
-    # winget.upgrade-machine-package.v1 action when readiness advertises it,
-    # and is otherwise a hold. Unknown scope is machine scope.
+    # Require both affirmative inventory proof and an explicit scope at
+    # invocation. Never seal a legacy unscoped command, even for a user install.
     jq -e -n --slurpfile draft "$draft" --slurpfile records "$snapshot" '
       all($draft[0].operations[];
-        if .type == "package-upgrade" and .id == "winget:OpenJS.NodeJS" then
+        if .type == "package-upgrade" and (.id | startswith("winget:")) then
           . as $operation |
+          .argv == ["winget", "upgrade", "--id", (.id | ltrimstr("winget:")), "--exact",
+            "--version", .candidate_version, "--scope", "user", "--accept-package-agreements",
+            "--accept-source-agreements", "--disable-interactivity"] and
           any($records[]; .kind == "package" and .id == $operation.id and
             .data.install_scope == "user")
         else true end)
     ' >/dev/null || {
-      printf 'roundhouse: hold: Node.js (winget OpenJS.NodeJS) is installed machine-wide and needs elevation; seal the protected winget.upgrade-machine-package.v1 action when readiness advertises it, never a UAC prompt\n' >&2
+      printf 'roundhouse: hold: ordinary WinGet upgrades require verified user scope and exact --scope user arguments. Machine installs require the protected winget.upgrade-machine-package.v1 action when readiness advertises it.\n' >&2
       exit 69
     }
   fi

@@ -314,22 +314,7 @@ make_windows_readiness_slot() (
 )
 
 invoke_windows_sftp_batch() {
-  host=$1
-  port=$2
-  request_user=$3
-  private_key=$4
-  certificate=$5
-  known_hosts=$6
-  batch=$7
-  SSH_AUTH_SOCK='' /usr/bin/sftp -q -b "$batch" -F /dev/null -P "$port" \
-    -i "$private_key" \
-    -o "CertificateFile=$certificate" -o "UserKnownHostsFile=$known_hosts" \
-    -o IdentitiesOnly=yes -o IdentityAgent=none -o BatchMode=yes \
-    -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no \
-    -o PreferredAuthentications=publickey -o ProxyCommand=none -o ProxyJump=none \
-    -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=2 \
-    -o StrictHostKeyChecking=yes -o ControlMaster=no -o ControlPath=none \
-    -o ClearAllForwardings=yes -o PermitLocalCommand=no -- "$request_user@$host"
+  invoke_pinned_ssh_client "$1" "$2" /usr/bin/sftp -q -b "$3"
 }
 
 windows_sftp_submit_slot() (
@@ -338,21 +323,18 @@ windows_sftp_submit_slot() (
   config=$(config_path)
   identity=$(identity_path)
   check_mutation_config
-  validate_node_identity_file "$identity" "$config"
+  validate_node_identity_file "$identity" "$config" || exit 64
   validate_windows_broker_slot_files "$slot_root" || {
     printf 'roundhouse: Windows broker slot changed before transport\n' >&2
     exit 64
   }
   request_id=$(awk -F '|' '$1 == "request-id" { print $2; exit }' "$slot_root/request")
   printf '%s\n' "$request_id" | LC_ALL=C grep -Eq '^request-[0-9a-f]{32}$' || exit 64
-  route=$(jq -c --arg target "$target" '.machines[$target].privilege_broker.automation_transport |
+  route=$(jq -ce --arg target "$target" '.machines[$target].privilege_broker.automation_transport |
     select(.mode == "windows-sftp")' "$config") || {
       printf 'roundhouse: target has no dedicated Windows SFTP route\n' >&2
       exit 64
     }
-  host=$(printf '%s\n' "$route" | jq -r '.host')
-  port=$(printf '%s\n' "$route" | jq -r '.port')
-  request_user=$(printf '%s\n' "$route" | jq -r '.request_user')
   {
     printf 'put "%s" "/ingress/slot/request"\n' "$slot_root/request"
     printf 'put "%s" "/ingress/slot/request.sig"\n' "$slot_root/request.sig"
@@ -360,9 +342,7 @@ windows_sftp_submit_slot() (
     # The commit marker is the only claim trigger and is always transferred last.
     printf 'put "%s" "/ingress/slot/commit"\n' "$slot_root/commit"
   } >"$slot_root/submit.batch"
-  invoke_windows_sftp_batch "$host" "$port" "$request_user" \
-    "$(jq -r '.private_key_path' "$identity")" "$(jq -r '.certificate_path' "$identity")" \
-    "$(jq -r '.known_hosts_path' "$identity")" "$slot_root/submit.batch"
+  invoke_windows_sftp_batch "$route" "$identity" "$slot_root/submit.batch"
 )
 
 windows_public_terminal_result() {
@@ -729,7 +709,7 @@ windows_sftp_readiness_snapshot() (
   config=$(config_path)
   identity=$(identity_path)
   check_mutation_config
-  validate_node_identity_file "$identity" "$config"
+  validate_node_identity_file "$identity" "$config" || exit 64
   route=$(jq -ce --arg target "$target" '
     .machines[$target] | select(.platform == "windows" and .transport == "codex-remote-control") |
     .privilege_broker.automation_transport | select(.mode == "windows-sftp")
@@ -760,11 +740,7 @@ windows_sftp_readiness_snapshot() (
       exit 70
     fi
     rm -f "$tmp/readiness"
-    if invoke_windows_sftp_batch "$(printf '%s\n' "$route" | jq -r '.host')" \
-        "$(printf '%s\n' "$route" | jq -r '.port')" \
-        "$(printf '%s\n' "$route" | jq -r '.request_user')" \
-        "$(jq -r '.private_key_path' "$identity")" "$(jq -r '.certificate_path' "$identity")" \
-        "$(jq -r '.known_hosts_path' "$identity")" "$tmp/poll.batch" >/dev/null 2>&1; then
+    if invoke_windows_sftp_batch "$route" "$identity" "$tmp/poll.batch" >/dev/null 2>&1; then
       sftp_result=0
     else
       sftp_result=$?
@@ -824,17 +800,30 @@ windows_sftp_poll_result() (
     validate_mixed_privileged_plan_file "$plan"
     mixed_plan_integrity_check "$plan"
   fi
-  validate_node_identity_file "$identity" "$config"
+  validate_node_identity_file "$identity" "$config" || exit 64
   request_id=$(jq -r --argjson index "$index" '.operations[$index].privilege.request.id' "$plan")
   plan_id=$(jq -r '.plan_id' "$plan")
   action_id=$(jq -r --argjson index "$index" '.operations[$index].id' "$plan")
   epoch=$(jq -r --argjson index "$index" '.operations[$index].privilege.enrollment.epoch' "$plan")
   expires_at=$(jq -r --argjson index "$index" \
     '.operations[$index].privilege.request.expires_at | fromdateiso8601' "$plan")
-  route=$(jq -c --arg target "$target" '.machines[$target].privilege_broker.automation_transport |
-    select(.mode == "windows-sftp")' "$config") || exit 64
-  tmp=$(mktemp -d "${TMPDIR:-/tmp}/roundhouse-windows-poll.XXXXXX")
+  tmp=$(mktemp -d "${TMPDIR:-/tmp}/roundhouse-windows-poll.XXXXXX") || exit 70
   trap 'rm -rf "$tmp"' EXIT HUP INT TERM
+  # A fresh client certificate can recover an old request. Its public result
+  # must still come from the sealed server and request account. Standalone
+  # lookup projects a dash for the SID, which schema 3 did not seal.
+  route=$(jq -ce --arg target "$target" --argjson index "$index" --slurpfile plan "$plan" '
+    $plan[0].operations[$index].privilege as $p |
+    .machines[$target].privilege_broker.automation_transport |
+    select($target == $plan[0].target and .mode == "windows-sftp" and
+      .pinned_host_key_fingerprint == $p.enrollment.pinned_host_key_fingerprint and
+      .request_user == $p.request.principal and
+      ($p.request.request_sid == "-" or .request_sid == $p.request.request_sid))
+  ' "$config") || {
+    printf 'stale|windows_result_route_mismatch|-|-|-\n' >"$tmp/outcome"
+    safe_output "$tmp/outcome" "$destination"
+    exit 70
+  }
   printf 'get "/results/%s.result" "%s"\n' "$request_id" "$tmp/result" >"$tmp/poll.batch"
   misses=0
   while [ "$misses" -lt 5 ]; do
@@ -846,10 +835,7 @@ windows_sftp_poll_result() (
       exit 70
     fi
     rm -f "$tmp/result"
-    invoke_windows_sftp_batch "$(printf '%s\n' "$route" | jq -r '.host')" \
-      "$(printf '%s\n' "$route" | jq -r '.port')" "$(printf '%s\n' "$route" | jq -r '.request_user')" \
-      "$(jq -r '.private_key_path' "$identity")" "$(jq -r '.certificate_path' "$identity")" \
-      "$(jq -r '.known_hosts_path' "$identity")" "$tmp/poll.batch" >/dev/null 2>&1 || true
+    invoke_windows_sftp_batch "$route" "$identity" "$tmp/poll.batch" >/dev/null 2>&1 || true
     if [ -f "$tmp/result" ] && [ ! -L "$tmp/result" ]; then
       terminal=$(windows_public_terminal_result "$tmp/result" "$request_id" "$plan_id" "$action_id" "$epoch") || {
         printf 'stale|windows_public_result_invalid|-|-|%s\n' "$(sha256_file "$tmp/result")" >"$tmp/outcome"

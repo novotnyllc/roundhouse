@@ -180,6 +180,7 @@ jobs:
       only: ${{ steps.pick.outputs.only }}
       scopes: ${{ steps.pick.outputs.scopes }}
       shards: ${{ steps.pick.outputs.shards }}
+      publication: ${{ steps.pick.outputs.publication }}
       helpers: ${{ steps.pick.outputs.helpers }}
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
@@ -234,6 +235,11 @@ jobs:
             'split("\n") | map(select(length > 0) | . + "/" + $k)')
           printf 'weight: %s -> shards: %s\n' "$total" "$shards"
           echo "shards=$shards" >> "$GITHUB_OUTPUT"
+          # jj 0.48 permits sideways bookmark moves. Exercise the publication
+          # cases on both versions whenever section 93 is selected.
+          if [ -z "$only" ] || [[ " $only " == *" 93 "* ]]; then
+            echo 'publication=[{"os":"ubuntu-24.04","shard":"93#2","jj":"0.48.0"}]' >> "$GITHUB_OUTPUT"
+          fi
 
           # Only enrollment expands into two fixture-platform entries. Keep
           # the selector's helper names unchanged for local callers.
@@ -257,6 +263,7 @@ jobs:
       matrix:
         os: [ubuntu-24.04, macos-latest]
         shard: ${{ fromJSON(needs.select.outputs.shards) }}
+        include: ${{ fromJSON(needs.select.outputs.publication || '[]') }}
     runs-on: ${{ matrix.os }}
     steps:
       # The suite deadline counts from the job's start, so a hung unit is
@@ -299,7 +306,7 @@ jobs:
         shell: bash
         run: |
           set -eu
-          jj_version=0.44.0
+          jj_version=${{ matrix.jj || '0.44.0' }}
           yq_version=4.44.3
           case "$RUNNER_OS-$(uname -m)" in
             Linux-x86_64) jj_asset=x86_64-unknown-linux-musl; yq_asset=linux_amd64 ;;
@@ -321,7 +328,7 @@ jobs:
           curl -fsSL --retry 3 -o /tmp/yq \
             "https://github.com/mikefarah/yq/releases/download/v$yq_version/yq_$yq_asset"
           sudo install -m 0755 /tmp/yq /usr/local/bin/yq
-          jj --version
+          jj --version | grep -F "jj $jj_version"
           yq --version
       - name: Shard ${{ matrix.shard }}
         shell: bash
@@ -342,6 +349,10 @@ jobs:
           ROUNDHOUSE_REQUIRE_PWSH: 'true'
         run: |
           chmod -R go-w plugins/roundhouse
+          if [ "$ROUNDHOUSE_TEST_SHARD" = '93#2' ]; then
+            unset ROUNDHOUSE_TEST_SHARD ROUNDHOUSE_TEST_SCOPES
+            export ROUNDHOUSE_TEST_ONLY=93 ROUNDHOUSE_TEST_PART=2/8 ROUNDHOUSE_TEST_JOBS=1
+          fi
           plugins/roundhouse/scripts/test-roundhouse
 
   windows:

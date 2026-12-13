@@ -10,12 +10,11 @@ Set `SKILL_DIR` to the absolute directory containing this loaded `SKILL.md` and
 is not the skill directory. Resolve exact hosts or groups from the user config
 and inventory the package section first.
 
-**Authorization model:** an explicit request to update ("update my packages",
-"patch the fleet", a scheduled unattended run) *is* the mutation
-authorization — plan, seal, verify, and apply in one pass without asking
-again. A request to inspect, report, or plan stops at the read-only plan, and
-apply permission is never inferred from it. The sealed pipeline below is
-safety mechanics, not an approval gate. Execute ordinary CLI operations
+An explicit update request authorizes the named package work on the
+specified hosts. Plan, seal, verify and apply within that scope. A scheduled
+run uses only its previously authorized scope. Inspection and planning stop
+at a read-only report. Privilege enrollment and manual hook approval each
+require separate explicit consent. Execute ordinary CLI operations
 directly. The calling workflow owns any model selection or agent dispatch
 policy.
 
@@ -28,12 +27,18 @@ policy.
   `sudo` succeeds only when it byte-matches an active exact
   `sealed-cask-payload-v1` enrollment on the optional CA lane; otherwise it
   holds (see "Protected package actions").
-- APT: on an update request, `apt-get update` then plan with
-  `apt-get --simulate upgrade`. Do not use `full-upgrade`, `dist-upgrade`, or
-  `autoremove` unless explicitly selected.
-- winget: plan with `winget upgrade --accept-source-agreements
-  --disable-interactivity`; an update request covers the planned packages
-  (`--all` when the request was fleet-wide).
+- APT — refresh metadata through the authorized privilege route, then plan
+  with `apt-get --simulate upgrade`. Use only the supported sealed actions
+  below. Autoremove requires its own explicit request.
+- WinGet — ordinary upgrades require fresh inventory proving
+  `install_scope: "user"` for each exact package. Require a non-elevated
+  Windows session and `--scope user` in the sealed command. Hold if the
+  executor cannot verify the token, scope, package ID or candidate version.
+  Scheduled installs and upgrades also require a non-elevated token and
+  user scope. A fresh install requires confirmed absence and `--no-upgrade`.
+  Never use `--all` or prompt for elevation. Machine upgrades require
+  the separately authorized `winget.upgrade-machine-package.v1` action
+  advertised by the Windows SFTP broker for that channel.
 - npm (global scope, any platform; list `npm` in the host's
   `package_managers`): the collector reports `npm:<name>` records from
   `npm ls --global --json --depth=0` and `npm outdated --global --json`, each
@@ -130,9 +135,8 @@ policy.
 - Node on a Windows host without fnm: the MSI rules stand. Its record
   carries the gating `pin` (`winget pin add --id OpenJS.NodeJS --version
   26.*`), `line` and `install_scope` (from the package's HKLM/HKCU uninstall
-  registration, never from PATH; ambiguous is null, treated as machine
-  scope). A machine-scope upgrade holds (`hold: Node.js … needs elevation`)
-  unless readiness advertises the protected
+  registration, never from PATH). Hold ambiguous scope. A machine-scope
+  upgrade holds unless readiness advertises the protected
   `winget.upgrade-machine-package.v1` action for that channel. Never trigger
   a UAC prompt.
 
@@ -157,18 +161,17 @@ post-inventory remains available. SSH uses bounded connection/keepalive
 timeouts and verifies the configured native hostname/user. Never infer apply
 permission from a request to inspect or plan.
 
-Run each native manager directly on local/SSH hosts. For Windows, the
-default lane is WSL interop whenever the machine declares `wsl_interop_via`:
-SSH to the sibling, `cd /mnt/c`, and run winget and the other native
-managers through full-path `cmd.exe /c` — native processes from any
-harness. Only when WSL is absent or unreachable, or the work needs the
-Desktop app surface, does Codex fall back to
-`"$SKILL_DIR/../../references/codex-remote-control.md"` (model and effort
-come from the task tool's own controls); Claude
-reports that fallback lane as unsupported. Never run the managers
-WSL-side in place of native Windows. Preserve native approval
-prompts, stop per host on failure, and recapture package inventory afterward.
-Cleanup and autoremove are separate explicit actions.
+Refuse remote mixed plans containing ordinary operations. Never execute an
+ordinary step on the controller for a remote target. Seal separate plans for
+the target's ordinary executor and the protected broker, refreshing inventory
+and preconditions between them. Stop on failure and verify post-state before
+continuing.
+
+For Windows, prefer `apply-interop-plan` via the configured WSL sibling.
+Use `"$SKILL_DIR/../../references/codex-remote-control.md"` for supported
+interactive work. Never substitute WSL package state for native inventory
+or use an interactive session to bypass a protected hold. Cleanup and
+autoremove require separate explicit requests.
 
 ## Unattended schedule
 
@@ -188,36 +191,19 @@ Marketplace convergence compares resolved source bytes with the installed
 plugin identity; a same-version SHA change reinstalls, while a matching SHA is
 already current.
 
-After every plugin `install`, `update`, or `enable` operation performed by the
-DSC apply path, immediately run
-the hook approval helper and verify its result before journaling the item as
-applied when Codex owns that qualified plugin and the desired state is enabled.
-The apply path checks Codex's
-installed-plugin list first; a Claude-only plugin has no Codex hook state and
-skips the helper rather than becoming a false hold. A disabled desired state
-does not approve an independently enabled Codex copy. A desired `enabled`
-state that is already enabled is a no-op: the manager enable verb and approval
-helper are not invoked, so a locally modified hook cannot be laundered by
-steady-state convergence. This is the automatic local hook trust step for
-fresh and changed hook hashes; it is not a copied settings table.
-If Codex does not report the installed qualified plugin at the desired source
-SHA, or reports an untrusted or locally modified hook during automatic
-approval, the helper refuses and the DSC item is held; refresh/repair the
-Codex copy or explicitly approve that hook before retrying.
-On POSIX schedulers, invoke `roundhouse approve-codex-plugin-hooks
-PLUGIN@MARKETPLACE` through the user's login shell or provide a PATH containing
-the harnesses and Node.js. The runtime also checks the standard
-Homebrew Node locations on macOS. On native Windows, invoke
-`scripts/codex-plugin-hooks.ps1 approve PLUGIN@MARKETPLACE`; it resolves Node
-in this order: `node.exe` from the task PATH, the Codex-bundled runtime beside
-the `codex.exe` actually in use (including its versioned siblings, newest
-mtime first), then a last-resort Claude-bundled probe derived from
-`claude.exe`. The helper runs only where Codex exists, so the Codex-bundled
-probe makes Node effectively guaranteed and Windows never depends on Claude.
-If all three probes fail it exits 69 with guidance naming the probes and the
-WSL interop recovery, rather than silently claiming approval. The native DSC
-executor invokes this same helper, so its scheduled task does not require Node
-to be on the task PATH.
+Scheduled hook approval belongs to the managed automatic path in
+`roundhouse fleet-run` on POSIX and `plugins-windows.ps1` on Windows.
+Let that path verify the enabled Codex copy's source and installed bytes
+against the verified Claude tree and recheck the active identity and hook
+hashes when writing trust. Automatic approval only carries existing trust.
+Skip absent or disabled Codex copies. Hold never-trusted hooks, changed
+third-party hooks and any verification failure. Report the hold and repair
+the source or retry managed convergence as appropriate.
+
+Never invoke a bare approval helper from a schedule or as a fallback.
+Manual approval requires explicit consent for the current hooks of the
+exact plugin on the named host. Follow `roundhouse:fleet-agents` for that
+target-local procedure.
 
 The entry drives **two cadences from one owned slot**:
 
@@ -453,7 +439,14 @@ matches.
   operator approves them, as Codex leaves them. Node is resolved PATH first,
   then Codex's bundled runtime
   (`%USERPROFILE%\.cache\codex-runtimes\codex-primary-runtime\dependencies\node\bin\node.exe`),
-  then Claude's. A refused registration is reported and `install` exits 75
+  then Claude's bundled Node as a last fallback. If none is available, the
+  Windows hook helper exits 69 and reports all three probes (`PATH node`,
+  `CODEX-BUNDLED node`, `Claude-bundled node`). Install Node on the Windows
+  PATH or repair Codex to restore its bundled `node.exe`. For
+  WSL interop recovery through a configured `wsl_interop_via` sibling, follow the
+  [fleet-agents routine](../fleet-agents/SKILL.md) and run the native Windows
+  tools from `/mnt/c`.
+  A refused registration is reported and `install` exits 75
   with the timers installed; `uninstall` removes the task.
 
 ```bash
@@ -461,12 +454,8 @@ roundhouse fleet-run --fast    # the fast slot
 roundhouse fleet-run --full    # the heavy slot
 ```
 
-The scheduler entry must preserve that Node requirement: a POSIX entry uses
-`$SHELL -lc 'roundhouse fleet-run --fast|--full'` (or an equivalent explicit
-tool PATH), while a Windows task invokes `codex-plugin-hooks.ps1`, which uses
-PATH Node first, then the Codex-bundled runtime (effectively guaranteed because
-the helper runs only where Codex exists), then Claude's bundled `node.exe` as a
-last fallback, otherwise exiting 69 with the documented recovery guidance.
+On POSIX use the user's login shell (`$SHELL -lc`) or an explicit PATH with
+Node and the harnesses. On Windows use the managed task described above.
 
 The run is non-interactive by construction: every jj, git and ssh invocation
 it makes is closed to editors, pagers and credential prompts, so a scheduled
@@ -492,28 +481,58 @@ whose `meta.json` is missing so its age cannot be read — and it names the
 recovery rather than forcing. `roundhouse fleet-unlock` releases a lock by hand, and refuses while a
 verified-live run holds it unless given `--force`; `roundhouse fleet-lock` marks
 its lock `manual`, which is never judged dead (the age rule governs it), and also
-exits 75 when the lock is already held. Unattended runs route privileged package work through the
-host's enrolled privilege lane (the fast pass installs a missing apt package,
-the full pass refreshes apt metadata and upgrades each unpinned package to
-its candidate); on a host that has not had its one-time approval the run
-keeps the hold and raises a `privilege-lane` alert naming
-`roundhouse privilege-enroll HOST` — a scheduled run never prompts. Failures
-land in the store's own alert and journal records and surface in
-`roundhouse fleet-pending` and `roundhouse fleet-doctor`.
+exits 75 when the lock is already held.
+
+Check the host's route before scheduled apt work. An explicit
+`privilege_lane: "disabled"` or a `legacy` route selected by
+`privilege_broker.automation_transport` opts out of scheduled apt actions
+on both cadences. The scheduler reads the inventory on the scheduled host.
+An invalid or inaccessible inventory, a missing machine entry, or a missing
+file named by `ROUNDHOUSE_CONFIG` holds local apt work. A host can use its
+enrolled lane without inventory only if `ROUNDHOUSE_CONFIG` is unset or
+empty and the default inventory is absent. Record any opt-out on that host.
+Neither opt-out revokes an existing grant. Never switch routes or prompt
+for enrollment during a scheduled run.
+
+On the local lane, require `ready` before the fast pass installs a missing
+apt package or the full pass refreshes metadata and upgrades unpinned
+packages. For `needs_one_time_approval`, report the hold and the command
+`roundhouse privilege-enroll HOST`. A scheduled run never prompts. Check
+`roundhouse fleet-pending` and `roundhouse fleet-doctor` for failures.
 
 ## Protected package actions
 
-Privileged package work goes through the host's **privilege lane** — a
-root-owned helper behind an owner-only queue, enrolled by one OS
-approval (`roundhouse privilege-enroll HOST`) and never by a ceremony. The
-catalog is closed and semantic; a request carries a package token and a
+On Linux and WSL, the local **privilege lane** uses a root-owned helper and
+an owner-only queue. Before `roundhouse privilege-enroll HOST`, obtain
+explicit consent for persistent passwordless dispatch by the verified user
+on that host. See `roundhouse:fleet-hosts` for enrollment and revocation.
+
+**Upgrading to request binding v2.** Hold new privileged work and reconcile
+outstanding requests on the original host before upgrading. Keep the sealed
+plan and any `lane-pending.json`. The new helper rejects queued v1 mutations
+and requests bound to a different enrollment (`enrollment_mismatch`). The
+new controller cannot look up plans without `lane_binding`. If the original
+receipt cannot be verified, keep the hold and reconcile the request ID with
+the target journal and fresh inventory. Never clear a pending marker by
+hand or replay a request with an unknown outcome.
+
+For `helper_upgrade_required` or `incompatible_request_helper`, update the
+target plugin and launcher first. If the protected helper lacks
+`lane-binding|2` or enrollment was interrupted, the lane reports `drifted`.
+Verify the hostname and user again and obtain fresh, separate consent for
+persistent dispatch on that host and account before re-running
+`roundhouse privilege-enroll HOST` in a terminal. Require
+`roundhouse privilege-lane-status HOST OUT.json` to report `ready`, then
+refresh inventory and seal a new plan only for work known to be unsubmitted.
+
+The catalog is closed. A request carries a package token and a
 version, never argv, an executable, an installer selector, an environment, a
 shell, or an elevation control:
 
 | Platform | Actions |
 | --- | --- |
 | linux, wsl | `apt.update-metadata.v1`, `apt.upgrade-package.v1` (package, candidate version), `apt.install-package-version.v1`, `apt.autoremove.v1`, `lane.probe.v1` |
-| macos, windows | none in this version: readiness reports the lane as `not yet supported`, and machine-scope winget or signed macOS package work holds unless the host has the optional CA lane configured (`privilege_broker.automation_transport`), whose own `winget.*` / `macos.*` actions and vocabulary then apply |
+| macos, windows | The local lane is `unsupported`. Hold protected work unless the configured certificate broker advertises the required `macos.*` or `winget.*` action. |
 
 User-scope winget packages, fnm/Node and profile configuration are not lane
 work: they run in the ordinary lane as the user. Never use root Homebrew,
@@ -527,10 +546,19 @@ To drive it from a plan: `"$CLI" privilege-status HOST SNAPSHOT` (a
 (`{"domain":"updates","target":HOST,"lane":"local","operations":[{"type":
 "semantic-action","kind":"privileged_action","id":ACTION,"package":…,
 "version":…,"source":…}]}`) with `seal-plan`, run `verify-privilege-plan`
-immediately before `submit-privilege-plan`, and use
-`lookup-privilege-result PLAN INDEX OUTPUT` for recovery without
-resubmission: every operation carries a sealed request id that the host
-accepts exactly once. `prepare-privilege-enrollment HOST OUT` reports
+immediately before `submit-privilege-plan`.
+
+If submission is interrupted or the reply is lost, stop dependent work.
+Keep the original sealed plan and use
+`lookup-privilege-result PLAN INDEX OUTPUT` with the zero-based operation
+index to query the original request ID. For
+`claimed_result_pending_use_result_lookup`, repeat only the lookup.
+Never resubmit or seal a replacement to retry an unknown outcome.
+Preserve partial or stale evidence. If no authoritative result is available,
+report the outcome as unknown and reconcile the target journal and fresh
+inventory before continuing.
+
+`prepare-privilege-enrollment HOST OUT` reports
 `ready`, `needs_one_time_approval` with the exact command, `disabled`,
 `drifted`, or `unreachable`; `prepare-privilege-identity`,
 `preview-privilege-upgrade`, and `preview-privilege-revocation` belong to

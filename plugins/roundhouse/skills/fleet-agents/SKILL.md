@@ -30,11 +30,15 @@ Use manager-native ownership:
 
 ## Desired-state sync
 
+Sync is opt-in per host. Get explicit consent for store enrollment and for
+unattended runs before configuring either.
+
 Fleet-wide desired state — plugins with enabled state, MCP servers, skills,
 agents, hooks, packages, projects, and harness config keys — lives in the
 **fleet store**, a jj repository whose design is
 `docs/specs/2026-08-06-dsc-storage-design-v2.md`. The store is the source of
-truth; every command below reads or writes it and nothing else.
+truth for desired state. A convergence run can change the local machine
+and publish to the store.
 
 Desired state lives here; root-touching authority lives with the privilege
 broker per `docs/specs/2026-08-06-unattended-privileged-updates.md`. That
@@ -523,9 +527,9 @@ Two membership classes, and **the class is the security boundary, not the TTL**:
 every lineage question is a `yq` select and never a graph walk.
 
 `sponsor:` and `enrolled_by:` are **cleanup metadata and nothing else**. No
-verification path reads them, and **a sponsor's departure cannot invalidate its
-leaves** — auto-invalidating them would turn one machine's removal into a
-fleet-wide outage.
+verification path reads them. Each leaf's own roster entry determines its
+validity. `fleet-remove` uses the sponsor field to retire sponsored leaves
+explicitly in the same roster edit. Confirm the cascade before running it.
 
 ### Enrolling a host
 
@@ -566,37 +570,34 @@ The ordering is not stylistic: `[signing]` must follow key existence, and the
 genesis commit id cannot be reported before the roster commit that *is* the
 genesis. So `fleet-init` cannot be the step that names `store_id`.
 
-**Hosts 2..N — one instruction, on a machine you already have:**
+**Hosts 2..N** — get explicit consent to enroll the named host in this
+store. For enrollment and re-enrollment, check `hostname` and `id -un`
+against the SSH entry's `expected_hostname` and `expected_user` before
+any remote write, including key generation. Stop on missing or mismatched values.
+Check the target CLI, prerequisites and private store access first. Follow
+`roundhouse:fleet-hosts` for operated Windows instances.
+
+On an enrolled durable sponsor, use the config machine name as the roster
+identity. Its `ssh_alias` selects the transport.
 
 ```text
 roundhouse fleet-add wren
 ```
 
-That is the whole bootstrap. `wren` is the **roster identity** — the config
-machine name every host-keyed path and every signature is checked against — and
-the **transport** is resolved separately from that machine's configured
-`ssh_alias`, so a machine reachable as `claires-mac-mini` is still `mac-mini` in
-the roster and needs no hand-added SSH `Host` block. The agent reaches it over
-the **existing SSH lane the fleet already uses to run commands there**, resolves
-roundhouse on the far side (a launcher on PATH if there is one, otherwise the
-plugin cache under `~/.claude` or `~/.codex` — no shim to install), installs
-prerequisites, runs `fleet-init`, has wren mint a key, reads the key and a
-`roundhouse-enroll` possession proof back over the same channel, hands wren the
-remote URL and `store_id` over that channel, commits the roster line, and pushes.
-**Nothing is run on any other host, and no human touches any other host.**
+The newcomer generates its own key. The sponsor verifies the public key and
+`roundhouse-enroll` possession proof over the same channel, supplies the
+remote URL and `store_id`, then commits and pushes the roster change.
 
-Before it records anything, `fleet-add` settles §10.6 for the store remote: if
-the remote answers unauthenticated reads it **refuses and records nothing** — no
-roster edit, no alert, no identity written on the newcomer. Once the roster line
-is published it has the newcomer run its own visibility probe over the same
-channel. Posture is host-local and keyed on the URL that host resolves, so the
-probe runs *there* rather than being copied from the sponsor.
+Before bootstrap, the sponsor checks that the store remote refuses
+unauthenticated reads (§10.6). After bootstrap and before the roster edit,
+the newcomer probes its own remote over the same channel. If its result is
+inconclusive, resolve the warning with `fleet-verify-remote` on the newcomer
+before its first run.
 
 **`fleet-add` bootstraps the durable store for the newcomer.** On a genuinely
-fresh host it validates the identity, resolves the far-side CLI, runs the
-remote `fleet-init`/`fleet-enroll` bootstrap, and clones with
-`jj git clone --colocate <remote> ~/.config/roundhouse/store`; after the
-sponsor's roster commit is published, the host fetches that exact enrollment
+fresh host it resolves the far-side CLI, clones the store with
+`jj git clone --colocate` and runs `fleet-init` and `fleet-enroll`.
+After the sponsor publishes the roster, the host fetches that enrollment
 ancestry, advances `main`, creates its working-copy child, and runs
 `fleet-seed`. The sponsor also seeds `hosts/<name>.yaml` from `config.json`, so
 there is no manual clone or hand-authored host-facts step.
@@ -612,22 +613,34 @@ force an abandoned reviewed ref. For a host that already carries a same-genesis
 store, a re-add reuses it only after exact identity checks and still requires
 the fetched enrollment ancestry before seeding.
 
-Enrollment is **two-sided and needs no bearer credential**: an enrolled host
-supplies authorization (its roster key makes the commit ratchet-valid) and the
-channel supplies identity binding (the key was generated on, and read back from,
-a machine that host could reach at the name the instruction gave). Neither side
-alone enrols. The channel introduces no new trust assumption — the fleet already
-grants SSH-to-a-named-host full code execution.
+**Unconfirmed enrollment or incomplete rollback.** If the sponsor reports
+`enrollment pending` (exit 75), pause runs and publication on that instance.
+A lost reply can leave a grant on the remote. Keep the sponsor's
+`store.local/enrollment-pending` marker and any reported rollback files.
+Use the marker's `host` and `starting_operation` to compare the working copy,
+local `main` and `main@origin` with the verified remote history. A cached
+bookmark alone cannot establish whether the grant landed.
 
-`roundhouse fleet-join REMOTE` is the fallback when the instruction lands on the
-newcomer instead. It clones the private store with the owner's `gh` credential,
-checks genesis == `store_id`, mints a key and writes `joins/<host>.yaml`. **That
-commit signs as `unknown`, and that is correct** — the newcomer is not trusted
-yet. An enrolled host then SSHes to the address, confirms the same pubkey is on
-that machine, and commits the roster line. `joins/` is **inert by construction**:
-never applied, only read as a hint. **The hub is the outer boundary and never the
-authorization** — if hub-push alone could enrol, one stolen token would escalate
-from noisy nuisance to total compromise.
+- If the approved host and key were published, reconcile the sponsor with
+  that enrollment. For a durable host, finish the fetch and seed recovery
+  above without issuing a second grant.
+- If the grant never landed, restore only this attempt's changes to the
+  working copy and local history. Check the roster, host and join files
+  against the starting operation and preserve unrelated edits. A later
+  push must have no stranded grant to publish.
+- If the outcome or key is uncertain, leave the hold in place. Only after
+  reconciliation may the operator remove the reported sponsor marker and
+  resume runs. Retry enrollment only for a confirmed unpublished grant.
+
+`roundhouse fleet-join REMOTE` is a fallback for a newcomer with a cloned,
+initialized store. It checks genesis against `store_id` and writes a local
+`joins/<host>.yaml` request. The full pass can enroll a new member
+without prompting. Require fresh consent before making a request available
+to the sponsor. Clear stale join requests before a full pass. Treat every
+field as untrusted. The host and principal must match the intended member,
+and the address must match the configured SSH alias. Connect only through
+that alias, verify hostname and user, and require proof of possession of the
+requested key. Never use a join to re-enroll an active or retired member.
 
 `roundhouse fleet-add --ephemeral --job JOB --ttl HOURS NAME` enrols a leaf. A
 sandbox is not *discovered* over a channel, it is *instantiated* by its sponsor,
@@ -676,10 +689,11 @@ roundhouse fleet-reconstitute HOST      # new hardware, new key, one commit
 
 **Revocation lives in the chain, and position in history decides validity.**
 `fleet-remove wren` moves wren's block to `retired:` with `revoked_at_commit`,
-retires the leaves wren sponsored in the same commit, deletes `hosts/wren.yaml`
-and appends the `lineage/` record. It propagates through the ordinary store path
-within one fast interval, on every host, **with no per-host step and no
-checklist**. Then:
+retires the leaves wren sponsored in the same change, removes wren's host
+layer and appends a `lineage/` record. Confirm the cascade before removal.
+Follow `roundhouse:fleet-hosts` to clear stale joins and revoke credentials.
+`fleet-remove` edits the working copy. Verify publication and peer fetch before
+reporting propagation.
 
 - wren's **future** commits verify against a roster-at-parent that no longer
   lists it → `unknown` → held.
@@ -808,13 +822,14 @@ Everything else is blast-radius engineering on top of those two.
   brushing against it. This design buys integrity and attribution, not
   availability.
 
-### Self-update containment
+### Check a proposed pin
 
-`roundhouse fleet-adopt-pin PLUGIN PIN.json` gates roundhouse updating
-*itself* separately from ordinary convergence, because the code that decides
-whether an update is safe is the code being updated. Every other plugin rides
-the ordinary review, canary and apply gates; a second gate in front of them
-would be a second policy to keep in step with the first.
+`roundhouse fleet-adopt-pin PLUGIN PIN.json` is advisory. For `roundhouse`
+it compares the proposed version with the running version or the proposed
+SHA with the updating host's applied digest. Other plugins pass this check
+without that comparison. Inspect `adopted` and `reason`. The command neither
+installs a pin nor enforces a self-update gate in `fleet-run`. A positive
+result grants no approval and does not replace review, canary or apply checks.
 
 ### Health
 

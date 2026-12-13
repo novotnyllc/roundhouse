@@ -5,6 +5,78 @@
 # standalone test file. See that driver for why.
 # shellcheck shell=bash
 
+# Exercise both scheduled paths with a fixture Windows token and WinGet.
+(
+  # shellcheck source=/dev/null
+  ROUNDHOUSE_LIB_ONLY=1 . "$cli"
+  mkdir -p "$tmp/win-schedule"
+  cat >"$tmp/win-schedule/pwsh.exe" <<'SH'
+#!/usr/bin/env bash
+case "$*" in *WindowsIdentity*IsInRole*Administrator*) ;; *) exit 64 ;; esac
+[ -z "${WIN_TOKEN_LOG:-}" ] || printf 'check\n' >>"$WIN_TOKEN_LOG"
+case ${WIN_TOKEN:-user} in
+  user) printf 'unelevated\r\n' ;;
+  elevated) exit 1 ;;
+esac
+SH
+  chmod 700 "$tmp/win-schedule/pwsh.exe"
+  export PATH="$tmp/win-schedule:$PATH" WINGET_CHANGE_LOG="$tmp/win-schedule/log"
+  fleet_plugins_refresh() { :; }
+  fleet_trust_prune_expired() { :; }
+  fleet_records_age() { :; }
+  fleet_enroll_process_joins() { :; }
+  fleet_seed_command() { :; }
+  fleet_run_proposals() { :; }
+  fleet_run_full_node_runtime() { :; }
+  fleet_doctor_command() { :; }
+  win_full() {
+    fleet_run_full_pass "$tmp/win-schedule" test-windows \
+      '{"packages":{"alpha":"enabled","example":"enabled","zulu":"enabled"},"package_managers":["winget"]}' \
+      '{"packages":{"alpha":{"winget":"Current.One"},"example":{"winget":"Example.Package"},"zulu":{"winget":"Current.Two"}}}' \
+      "$tmp" "" >"$tmp/win-schedule/output"
+  }
+  for failure in WINGET_SCOPE=machine WINGET_SCOPE=both WINGET_SCOPE=unknown WINGET_SCOPE=failed \
+    WIN_TOKEN=elevated WIN_TOKEN=unknown; do
+    (
+      export "$failure"
+      if fleet_install_package winget Example.Package false; then fail "WinGet installed despite $failure"; fi
+      win_full
+      assert_contains "$(cat "$tmp/win-schedule/output")" "hold  packages.example"
+    )
+  done
+  export WINGET_QUERY_LOG="$tmp/win-schedule/queries" WIN_TOKEN_LOG="$tmp/win-schedule/tokens"
+  for mode in failed invalid native-source-warning native-count-mismatch native-case-duplicate none; do
+    : >"$WINGET_QUERY_LOG"
+    WINGET_MODE=$mode win_full
+    if [ "$mode" = none ]; then
+      ! grep -q 'hold  packages' "$tmp/win-schedule/output" || fail "empty WinGet inventory held current packages"
+    else
+      assert_contains "$(cat "$tmp/win-schedule/output")" "hold  packages (winget)"
+    fi
+    [ "$(wc -l <"$WINGET_QUERY_LOG")" -eq 1 ] && [ ! -s "$WIN_TOKEN_LOG" ] ||
+      fail "scheduled WinGet probed individual packages after $mode inventory"
+  done
+  for mode in native-source-mismatch native-installed-mismatch; do
+    WINGET_MODE=$mode win_full
+    assert_contains "$(cat "$tmp/win-schedule/output")" "hold  packages.example"
+  done
+  [ ! -s "$WINGET_CHANGE_LOG" ] || fail "scheduled WinGet mutated without scope or token proof"
+  WINGET_SCOPE=absent fleet_install_package winget Example.Package false 2.0.0 ||
+    fail "fresh scoped WinGet install was held"
+  : >"$WINGET_QUERY_LOG"
+  : >"$WIN_TOKEN_LOG"
+  WINGET_MODE=native win_full
+  [ "$(wc -l <"$WIN_TOKEN_LOG")" -eq 1 ] &&
+    [ "$(wc -l <"$WINGET_QUERY_LOG")" -eq 4 ] &&
+    [ "$(grep -c '^list --upgrade-available ' "$WINGET_QUERY_LOG")" -eq 1 ] &&
+    [ "$(grep -c '^list --id Example.Package --exact ' "$WINGET_QUERY_LOG")" -eq 3 ] ||
+    fail "scheduled WinGet did not restrict preflight to the one upgrade candidate"
+  [ "$(wc -l <"$WINGET_CHANGE_LOG")" -eq 2 ] &&
+    grep -q '^install --id Example.Package --exact .*--no-upgrade --version 2.0.0 --scope user ' "$WINGET_CHANGE_LOG" &&
+    grep -Fqx 'upgrade --id Example.Package --exact --accept-source-agreements --disable-interactivity --scope user --silent --accept-package-agreements' "$WINGET_CHANGE_LOG" ||
+    fail "scheduled WinGet lost its exact scope, pin or fresh-install guard"
+)
+
 if [ -n "$pwsh_command" ]; then
   "$cli" worker-config test-windows inventory "$tmp/windows-worker-config.json"
   jq '.agent_artifacts += [{id:"missing-host-path",paths:{"test-host":"~/.missing"},kind:"config",format:"json",settings:{fallbackModel:null,model:"fixture-model"},agents:["claude"],groups:["development"]}]' \
@@ -54,7 +126,7 @@ if [ -n "$pwsh_command" ]; then
     fail "native winget continuous separator and upgrade summary did not produce a candidate"
 
   cat >"$tmp/windows-package-draft.json" <<'JSON'
-{"domain":"updates","target":"test-windows","operations":[{"type":"package-upgrade","kind":"package","id":"winget:Example.Package","candidate_version":"2.0.0","argv":["winget","upgrade","--id","Example.Package","--exact","--version","2.0.0","--accept-package-agreements","--accept-source-agreements","--disable-interactivity"]}]}
+{"domain":"updates","target":"test-windows","operations":[{"type":"package-upgrade","kind":"package","id":"winget:Example.Package","candidate_version":"2.0.0","argv":["winget","upgrade","--id","Example.Package","--exact","--version","2.0.0","--scope","user","--accept-package-agreements","--accept-source-agreements","--disable-interactivity"]}]}
 JSON
   "$cli" seal-plan "$tmp/windows-package-draft.json" "$tmp/windows-packages.jsonl" \
     "$tmp/windows-package-plan.json" || fail "Windows package candidate could not seal with a configured control project"
@@ -62,6 +134,29 @@ JSON
     .target == "test-windows" and .required_executor.version == $version and
     .operations[0].candidate_version == "2.0.0"
   ' "$tmp/windows-package-plan.json" >/dev/null || fail "Windows package plan lost its candidate or executor binding"
+  jq -e 'select(.id == "winget:Example.Package") | .data.install_scope == "user"' \
+    "$tmp/windows-packages.jsonl" >/dev/null || fail "WinGet did not verify user scope"
+  jq 'del(.operations[0].argv[7:9])' "$tmp/windows-package-draft.json" >"$tmp/windows-unscoped.json"
+  if "$cli" seal-plan "$tmp/windows-unscoped.json" "$tmp/windows-packages.jsonl" \
+    "$tmp/windows-held-plan.json" >"$tmp/windows-held.log" 2>&1; then
+    fail "WinGet sealed an unscoped upgrade"
+  fi
+  assert_contains "$(cat "$tmp/windows-held.log")" 'ordinary WinGet upgrades require verified user scope'
+  for winget_scope in machine both unknown failed mismatch; do
+    WINGET_SCOPE="$winget_scope" HOME="$tmp/home" "$pwsh_command" -NoLogo -NoProfile \
+      -File "$script_dir/collect-windows.ps1" -ConfigPath "$tmp/windows-worker-config.json" \
+      -HostId test-windows -ControllerConfigDigest "$config_hash" -Sections packages >"$tmp/windows-held.jsonl"
+    expected_scope=null
+    [ "$winget_scope" != machine ] || expected_scope=machine
+    [ "$(jq -r 'select(.id == "winget:Example.Package") | .data.install_scope' "$tmp/windows-held.jsonl")" = "$expected_scope" ] ||
+      fail "WinGet misclassified $winget_scope scope"
+    if "$cli" seal-plan "$tmp/windows-package-draft.json" "$tmp/windows-held.jsonl" \
+      "$tmp/windows-held-plan.json" >"$tmp/windows-held.log" 2>&1; then
+      fail "WinGet sealed a $winget_scope upgrade"
+    fi
+    assert_contains "$(cat "$tmp/windows-held.log")" 'ordinary WinGet upgrades require verified user scope'
+    [ ! -e "$tmp/windows-held-plan.json" ] || fail "WinGet hold left a plan"
+  done
   for required_windows_field in expected_hostname expected_user codex_control_project; do
     jq --arg field "$required_windows_field" 'del(.machines["test-windows"][$field])' \
       "$ROUNDHOUSE_CONFIG" >"$tmp/windows-missing-control-config.json"

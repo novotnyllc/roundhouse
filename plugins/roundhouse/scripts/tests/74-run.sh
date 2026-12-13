@@ -27,6 +27,23 @@ if [ -n "$fleet_fixture_yq" ]; then
     export ROUNDHOUSE_FLEET_STORE HOME
     mkdir -p "$HOME"
 
+    # A refused group scalar wipes out the fleet state before the host map
+    # replaces it. The host then defaults to enabled. Also keep the duplicate
+    # refused write held and the fully overridden item out of the hold set.
+    (
+      layers="$run_root/class-holds"
+      mkdir -p "$layers/before" "$layers/work" "$layers/reviewed/hosts" "$layers/reviewed/groups/new"
+      printf 'plugins: {x: {state: disabled}}\n' >"$layers/reviewed/fleet.yaml"
+      printf 'groups: [new]\nplugins: {x: {marketplace: approved}}\npackages: {masked: local}\n' \
+        >"$layers/reviewed/hosts/vireo.yaml"
+      printf 'packages: {joined: forbidden}\n' >"$layers/reviewed/groups/new.yaml"
+      printf 'plugins: {x: enabled}\npackages: {joined: forbidden, masked: forbidden}\n' \
+        >"$layers/reviewed/groups/new/extra.yaml"
+      held=$(fleet_run_changed_items "$layers/before" "$layers/reviewed" "$layers/reviewed" \
+        groups/new/extra.yaml "$layers/work" vireo)
+      [ "$held" = $'packages.joined\nplugins.x' ] || fail "wrong group class holds: $held"
+    )
+
     # --- the pass flush keeps current state and journals changes plus heartbeats ---
     (
       run_batch_store="$run_root/journal-batch/store"
@@ -459,15 +476,26 @@ SH
         "$run_root/layers" "$run_root/package-open-tmp" >/dev/null
       grep -Fqx 'upgrade example' "$run_package_upgrade_marker" ||
         fail "full cadence skipped a linuxbrew package instead of upgrading it"
-      # apt needs root: without the privilege lane's one-time approval the
-      # pass says so (naming the command) rather than skipping silently, and
-      # runs nothing. This host has no enrolled lane.
-      : >"$run_package_upgrade_marker"
-      run_apt_out=$(ROUNDHOUSE_LANE_FIXTURE_ROOT="$run_root/no-lane" ROUNDHOUSE_LANE_FIXTURE_PLATFORM=linux \
+      # A store that resolves apt cannot override a missing inventory entry.
+      export ROUNDHOUSE_LANE_FIXTURE_ROOT="$run_root/no-lane" ROUNDHOUSE_LANE_FIXTURE_PLATFORM=linux
+      run_apt_pass() {
         fleet_run_full_pass "$run_store" vireo \
-        '{"packages":{"example":"enabled"},"package_managers":["apt"]}' \
-        '{"packages":{"example":{"apt":"example"}}}' \
-        "$run_root/layers" "$run_root/package-open-tmp")
+          '{"packages":{"example":"enabled"},"package_managers":["apt"]}' \
+          '{"packages":{"example":{"apt":"example"}}}' \
+          "$run_root/layers" "$run_root/package-open-tmp"
+      }
+      : >"$run_package_upgrade_marker"
+      run_apt_out=$(run_apt_pass)
+      grep -Fq 'hold  packages.example — local privilege lane unavailable: unsupported' <<<"$run_apt_out" ||
+        fail "full cadence offered enrollment for a host absent from inventory"
+
+      # A configured Linux host with no enrolled lane gets the approval command.
+      jq '.machines.vireo = .machines["test-apt"]' "$tmp/config.json" >"$run_root/apt-config.json"
+      chmod 600 "$run_root/apt-config.json"
+      export ROUNDHOUSE_CONFIG="$run_root/apt-config.json"
+      [ "$(lane_local_state vireo)" = needs_one_time_approval ] ||
+        fail "apt fixture did not reach the unenrolled Linux lane"
+      run_apt_out=$(run_apt_pass)
       printf '%s\n' "$run_apt_out" |
         grep -Fq 'hold  packages.example — apt needs the local privilege lane; run: roundhouse privilege-enroll vireo' ||
         fail "full cadence silently skipped an apt package instead of reporting the hold"
@@ -1451,6 +1479,16 @@ YAML
     [ "$(fleet_run_canary_hosts "$run_root/layers" canary "$run_root/canary-hosts")" = vireo ] ||
       fail "canary membership did not come from the host files' own groups list"
 
+    mkdir -p "$run_root/layers/hosts/vireo"
+    for run_bad_groups in 'groups: [broken' 'groups: canary'; do
+      printf '%s\n' "$run_bad_groups" >"$run_root/layers/hosts/vireo/groups.yaml"
+      if fleet_run_canary_hosts "$run_root/layers" canary "$run_root/canary-hosts" \
+        >/dev/null 2>&1; then
+        fail "malformed facts silently removed the sole canary"
+      fi
+    done
+    rm "$run_root/layers/hosts/vireo/groups.yaml"
+
     # --- provenance is FILE, never file:line ---
     mkdir -p "$run_root/layers/groups"
     cat >"$run_root/layers/fleet.yaml" <<'YAML'
@@ -1568,6 +1606,15 @@ YAML
     [ -z "$(find "$run_root/proposal-store/proposals" \
       -name 'promote-plugins-*' -o -name 'promote-skills-*' | head -1)" ] ||
       fail "a unanimous agent item was proposed for promotion"
+    # A missing item or unreadable host cannot turn two votes into unanimity.
+    printf '%s\n' finch >>"$run_root/proposal-tmp/hosts"
+    for run_prop_facts in 'platform: linux' 'packages: ['; do
+      printf '%s\n' "$run_prop_facts" >"$run_prop_root/hosts/finch.yaml"
+      fleet_run_proposals "$run_root/partial-store" vireo "$run_prop_root" \
+        "$run_root/proposal-tmp"
+      [ ! -e "$run_root/partial-store/proposals/promote-packages-jq-to-fleet.yaml" ] ||
+        fail "a package carried by only two of three hosts was proposed"
+    done
     # It stops at the working copy: no describe, no bookmark, no push. There is
     # no repository here at all, and seeding must not need one.
     [ ! -e "$run_store/.jj" ] ||
@@ -1741,6 +1788,11 @@ JSONC
       fail "an unlisted machine seeded a groups value rather than leaving it absent"
 
     # --- §6.1(b) the push-nudge: outbound only, bounded, and deletable ---
+    run_switch='{"policy":{"push_nudge":false}}'
+    run_switch_digest=$(fleet_item_digest "$run_switch" policy.push_nudge) ||
+      fail "a false switch disappeared from single-item review"
+    [ "$(fleet_fold_item_values "$run_switch" | fleet_value_digests)" = \
+      "policy.push_nudge $run_switch_digest" ] || fail "batch review lost a false switch"
     mkdir -p "$run_root/bin"
     cat >"$run_root/bin/ssh" <<'STUB'
 #!/bin/sh
@@ -1755,6 +1807,34 @@ STUB
     chmod +x "$run_root/bin/ssh"
     ROUNDHOUSE_NUDGE_LOG="$run_root/nudge.log"
     export ROUNDHOUSE_NUDGE_LOG
+    : >"$ROUNDHOUSE_NUDGE_LOG"
+    (
+      # Observe peer calls after an otherwise successful publication and
+      # after held keys have been removed from the policy fold.
+      run_tmp=$run_root/published
+      mkdir -p "$run_tmp" "$(fleet_run_state_dir)"
+      run_host=vireo run_self_canary=false run_applied_any=false run_wait=0
+      run_ledger=unused run_state=clean run_fetched=true run_broken=
+      run_mode=fast run_reference=head run_op=op run_operated=false
+      run_pre_origin=parent run_layers=$run_root/layers
+      fleet_alert_sweep() { :; }
+      fleet_heartbeat_local() { :; }
+      fleet_liveness_alerts() { :; }
+      fleet_heartbeat_publish() { :; }
+      fleet_run_publish() { :; }
+      fleet_vcs_heads_local() { printf 'head\n'; }
+      fleet_vcs_desired_digest() { printf 'digest\n'; }
+      fleet_vcs_desired_changed() { return 0; }
+      fleet_run_nudge_peer() { printf '%s\n' "$1" >>"$ROUNDHOUSE_NUDGE_LOG"; }
+      printf 'policy.push_nudge\n' >"$run_tmp/policy-holds"
+      run_fold='{}' fleet_run_finish >/dev/null
+      : >"$run_tmp/policy-holds"
+      run_fold='{"policy":{"push_nudge":false}}' fleet_run_finish >/dev/null
+      run_fold='{"policy":{"push_nudge":"unknown"}}' fleet_run_finish >/dev/null
+      [ ! -s "$ROUNDHOUSE_NUDGE_LOG" ] || fail "held or invalid nudge policy contacted a peer"
+      run_fold='{}' fleet_run_finish >/dev/null
+      grep -qx wren "$ROUNDHOUSE_NUDGE_LOG" || fail "an omitted nudge switch lost its enabled default"
+    ) || fail "nudge policy after publication"
     : >"$ROUNDHOUSE_NUDGE_LOG"
     (
       PATH="$run_root/bin:$PATH"
@@ -1913,12 +1993,44 @@ if [ -n "$fleet_fixture_yq" ]; then
     # --- fleet-accept: a promotion moves WHERE a value lives, never what it is
     fleet_record_write "$verb_store/proposals/promote-skills-tdd.yaml" \
       '{"proposes":"move","item":"skills.tdd","value":"enabled",
-        "from":["vireo"],"to":"fleet.yaml","by":"vireo",
+        "from":["vireo","wren"],"to":"fleet.yaml","by":"vireo",
         "evidence":"identical in every enrolled host file","at":"2026-08-07T00:00:00Z"}'
     fleet_record_write "$verb_store/hosts/vireo.yaml" \
       "$(fleet_record_read "$verb_store/hosts/vireo.yaml" '{}' |
         jq -c '.skills.tdd = "enabled"')"
     verb_before=$(fleet_item_digest "$(fleet_fold "$verb_store" vireo)" skills.tdd)
+    verb_refuse_promotion() {
+      verb_status=0
+      fleet_accept_command promote-skills-tdd >/dev/null 2>&1 || verb_status=$?
+      [ "$verb_status" -eq "$1" ] &&
+        [ -f "$verb_store/proposals/promote-skills-tdd.yaml" ] &&
+        ! grep -q 'tdd:' "$verb_store/fleet.yaml" &&
+        grep -q 'tdd: enabled' "$verb_store/hosts/vireo.yaml" ||
+        fail "fleet-accept did not refuse $2 before writing (exit $verb_status)"
+    }
+    fleet_record_write "$verb_store/hosts/wren.yaml" '{"skills":{"tdd":"disabled"}}'
+    verb_refuse_promotion 65 'a stale value on the last host'
+    grep -q 'tdd: disabled' "$verb_store/hosts/wren.yaml" ||
+      fail "a stale promotion erased a host edit"
+    fleet_record_write "$verb_store/hosts/wren.yaml" '{"platform":"linux"}'
+    verb_refuse_promotion 65 'a missing item on a listed host'
+    fleet_record_write "$verb_store/hosts/wren/skills.yaml" '{"skills":{"tdd":"enabled"}}'
+    fleet_record_write "$verb_store/hosts/finch/packages.yaml" '{"packages":{"jq":"enabled"}}'
+    verb_refuse_promotion 65 'a newly enrolled host missing from the proposal'
+    rm "$verb_store/hosts/finch/packages.yaml"
+    rmdir "$verb_store/hosts/finch"
+    fleet_record_write "$verb_store/hosts/wren.yaml" '{"platform":"linux","groups":["dev"]}'
+    for verb_layer in groups/dev os/linux fleet/extra; do
+      fleet_record_write "$verb_store/$verb_layer.yaml" '{"skills":{"tdd":"absent"}}'
+      verb_refuse_promotion 65 "an intervening $verb_layer value"
+      rm "$verb_store/$verb_layer.yaml"
+    done
+    printf 'skills: [broken\n' >"$verb_store/groups/dev.yaml"
+    verb_refuse_promotion 65 'an unreadable group layer'
+    rm "$verb_store/groups/dev.yaml"
+    fleet_lock_command >/dev/null
+    verb_refuse_promotion 75 'a held run lock'
+    fleet_unlock_command >/dev/null
     fleet_accept_command promote-skills-tdd >/dev/null
     [ ! -f "$verb_store/proposals/promote-skills-tdd.yaml" ] ||
       fail "an accepted proposal was left to be re-offered"
@@ -1928,6 +2040,8 @@ if [ -n "$fleet_fixture_yq" ]; then
     [ "$(fleet_record_read "$verb_store/hosts/vireo.yaml" '{}' |
       jq -r '.skills.tdd // "gone"')" = gone ] ||
       fail "the value was left behind in the host file it was promoted out of"
+    ! grep -q 'tdd:' "$verb_store/hosts/wren/skills.yaml" ||
+      fail "the value was left behind on the split host"
     [ "$(fleet_item_digest "$(fleet_fold "$verb_store" vireo)" skills.tdd)" = \
       "$verb_before" ] ||
       fail "promotion changed the item's digest, so every host would re-review it"

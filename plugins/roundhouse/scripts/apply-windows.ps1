@@ -560,16 +560,16 @@ function Get-ChezmoiTargets([object]$Operation) {
 }
 
 function Assert-ChezmoiTargetsWithinHome([string[]]$Targets) {
-    $Home = [IO.Path]::GetFullPath([Environment]::GetFolderPath([Environment+SpecialFolder]::UserProfile))
-    $Prefix = $Home.TrimEnd([IO.Path]::DirectorySeparatorChar, [IO.Path]::AltDirectorySeparatorChar) +
+    $ProfileRoot = [IO.Path]::GetFullPath([Environment]::GetFolderPath([Environment+SpecialFolder]::UserProfile))
+    $Prefix = $ProfileRoot.TrimEnd([IO.Path]::DirectorySeparatorChar, [IO.Path]::AltDirectorySeparatorChar) +
         [IO.Path]::DirectorySeparatorChar
     foreach ($Target in $Targets) {
         $FullPath = [IO.Path]::GetFullPath($Target)
         if (-not $FullPath.StartsWith($Prefix, [StringComparison]::OrdinalIgnoreCase)) {
             throw "Chezmoi target escapes the current user profile"
         }
-        $Relative = [IO.Path]::GetRelativePath($Home, $FullPath)
-        $Current = $Home
+        $Relative = [IO.Path]::GetRelativePath($ProfileRoot, $FullPath)
+        $Current = $ProfileRoot
         foreach ($Segment in @($Relative -split "[\\/]")) {
             if ([string]::IsNullOrWhiteSpace($Segment) -or $Segment -eq ".") { continue }
             $Current = Join-Path $Current $Segment
@@ -751,7 +751,7 @@ function Get-ExactArgv([object]$Operation, [object]$Config, [object]$Machine) {
                 throw "Invalid winget upgrade"
             }
             return @("winget", "upgrade", "--id", $PackageName, "--exact",
-                "--version", [string]$Operation.candidate_version,
+                "--version", [string]$Operation.candidate_version, "--scope", "user",
                 "--accept-package-agreements", "--accept-source-agreements", "--disable-interactivity")
         }
         "agent-update" {
@@ -1914,6 +1914,16 @@ function Test-ProcessElevated {
         [Security.Principal.WindowsBuiltInRole]::Administrator)
 }
 
+function Assert-WinGetUserScope([object]$Record, [object]$Elevated) {
+    if ($Elevated -isnot [bool] -or $Elevated) { throw "Ordinary WinGet upgrades require a non-elevated session" }
+    if ($Record.data.install_scope -isnot [string] -or $Record.data.install_scope -cne "user") {
+        throw "Ordinary WinGet upgrades require verified user scope"
+    }
+    if ($Record.id -ceq "winget:OpenJS.NodeJS" -and $Record.data.shadowed_by -ceq "fnm:node") {
+        throw "The Node MSI is shadowed by fnm"
+    }
+}
+
 function Assert-FnmArchive([string]$Path, [string]$ExpectedSha256) {
     if ((Get-FileSha256 $Path) -cne $ExpectedSha256) {
         throw "the downloaded fnm release does not match its pinned SHA-256; nothing installed"
@@ -1926,7 +1936,7 @@ function Install-FnmUserScope {
     $Winget = Get-Command winget -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($null -ne $Winget) {
         $Code = Invoke-Captured ([string]$Winget.Source) @("install", "--id", "Schniz.fnm", "--exact", "--source", "winget",
-            "--scope", "user", "--accept-package-agreements", "--accept-source-agreements", "--disable-interactivity")
+            "--scope", "user", "--no-upgrade", "--accept-package-agreements", "--accept-source-agreements", "--disable-interactivity")
         $Found = Get-FnmCommandPath
         if ($null -ne $Found) { return $Found }
         [Console]::Out.WriteLine("roundhouse: winget could not install fnm in this session (exit $Code); using the pinned $script:FnmPinnedRelease release")
@@ -2645,10 +2655,19 @@ if ($SelfTest) {
         }
         $Argv = @(Get-ExactArgv $Operation $null $null)
         $Expected = @("winget", "upgrade", "--id", "Example.Package", "--exact",
-            "--version", "2.0.0", "--accept-package-agreements",
+            "--version", "2.0.0", "--scope", "user", "--accept-package-agreements",
             "--accept-source-agreements", "--disable-interactivity")
         if ((ConvertTo-CanonicalJson $Argv) -ne (ConvertTo-CanonicalJson $Expected)) {
             throw "Winget argv self-test failed"
+        }
+        $UserRecord = @{ id = $Operation.id; data = @{ install_scope = "user" } }
+        Assert-WinGetUserScope $UserRecord $false
+        Assert-NodeSelfTestThrows { Assert-WinGetUserScope $UserRecord $true } "*non-elevated*" "elevated WinGet"
+        Assert-NodeSelfTestThrows { Assert-WinGetUserScope $UserRecord $null } "*non-elevated*" "unknown token"
+        foreach ($Scope in @("machine", "USER", $null, @("user"))) {
+            Assert-NodeSelfTestThrows {
+                Assert-WinGetUserScope @{ id = $Operation.id; data = @{ install_scope = $Scope } } $false
+            } "*verified user scope*" "unproven WinGet scope"
         }
         $NpmOperation = [pscustomobject]@{
             type = "package-upgrade"; kind = "package"; id = "npm:@example/tool"
@@ -2887,6 +2906,16 @@ if ($SelfTest) {
         $SavedPath = $env:PATH
         try {
             $env:PATH = $FakeBin + [IO.Path]::PathSeparator + $SavedPath
+            $ProfileRoot = [Environment]::GetFolderPath([Environment+SpecialFolder]::UserProfile)
+            $Targeted = [pscustomobject]@{ targets = @(Join-Path $ProfileRoot ([Guid]::NewGuid().ToString("N"))) }
+            Assert-ChezmoiTargetStatus $Targeted $true
+            Assert-NodeSelfTestThrows {
+                Assert-ChezmoiTargetStatus ([pscustomobject]@{ targets = @([IO.Path]::GetPathRoot($ProfileRoot)) }) $true
+            } "*escapes the current user profile*" "outside chezmoi target"
+            Assert-NodeSelfTestThrows {
+                function Get-Item { [pscustomobject]@{ Attributes = [IO.FileAttributes]::ReparsePoint } }
+                Assert-ChezmoiTargetStatus $Targeted $true
+            } "*traverses a reparse point*" "reparse chezmoi target"
             $DriftOperation = [pscustomobject]@{ type = "chezmoi-apply"; kind = "chezmoi_state"; id = "live" }
             $DriftAfter = @([pscustomobject]@{
                 kind = "chezmoi_state"; id = "live"; status = "present"; data = [pscustomobject]@{ drift_count = 1 }
@@ -3520,6 +3549,9 @@ foreach ($Operation in @($Plan.operations)) {
     }
     if ($Operation.type -eq "package-upgrade") {
         $Record = $PreflightRecord[0]
+        if ([string]$Operation.id -like "winget:*") {
+            Assert-WinGetUserScope $Record (Test-ProcessElevated)
+        }
         if ($Record.status -ne "present" -or $Record.data.update_available -ne $true -or
             $Record.data.candidate_version -ne [string]$Operation.candidate_version) {
             throw "Package candidate no longer matches the sealed plan"
