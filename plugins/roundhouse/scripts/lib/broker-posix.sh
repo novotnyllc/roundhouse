@@ -121,31 +121,18 @@ invoke_fixed_posix_dispatch() (
   config=$(config_path)
   identity=$(identity_path)
   validate_config_file
-  check_private_owned_file "$config" "collection configuration"
-  validate_node_identity_file "$identity" "$config"
+  check_private_owned_file "$config" "collection configuration" || return 64
+  validate_node_identity_file "$identity" "$config" || return 64
   [ -f "$request" ] && [ ! -L "$request" ] || return 64
-  route=$(jq -c --arg target "$target" '.machines[$target] | select(.platform | IN("linux","macos")) |
+  route=$(jq -ce --arg target "$target" '.machines[$target] | select(.platform | IN("linux","macos")) |
     .privilege_broker.automation_transport | select(.mode == "posix-ssh")' "$config") || {
       printf 'roundhouse: target has no dedicated POSIX SSH route\n' >&2
       return 64
     }
-  ssh_client=$(system_ssh_path)
-  env -i HOME=/nonexistent PATH=/usr/bin:/bin LC_ALL=C LANG=C TZ=UTC SSH_AUTH_SOCK= \
-    "$ssh_client" -F /dev/null -p "$(printf '%s\n' "$route" | jq -r '.port')" \
-    -i "$(jq -r '.private_key_path' "$identity")" \
-    -o "CertificateFile=$(jq -r '.certificate_path' "$identity")" \
-    -o "UserKnownHostsFile=$(jq -r '.known_hosts_path' "$identity")" \
-    -o GlobalKnownHostsFile=/dev/null -o StrictHostKeyChecking=yes -o UpdateHostKeys=no \
-    -o IdentitiesOnly=yes -o IdentityAgent=none -o BatchMode=yes \
-    -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no \
-    -o PreferredAuthentications=publickey -o NumberOfPasswordPrompts=0 \
-    -o ProxyCommand=none -o ProxyJump=none -o CanonicalizeHostname=no \
+  ssh_client=$(system_ssh_path) || return 69
+  invoke_pinned_ssh_client "$route" "$identity" "$ssh_client" \
     -o RequestTTY=no -o RemoteCommand=none -o EscapeChar=none \
-    -o ClearAllForwardings=yes -o ForwardAgent=no -o ForwardX11=no \
-    -o ControlMaster=no -o ControlPath=none -o PermitLocalCommand=no \
-    -o ConnectTimeout=10 -o ServerAliveInterval=15 -o ServerAliveCountMax=2 \
-    -l "$(printf '%s\n' "$route" | jq -r '.request_user')" -- \
-    "$(printf '%s\n' "$route" | jq -r '.host')" <"$request" >"$output"
+    -o ForwardAgent=no -o ForwardX11=no <"$request" >"$output"
 )
 
 prepare_posix_readiness_worker_config() (

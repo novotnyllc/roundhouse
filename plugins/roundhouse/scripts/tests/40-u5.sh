@@ -183,6 +183,7 @@ fi
 SH
     chmod +x "$tmp/u5-ssh-keygen"
     validate_node_identity_file() { :; }
+    write_automation_host_key() { printf '%s ssh-ed25519 fixture\n' "$1"; }
     public_node_identity() { cat "$u5_fixture_root/u5-origin.json"; }
     system_ssh_path() { printf '%s\n' "$u5_ssh_root/bin/ssh"; }
     system_ssh_keygen_path() { printf '%s\n' "$u5_fixture_root/u5-ssh-keygen"; }
@@ -274,7 +275,7 @@ SH
     windows_poll_clock() { printf '%s\n' 2000000000; }
     windows_poll_sleep() { :; }
     invoke_windows_sftp_batch() (
-      batch=$7
+      batch=$3
       if grep -Fq 'put "' "$batch"; then
         request_path=$(awk -F '"' 'NR == 1 { print $2 }' "$batch")
         request_action=$(awk -F '|' '$1 == "action-id" { print $2; exit }' "$request_path")

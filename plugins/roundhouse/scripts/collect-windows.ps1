@@ -893,17 +893,28 @@ function Test-NodeIdentity([object]$Identity, [string]$IdentityPath, [object]$Ro
                 $KnownHosts = @(& $SshKeygen -lf ([string]$Identity.known_hosts_path) -E sha256 2>$null)
                 if ($LASTEXITCODE -ne 0 -or $KnownHosts.Count -eq 0) { return $false }
             } else {
-                $Lookup = "[" + [string]$Route.host + "]:" + [string]$Route.port
+                $Lookup = ([string]$Route.host).ToLowerInvariant()
+                if ($Route.port -ne 22) { $Lookup = "[" + $Lookup + "]:" + [string]$Route.port }
                 $RouteKeys = @(& $SshKeygen -F $Lookup -f ([string]$Identity.known_hosts_path) 2>$null)
                 if ($LASTEXITCODE -ne 0 -or $RouteKeys.Count -eq 0) { return $false }
-                $RouteKeys | Set-Content -LiteralPath $TemporaryHostKeys -Encoding ascii
+                # Only a raw server key can satisfy the broker pin.
+                $HostKey = $null
+                foreach ($Line in $RouteKeys) {
+                    if ($Line.StartsWith("#")) { continue }
+                    $Fields = $Line.Trim() -split '\s+'
+                    if ($Fields.Count -lt 3 -or $Fields[0].StartsWith("@") -or
+                        $Fields[1] -cmatch '-cert') { return $false }
+                    $Candidate = $Fields[1] + " " + $Fields[2]
+                    if ($HostKey -and $HostKey -cne $Candidate) { return $false }
+                    $HostKey = $Candidate
+                }
+                if (-not $HostKey) { return $false }
+                $HostKey | Set-Content -LiteralPath $TemporaryHostKeys -Encoding ascii
                 $RouteFingerprints = @(& $SshKeygen -lf $TemporaryHostKeys -E sha256 2>$null)
-                if ($LASTEXITCODE -ne 0) { return $false }
-                $UniqueFingerprints = @($RouteFingerprints | ForEach-Object {
-                    [regex]::Match($_, 'SHA256:[A-Za-z0-9+/]{43}=?').Value
-                } | Where-Object { $_.Length -gt 0 } | Sort-Object -Unique)
-                if ($UniqueFingerprints.Count -ne 1 -or
-                    $UniqueFingerprints[0] -cne [string]$Route.pinned_host_key_fingerprint) { return $false }
+                if ($LASTEXITCODE -ne 0 -or $RouteFingerprints.Count -ne 1 -or
+                    ($RouteFingerprints[0] -split '\s+')[1] -cne [string]$Route.pinned_host_key_fingerprint) {
+                    return $false
+                }
             }
         } finally {
             Remove-Item -LiteralPath $TemporaryPublic -Force -ErrorAction SilentlyContinue

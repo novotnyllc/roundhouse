@@ -906,7 +906,7 @@ EOF
     u4_windows_plan_path=$tmp/u4-windows-plan.json
     make_windows_broker_slot "$tmp/u4-windows-plan.json" 1 - "$tmp/u4-windows-slot"
     [ ! -s "$tmp/u4-windows-slot/payload" ] || fail "U4 machine request carried payload bytes"
-    invoke_windows_sftp_batch() { cp "$7" "$tmp/u4-windows-submit.batch"; }
+    invoke_windows_sftp_batch() { cp "$3" "$tmp/u4-windows-submit.batch"; }
     windows_sftp_submit_slot test-windows "$tmp/u4-windows-slot"
     awk -F '"' '{ print $4 }' "$tmp/u4-windows-submit.batch" >"$tmp/u4-windows-remotes"
     printf '%s\n' '/ingress/slot/request' '/ingress/slot/request.sig' \
@@ -917,7 +917,7 @@ EOF
         "$tmp/u4-windows-submit.batch" ||
       fail "U4 Windows SFTP submission did not use the four canonical slot paths with commit last"
     invoke_windows_sftp_batch() {
-      u4_poll_local=$(awk -F '"' 'NR == 1 { print $4 }' "$7")
+      u4_poll_local=$(awk -F '"' 'NR == 1 { print $4 }' "$3")
       {
         printf '%s\n' 'windows-broker-public|1' 'state|completed' 'reason|post_state_verified'
         printf 'request-id|%s\n' "$(jq -r '.operations[1].privilege.request.id' "$u4_windows_plan_path")"
@@ -927,7 +927,7 @@ EOF
         printf '%s\n' 'end-public|'
       } >"$u4_poll_local"
       cp "$u4_poll_local" "$u4_windows_fixture_root/u4-windows-public-result"
-      cp "$7" "$u4_windows_fixture_root/u4-windows-poll.batch"
+      cp "$3" "$u4_windows_fixture_root/u4-windows-poll.batch"
     }
     windows_sftp_poll_result test-windows "$tmp/u4-windows-plan.json" 1 "$tmp/u4-windows-outcome"
     IFS='|' read -r u4_windows_state u4_windows_reason u4_windows_kind \
@@ -979,7 +979,7 @@ EOF
     : >"$u4_windows_fixture_root/u4-windows-poll-calls"
     invoke_windows_sftp_batch() {
       printf x >>"$u4_windows_fixture_root/u4-windows-poll-calls"
-      cp "$7" "$u4_windows_fixture_root/u4-windows-miss.batch"
+      cp "$3" "$u4_windows_fixture_root/u4-windows-miss.batch"
       return 1
     }
     windows_poll_sleep() { :; }
@@ -1012,7 +1012,7 @@ EOF
         'stale|windows_result_expired_without_terminal|-|-|-' ] ||
       fail "U4 Windows result expiry did not terminate before transport"
     invoke_windows_sftp_batch() {
-      u4_lookup_local=$(awk -F '"' 'NR == 1 { print $4 }' "$7")
+      u4_lookup_local=$(awk -F '"' 'NR == 1 { print $4 }' "$3")
       {
         printf '%s\n' 'windows-broker-public|1' 'state|completed' 'reason|post_state_verified'
         printf 'request-id|%s\n' "$(jq -r '.operations[1].privilege.request.id' "$u4_windows_plan_path")"
@@ -1021,7 +1021,7 @@ EOF
         printf 'protected-result-sha256|%s\n' "$(printf '8%.0s' {1..64})"
         printf '%s\n' 'end-public|'
       } >"$u4_lookup_local"
-      cp "$7" "$u4_windows_fixture_root/u4-windows-expired-lookup.batch"
+      cp "$3" "$u4_windows_fixture_root/u4-windows-expired-lookup.batch"
     }
     lookup_privilege_result_command "$tmp/u4-windows-plan.json" 1 \
       "$tmp/u4-windows-expired-lookup-outcome"
