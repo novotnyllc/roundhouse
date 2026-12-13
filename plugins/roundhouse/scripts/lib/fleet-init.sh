@@ -310,23 +310,32 @@ fleet_enroll_krl_seed() {
 }
 
 fleet_enroll_commit() {
-  # fleet_enroll_commit <store> <host> <message> — describe @, move the
-  # bookmark, land @ back on it. Used by the roster verbs that must publish;
+  # fleet_enroll_commit <store> <host> <message> [genesis] — describe @ and
+  # move the bookmark. Used by the roster verbs that must publish;
   # the ordinary supervised verbs write into the working copy and stop.
   # A DIVERGED BOOKMARK IS NOT THIS VERB'S TO RESOLVE. `bookmark set main -r @`
   # on a conflicted bookmark picks @ and drops the other head locally; the push
   # then fails non-fast-forward (fails safe) but local `main` is left mangled
   # and the dropped head's content is excluded from every later reconcile.
-  [ "$(fleet_vcs_heads_local "$1" | grep -c .)" -le 1 ] || {
+  local heads origin fleet_enroll_at
+  heads=$(fleet_vcs_heads_local "$1") || return 65
+  [[ $heads != *$'\n'* ]] || {
     printf 'roundhouse: main is diverged; run `roundhouse fleet-run` to reconcile before a roster edit (§8.2)\n' >&2
     return 65
   }
   jj -R "$1" describe -r @ -m "$3
 
 $(fleet_vcs_trailers "$2" "${ROUNDHOUSE_SESSION:-agent}" 'roster edit, §7.3a' -)" \
-    >/dev/null
-  fleet_enroll_at=$(jj -R "$1" log -r @ --no-graph -T 'commit_id')
-  jj -R "$1" bookmark set main -r "$fleet_enroll_at" >/dev/null
+    >/dev/null || return 65
+  fleet_enroll_at=$(jj -R "$1" log -r @ --no-graph -T 'commit_id') || return 65
+  if [ "${4:-}" = genesis ]; then
+    # Only the founder may create main without a predecessor.
+    origin=$(fleet_vcs_head_origin "$1") || return 65
+    [ -z "$heads$origin" ] && [ -n "$fleet_enroll_at" ] || return 65
+    jj -R "$1" bookmark create main -r "$fleet_enroll_at" >/dev/null || return 65
+  else
+    fleet_vcs_advance_main "$1" "$fleet_enroll_at" || return 65
+  fi
   printf '%s\n' "$fleet_enroll_at"
 }
 
@@ -554,7 +563,7 @@ fleet_enroll_command() (
       channel_auth:"genesis", enrolled_at:$at}')"
   fleet_enroll_bump "$roster"
   genesis=$(fleet_enroll_commit "$store" "$host" \
-    "genesis: roster with $principal")
+    "genesis: roster with $principal" genesis) || exit 65
   jj -R "$store" new "$genesis" >/dev/null
 
   # The genesis roster must list the key that signed it — asserted rather than
@@ -704,6 +713,18 @@ fleet_identity_path() {
 }
 SH
 }
+
+fleet_enroll_seed_main() (
+  # Sent to the recipient with the sponsor's ancestry guard. Re-enrollment
+  # may find an existing store with unpublished local commits.
+  tip=$(jj -R "$1" log -r "main@origin & $2::" --no-graph -T 'commit_id') || exit 70
+  [ -n "$tip" ] || {
+    printf '%s\n' 'roundhouse: fetched origin does not contain the published enrollment head' >&2
+    exit 70
+  }
+  fleet_vcs_advance_main "$1" "$tip" || exit 70
+  jj -R "$1" new "$tip" >/dev/null
+)
 
 fleet_enroll_seed_host_facts() {
   # Re-adds must restore the roster-coherence anchor before their commit lands.
@@ -1101,14 +1122,8 @@ fi
 set -e
 remote_store=\$(fleet_store_path)
 jj -R \"\$remote_store\" git fetch --remote origin >/dev/null
-expected_enrollment=$add_commit_q
-if ! jj -R \"\$remote_store\" log -r \"\$expected_enrollment & ::main@origin\" --no-graph -T 'commit_id ++ \"\\n\"' 2>/dev/null |
-  grep -Fqx \"\$expected_enrollment\"; then
-  printf '%s\\n' 'roundhouse: fetched origin does not contain the published enrollment head' >&2
-  exit 70
-fi
-jj -R \"\$remote_store\" bookmark set main -r main@origin >/dev/null
-jj -R \"\$remote_store\" new main >/dev/null
+$(declare -f fleet_vcs_main_ancestry fleet_vcs_advance_main fleet_enroll_seed_main)
+fleet_enroll_seed_main \"\$remote_store\" $add_commit_q || exit 70
 # Windows seeds only in the interactive session through local interop.
 if [ '$add_operated' = false ]; then
   \"\$rh\" fleet-seed 2>&1
@@ -1579,7 +1594,7 @@ fleet_checkpoint_command() (
       "sha256:$(sha256_file "$ckpt_tmp/roster")" \
       "sha256:$(fleet_fold "$ckpt_tmp/layers" "$ckpt_host" | sha256_stream)")"
   ckpt_commit=$(fleet_enroll_commit "$ckpt_store" "$ckpt_host" \
-    "checkpoint $ckpt_epoch through $ckpt_head")
+    "checkpoint $ckpt_epoch through $ckpt_head") || exit 65
   fleet_vcs_publish "$ckpt_store" "$ckpt_commit" || exit $?
   # CHECKPOINTS ARE TAGS. A bookmark confers no immutability — measured on
   # properly isolated sibling commits, the same rewrite succeeded through a

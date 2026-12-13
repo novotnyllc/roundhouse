@@ -988,6 +988,24 @@ p0jj_publication() {
     fail "the remote moved although the publish failed"
   [ -f "$vireo/orphan-probe.yaml" ] || fail "the refused edit was lost"
 
+  # The sponsor and the recipient must both preserve unpublished main.
+  jj -R "$vireo" new "$runjj_origin" >/dev/null
+  printf '# sibling roster edit\n' >>"$vireo/trust/signers.yaml"
+  runjj_status=0
+  runjj_out=$(runjj_lib vireo fleet_enroll_commit "$vireo" vireo 'sibling roster edit' \
+    2>"$rjj/roster-err") || runjj_status=$?
+  [ "$runjj_status" -eq 65 ] && [ -z "$runjj_out" ] &&
+    grep -q 'could not move main' "$rjj/roster-err" &&
+    [ "$(fleet_vcs_heads_local "$vireo")" = "$runjj_main" ] &&
+    grep -qx '# sibling roster edit' "$vireo/trust/signers.yaml" ||
+    fail "a sibling roster edit displaced local main or reported success"
+  runjj_status=0
+  runjj_lib vireo fleet_enroll_seed_main "$vireo" "$runjj_origin" 2>"$rjj/seed-err" ||
+    runjj_status=$?
+  [ "$runjj_status" -eq 70 ] && [ "$(fleet_vcs_heads_local "$vireo")" = "$runjj_main" ] &&
+    grep -qx '# sibling roster edit' "$vireo/trust/signers.yaml" ||
+    fail "re-enrollment reset local main or replaced the working copy"
+
   # Even a descendant of both tips is unsafe if the push would send a
   # different commit by bookmark name.
   jj -R "$vireo" new "$runjj_main" -m 'unbookmarked' >/dev/null
