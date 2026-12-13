@@ -556,6 +556,15 @@ enroll_command() {
   bash -n "$self" || die 65 'enroll: this script does not parse'
   native_binary visudo >/dev/null 2>&1 || fixture_mode || die 69 'enroll: visudo is unavailable'
 
+  # Reserve the lane before touching the old installation or its queue.
+  (umask 022; mkdir -p "$state_dir")
+  protected_chain "$state_dir" || die 74 'enroll: unprotected lane state directory'
+  if ! guard_lane || ! take_lock; then
+    record 'lane-enrollment|1' 'state|failed' 'reason|positive_dispatch_failed' "platform|$platform" 'end-enrollment|'
+    return 74
+  fi
+  trap 'release_lock' EXIT
+
   # Layout. Idempotent: re-running after a partial enrollment or a plugin
   # update refreshes the root-owned copy and re-validates everything. Every
   # directory on the way down must be traversable by the owner (the lane's
@@ -564,8 +573,8 @@ enroll_command() {
   # previous working installation when there was one (the owner's single
   # approval must survive a failed refresh), to nothing on a first attempt.
   backup_enrollment
-  trap 'rollback_enrollment' EXIT
-  (umask 022; mkdir -p "$libexec_dir" "$state_dir" "$claims_dir" "$results_dir" "$journal_dir") ||
+  trap 'rollback_enrollment; release_lock' EXIT
+  (umask 022; mkdir -p "$libexec_dir" "$claims_dir" "$results_dir" "$journal_dir") ||
     die 74 'enroll: cannot create the lane directories'
   chmod 755 "$libexec_dir" "$state_dir" "$results_dir"
   chmod 700 "$claims_dir" "$journal_dir"
@@ -585,11 +594,17 @@ enroll_command() {
   [ -f "$journal_path" ] || : >"$journal_path"
   chmod 600 "$journal_path"
   install_grant
+  # Keep the directory lock through rollback or journal commit. Let the
+  # owner's dispatches take the kernel lock, restricted to this probe.
+  local probe_id
+  probe_id=request-$(random_hex 32)
+  printf '%s\n' "$probe_id" >"$lock_dir/probe"
+  exec 9>&-
   # `if cmd; then … else rc=$?` — never `if ! cmd`, whose $? is the negation.
-  if enrollment_canary; then canary_rc=0; else canary_rc=$?; fi
+  if enrollment_canary "$probe_id"; then canary_rc=0; else canary_rc=$?; fi
   if [ "$canary_rc" -ne 0 ]; then
     rollback_enrollment
-    trap - EXIT
+    trap 'release_lock' EXIT
     record 'lane-enrollment|1' 'state|failed' "reason|$canary_reason" "platform|$platform" 'end-enrollment|'
     return 74
   fi
@@ -597,11 +612,11 @@ enroll_command() {
   # lane cannot append to is a lane that cannot account for what it does.
   if ! journal_event enrollment - - - completed "version=$version" - -; then
     rollback_enrollment
-    trap - EXIT
+    trap 'release_lock' EXIT
     record 'lane-enrollment|1' 'state|failed' 'reason|journal_write_failed' "platform|$platform" 'end-enrollment|'
     return 74
   fi
-  trap - EXIT
+  trap 'release_lock' EXIT
   discard_enrollment_backup
   record 'lane-enrollment|1' 'state|enrolled' 'reason|one_time_approval_complete' "platform|$platform" \
     "host-id|$host" "owner-uid|$owner_uid" "owner-name|$owner" "lane-version|$version" "lane-sha256|$sha" \
@@ -642,15 +657,16 @@ canary_wait() {
   fi
 }
 enrollment_canary() {
-  local probe out rc=0
+  local probe_id=$1 probe out rc=0
   canary_reason=
-  # 1. The exact grant works without a password and drains an empty queue.
+  # 1. The exact grant works without a password and drains nothing.
   if fixture_mode; then
     out=$(run_as_owner "$installed_script" dispatch 2>&1) || rc=$?
   else
     out=$(run_as_owner /usr/bin/sudo -n "$lane_libexec/$lane_name" dispatch 2>&1) || rc=$?
   fi
-  [ "$rc" -eq 0 ] && [ "$(printf '%s\n' "$out" | sed -n 1p)" = 'lane-dispatch|1' ] || {
+  [ "$rc" -eq 0 ] && [ "$(printf '%s\n' "$out" | sed -n 1p)" = 'lane-dispatch|1' ] &&
+    grep -Fqx 'drained|0' <<<"$out" || {
     canary_reason=positive_dispatch_failed; return 1; }
   # 2. Any other argument is refused by sudo. An owner who already holds a
   # broader passwordless grant (cloud images, dev boxes) is recorded, not
@@ -667,8 +683,9 @@ enrollment_canary() {
   fi
   # 3. A probe request completes end to end through the owner's path.
   rc=0
-  probe=$(run_as_owner "$installed_script" request lane.probe.v1 --wait "$(canary_wait)" 2>&1) || rc=$?
-  [ "$rc" -eq 0 ] && grep -Fqx 'state|completed' <<<"$probe" || {
+  probe=$(run_as_owner "$installed_script" request lane.probe.v1 --request-id "$probe_id" --wait "$(canary_wait)" 2>&1) || rc=$?
+  [ "$rc" -eq 0 ] && grep -Fqx "request-id|$probe_id" <<<"$probe" &&
+    grep -Fqx 'action-id|lane.probe.v1' <<<"$probe" && grep -Fqx 'state|completed' <<<"$probe" || {
     canary_reason=probe_request_failed; return 1; }
   canary_summary="dispatch-grant,negative-argument:$canary_isolation,probe-completed"
 }
@@ -717,10 +734,11 @@ revoke_command() {
   # directories that no longer exist. The lock is taken like a dispatch
   # takes it, and a held lock is a refusal (75), not a wait.
   if [ -d "$state_dir" ]; then
-    take_lock || die 75 'revoke: a dispatch is running; retry when it has finished'
+    guard_lane && take_lock || die 75 'revoke: a dispatch is running; retry when it has finished'
+    trap 'release_lock' EXIT
   fi
   rm -f "$sudoers_path" "$installed_script" "$identity_path"
-  rm -rf "$ingress_dir" "$claims_dir" "$results_dir" "$lock_dir"
+  rm -rf "$ingress_dir" "$claims_dir" "$results_dir"
   [ ! -d "$journal_dir" ] || printf 'event|%s|revoke|-|-|-|revoked|lane_removed|-|-\n' "$(now)" >>"$journal_path"
   record 'lane-revocation|1' 'state|revoked' 'reason|grant_script_identity_and_queue_removed' \
     'journal|retained' 'end-revocation|'
@@ -760,12 +778,31 @@ process_start() {
     ps -o lstart= -p "$1" 2>/dev/null | sed 's/^ *//; s/ *$//'
   fi
 }
-write_lock_identity() { printf '%s\n' "$$" >"$lock_dir/pid"; process_start "$$" >"$lock_dir/start"; }
+guard_lane() {
+  # Serialize inspection, stale takeover and use on one stable inode. Never
+  # rename or unlink this file, even on revoke. The kernel drops the lock on
+  # close, including after a crash. Darwin is used by the fixture suite.
+  [ ! -L "$lock_dir.guard" ] || return 1
+  exec 9>>"$lock_dir.guard" || return 1
+  case $host_os in
+    Darwin) /usr/bin/lockf -s -t 0 9 ;;
+    *) /usr/bin/flock -n 9 ;;
+  esac
+}
+write_lock_identity() {
+  local start
+  start=$(process_start "$$") || start=
+  # Publish pid last for compatibility with older readers. Without a start
+  # token we can prove death, but cannot prove pid reuse.
+  printf '%s\n' "$start" >"$lock_dir/start" && printf '%s\n' "$$" >"$lock_dir/pid"
+}
 take_lock() {
-  local holder start stale
+  # Caller holds guard_lane. The directory also excludes older helpers and
+  # stays owned by enrollment while its probe dispatches use the guard.
+  local holder start current stale mtime
   if mkdir "$lock_dir" 2>/dev/null; then
     write_lock_identity
-    return 0
+    return
   fi
   holder=$(cat "$lock_dir/pid" 2>/dev/null || :)
   start=$(cat "$lock_dir/start" 2>/dev/null || :)
@@ -774,16 +811,19 @@ take_lock() {
     # is alive — pid and start time both match — however long its native
     # command runs. A dead pid, or a live pid with another start time (a
     # reuse), is a crashed dispatcher's lock.
-    [ "$(process_start "$holder")" != "${start:-?}" ] || return 1
+    if kill -0 "$holder" 2>/dev/null; then
+      [ -n "$start" ] || return 1
+      current=$(process_start "$holder") || return 1
+      [ -n "$current" ] && [ "$current" != "$start" ] || return 1
+    fi
   else
     # No pid yet: the holder is between mkdir and its pid write — a
     # competitor, unless the directory has sat there far longer than any
     # dispatch runs (a crash in that window).
-    [ $(( $(now) - $(file_mtime "$lock_dir") )) -gt 3600 ] || return 1
+    mtime=$(file_mtime "$lock_dir") || return 1
+    [ $(( $(now) - mtime )) -gt 3600 ] || return 1
   fi
-  # Takeover by rename: of two dispatchers that both judged the lock stale,
-  # only one moves it aside; the other's mv fails and it yields. Nothing is
-  # ever removed that this process did not rename itself.
+  # Only the guard holder can reach the stale decision and rename.
   stale=$lock_dir.stale.$$
   mv "$lock_dir" "$stale" 2>/dev/null || return 1
   rm -rf "$stale"
@@ -798,36 +838,43 @@ release_lock() {
 
 # --- dispatch -----------------------------------------------------------------
 dispatch_command() {
-  local self count=0 completed=0 rejected=0 failed=0 entry
+  local self count=0 completed=0 rejected=0 failed=0 entry probe_id=
   require_root dispatch
   if ! fixture_mode; then
     self=$(script_self)
     [ "$self" = "$installed_script" ] || die 65 "dispatch runs only from $installed_script"
   fi
+  guard_lane || die 75 'dispatch: another dispatch holds the lane lock'
+  if [ -e "$lock_dir/probe" ]; then
+    # The enrolling process owns the directory. Never drain unrelated work,
+    # even if it arrives between the positive dispatch and the probe.
+    read -r probe_id <"$lock_dir/probe" && valid_request_id "$probe_id" ||
+      die 75 'dispatch: invalid enrollment probe'
+    set -- "$ingress_dir/$probe_id.request"
+  else
+    take_lock || die 75 'dispatch: another dispatch holds the lane lock'
+    trap 'release_lock' EXIT
+    trap 'exit 1' HUP INT TERM
+    set -- "$ingress_dir"/request-*.request
+  fi
   parse_identity "$identity_path" || die 74 'dispatch: lane identity is missing or drifted'
   [ "$(sha256_file "$installed_script")" = "$id_sha256" ] || die 74 'dispatch: installed script digest drifted'
-  take_lock || die 75 'dispatch: another dispatch holds the lane lock'
-  # A signal ends the drain (a trap alone would resume the loop lock-less).
-  trap 'release_lock; trap - EXIT; exit 1' HUP INT TERM
-  trap 'release_lock' EXIT
-  compact_claims
-  for entry in "$ingress_dir"/request-*.request; do
+  [ -n "$probe_id" ] || compact_claims
+  for entry in "$@"; do
     [ -e "$entry" ] || [ -L "$entry" ] || continue
     [ "$count" -lt "$max_requests_per_dispatch" ] || break
     count=$((count + 1))
-    case $(dispatch_one "$entry") in
+    case $(dispatch_one "$entry" "$probe_id") in
       completed) completed=$((completed + 1)) ;;
       rejected) rejected=$((rejected + 1)) ;;
       *) failed=$((failed + 1)) ;;
     esac
   done
-  release_lock
-  trap - EXIT HUP INT TERM
   record 'lane-dispatch|1' "drained|$count" "completed|$completed" "rejected|$rejected" \
     "failed|$failed" "lane-version|$id_version" 'end-dispatch|'
 }
 dispatch_one() {
-  # dispatch_one INGRESS-FILE -> prints the terminal state. Everything that
+  # dispatch_one INGRESS-FILE PROBE-ID -> prints the terminal state. Everything that
   # can go wrong before the native command is a `rejected` result that names
   # the reason; the owner never sees a silent drop.
   local entry=$1 name id claim started finished reason state=rejected native_exit=- pre=- post=-
@@ -870,6 +917,7 @@ dispatch_one() {
   elif ! snapshot_owner_file "$claim/request.owner" "$claim/request" "$max_request_bytes"; then reason=request_snapshot_failed
   elif ! parse_request "$claim/request"; then reason=invalid_request_record
   elif [ "$rq_id" != "$id" ]; then reason=request_id_mismatch
+  elif [ -n "$2" ] && { [ "$rq_id" != "$2" ] || [ "$rq_action" != lane.probe.v1 ]; }; then reason=enrollment_probe_required
   elif [ "$rq_host" != "$id_host" ]; then reason=host_id_mismatch
   elif [ "$rq_owner" != "$id_owner_uid" ]; then reason=owner_mismatch
   elif ! action_known "$id_platform" "$rq_action"; then reason=unknown_action_for_platform
@@ -1228,9 +1276,7 @@ self_test() {
   # Before enrollment: status says exactly one approval is needed.
   rc=0; out=$("$lane" status) || rc=$?
   [ "$rc" -eq 75 ] && grep -Fqx 'state|needs_one_time_approval' <<<"$out" || self_fail 'pre-enrollment status'
-  # A failed canary (here: a live dispatch lock the probe cannot take) must
-  # roll the whole enrollment back — no grant, no root copy, no identity —
-  # and report the failure with its own exit status.
+  # A live dispatch excludes enrollment before it can replace any files.
   mkdir -p "$root/fixture$lane_state/lock" && printf '%s\n' "$$" >"$root/fixture$lane_state/lock/pid" &&
     process_start "$$" >"$root/fixture$lane_state/lock/start" || self_fail 'lock fixture'
   rc=0; out=$(ROUNDHOUSE_LANE_FIXTURE_CANARY_WAIT=2 "$lane" enroll --host-id test-host --owner "$(id -un)" --plugin-root "$plugin_root" 2>/dev/null) || rc=$?
@@ -1251,6 +1297,7 @@ self_test() {
   [ "$(file_mode "$root/fixture$lane_state/ingress")" = 700 ] || self_fail 'ingress mode'
   grep -Fq "$(id -un) ALL=(root) NOPASSWD:NOSETENV: $lane_libexec/$lane_name dispatch" "$root/fixture$lane_sudoers" ||
     self_fail 'sudoers grant text'
+  check_enrollment_and_locks "$lane" "$root"
   # Every mutating request below carries the sealed plan it (notionally)
   # came from; only the probe is ad hoc.
   sealed() { "$installed" request "$@" --plan-id plan-0123456789abcdef --plan-sha256 "$(sha256_text plan)" --operation-index 3; }
@@ -1500,6 +1547,70 @@ self_test() {
   printf 'PASS: privilege-lane-posix fixture-safe self-check\n'
 }
 self_fail() { printf 'FAIL: privilege-lane-posix self-test: %s\n' "$1" >&2; exit 1; }
+check_enrollment_and_locks() (
+  # Keep the extra claims out of the timed owner-wait fixture.
+  local lane=$1 root=$2 id ingress_file failure operation rc out
+  export ROUNDHOUSE_LANE_FIXTURE_ROOT="$root/refresh"
+  local fixture_state=$ROUNDHOUSE_LANE_FIXTURE_ROOT$lane_state
+  local installed=$ROUNDHOUSE_LANE_FIXTURE_ROOT$lane_libexec/$lane_name
+  local lock_dir=$fixture_state/lock
+  "$lane" enroll --host-id test-host --owner "$(id -un)" >/dev/null || self_fail 'refresh fixture enrollment'
+  # A refresh must leave a sealed request queued through both canary
+  # dispatches, including when the journal forces rollback after the probe.
+  id=request-$(random_hex 32)
+  ingress_file=$fixture_state/ingress/$id.request
+  render_request "$id" test-host "$(id -u)" plan-0123456789abcdef "$(sha256_text plan)" 3 apt.update-metadata.v1 - - - - \
+    "$(now)" "$(( $(now) + 600 ))" >"$ingress_file"
+  cp "$ingress_file" "$root/queued"
+  for failure in enrollment ''; do
+    rc=0; out=$(ROUNDHOUSE_LANE_FIXTURE_FAIL_JOURNAL="$failure" "$lane" enroll --host-id test-host --owner "$(id -un)") || rc=$?
+    if [ -n "$failure" ]; then
+      [ "$rc" -eq 74 ] && grep -Fqx 'reason|journal_write_failed' <<<"$out" || self_fail "refresh rollback: $out"
+    else
+      [ "$rc" -eq 0 ] && grep -Fqx 'state|enrolled' <<<"$out" || self_fail "refresh: $out"
+    fi
+    cmp -s "$root/queued" "$ingress_file" && [ ! -e "$fixture_state/claims/$id" ] &&
+      [ ! -e "$fixture_state/results/$id.result" ] && [ ! -s "$root/apt.log" ] && [ ! -e "$lock_dir" ] ||
+      self_fail 'enrollment touched queued work or left the lane locked'
+  done
+  "$installed" dispatch >/dev/null
+  grep -Fqx 'reason|metadata_refreshed' "$fixture_state/results/$id.result" && [ "$(cat "$root/apt.log")" = 'apt-get -q update' ] ||
+    self_fail 'ordinary dispatch did not execute the preserved request exactly once'
+  : >"$root/apt.log"
+  # Even the reserved filename cannot turn an enrollment probe into apt.
+  mkdir "$lock_dir"
+  printf '%s\n' "$$" >"$lock_dir/pid"
+  id=request-$(random_hex 32)
+  printf '%s\n' "$id" >"$lock_dir/probe"
+  render_request "$id" test-host "$(id -u)" plan-0123456789abcdef "$(sha256_text plan)" 3 apt.update-metadata.v1 - - - - \
+    "$(now)" "$(( $(now) + 60 ))" >"$fixture_state/ingress/$id.request"
+  "$installed" dispatch >/dev/null
+  grep -Fqx 'reason|enrollment_probe_required' "$fixture_state/results/$id.result" && [ ! -s "$root/apt.log" ] ||
+    self_fail 'a mutation substituted for the enrollment probe executed'
+  rm -f "$lock_dir/probe"
+  # A live holder may still be between the pid and start writes. Neither
+  # a missing nor a just-truncated start file is evidence of pid reuse.
+  for operation in dispatch revoke; do
+    rc=0; "$installed" "$operation" >/dev/null 2>&1 || rc=$?
+    [ "$rc" -eq 75 ] && [ "$(cat "$lock_dir/pid")" = "$$" ] && [ -f "$installed" ] ||
+      self_fail "$operation broke a partially published lock (rc $rc)"
+    : >"$lock_dir/start"
+  done
+  rm -rf "$lock_dir"
+  # Pause one reclaimer with a stale directory in view. No second
+  # reclaimer can inspect it and later rename the winner's replacement.
+  mkdir "$lock_dir"
+  printf '999999\n' >"$lock_dir/pid"
+  printf 'gone\n' >"$lock_dir/start"
+  guard_lane || self_fail 'cannot acquire the stale recovery guard'
+  for operation in dispatch revoke; do
+    rc=0; "$installed" "$operation" >/dev/null 2>&1 || rc=$?
+    [ "$rc" -eq 75 ] && [ "$(cat "$lock_dir/pid")" = 999999 ] ||
+      self_fail "$operation raced a stale reclaimer (rc $rc)"
+  done
+  take_lock && [ "$(cat "$lock_dir/pid")" = "$$" ] || self_fail 'guard holder failed to reclaim'
+  release_lock
+)
 check_rejection() {
   # check_rejection INSTALLED ROOT REASON HOST OWNER ACTION PACKAGE VERSION CREATED EXPIRES
   local installed=$1 root=$2 want=$3 id
