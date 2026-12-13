@@ -3805,13 +3805,55 @@ $(fleet_vcs_trailers "$run_host" scheduled/agent \
     fi
   fi
 
-  run_canary_group=$(fleet_policy_get "$run_fold" canary_group)
-  run_wait=$(fleet_policy_get "$run_fold" canary_wait_hours)
-  fleet_run_canary_hosts "$run_layers" "$run_canary_group" "$run_tmp/hosts" \
-    >"$run_tmp/canaries"
-  run_self_canary=false
-  ! grep -Fqx "$run_host" "$run_tmp/canaries" || run_self_canary=true
   run_now=$(fleet_now)
+  # Policy drives decisions before the apply loop. Use that loop's plan so
+  # conflict, integrity and digest-bound review holds already count here.
+  fleet_run_item_plan "$run_store" "$run_host" "$run_desired" "$run_tmp/verdicts" \
+    "$run_tmp/sigholds" >"$run_tmp/plan" || return $?
+  awk -F "$fleet_run_sep" '$2 ~ /^policy[.]/ && ($1 == "held" || $6 == 1 || $9 != "") {
+    print $2
+  }' "$run_tmp/plan" >"$run_tmp/policy-holds"
+  run_self_canary=false
+  run_canary_gated=false
+  : >"$run_tmp/canary-pass"
+  if grep -Eq '^policy\.canary_(group|wait_hours)$' "$run_tmp/policy-holds"; then
+    # An unknown gate cannot grant a canary exemption, even on a fleet
+    # without a group matching the built-in default.
+    run_canary_gated=true
+  else
+    run_canary_group=$(fleet_policy_get "$run_fold" canary_group)
+    run_wait=$(fleet_policy_get "$run_fold" canary_wait_hours)
+    fleet_run_canary_hosts "$run_layers" "$run_canary_group" "$run_tmp/hosts" \
+      >"$run_tmp/canaries"
+    if grep -Fqx "$run_host" "$run_tmp/canaries"; then
+      run_self_canary=true
+    elif [ -s "$run_tmp/canaries" ]; then
+      run_canary_gated=true
+      # shellcheck disable=SC2046 # the canary set, one host per argument
+      fleet_run_canary_passing "$run_store" "$run_wait" "$run_now" "$run_tmp/plan" \
+        $(cat "$run_tmp/canaries") >"$run_tmp/canary-pass"
+    fi
+  fi
+  if [ "$run_canary_gated" = true ]; then
+    # A changed policy still waiting for canary evidence cannot release
+    # other items. Unchanged, already applied digests need no new evidence.
+    awk -F "$fleet_run_sep" '
+      FILENAME == ARGV[1] { passed[$0] = 1; next }
+      $2 ~ /^policy[.]/ && $3 != $5 {
+        pending[$2] = !(($2 FS $3) in passed)
+        if (pending[$2] && $2 ~ /^policy[.]canary_(group|wait_hours)$/) blocked = 1
+      }
+      END { for (item in pending) if (blocked || pending[item]) print item }
+    ' "$run_tmp/canary-pass" "$run_tmp/plan" >>"$run_tmp/policy-holds"
+    if grep -Eq '^policy\.canary_(group|wait_hours)$' "$run_tmp/policy-holds"; then
+      : >"$run_tmp/canary-pass"
+      run_wait=$(fleet_policy_get '{}' canary_wait_hours)
+    fi
+  fi
+  if [ -s "$run_tmp/policy-holds" ]; then
+    run_fold=$(printf '%s\n' "$run_fold" | jq -c --rawfile holds "$run_tmp/policy-holds" '
+      delpaths([$holds | split("\n")[] | select(length > 0) | ["policy", ltrimstr("policy.")]])')
+  fi
   run_applied_items=
   # Any `applied` or `satisfied` record this pass — the evidence §10.1 reads,
   # and the one thing that always publishes a heartbeat with it (§6.3).
@@ -3833,6 +3875,13 @@ $(fleet_vcs_trailers "$run_host" scheduled/agent \
   # Set by a runtime or transient hold (an apply that failed, an identity that
   # could not be read): retried next pass even if the remote never moves.
   run_retry_owed=false
+  run_removal_hold=
+  if [ "$run_fetched" != true ]; then
+    run_removal_hold='store fetch failed'
+    run_retry_owed=true
+  elif grep -Fqx policy.max_removals_per_run "$run_tmp/policy-holds"; then
+    run_removal_hold='removal policy held'
+  fi
 
   # §10.3's removal set, capped BEFORE any removal applies: ONE tagged list,
   # `prune ITEM` (owned, gone from the layers) and `uninstall ITEM` (a
@@ -3851,34 +3900,44 @@ $(fleet_vcs_trailers "$run_host" scheduled/agent \
   #    the fold would read every one of them as "gone from the layers" and
   #    prune it with a false `outcome: reverted` record. (`$1 == item` over
   #    the values.)
-  fleet_record_read "$(fleet_applied_path "$run_store" "$run_host")" '{}' |
-    jq -r '(.items // {}) | keys[]' |
-    LC_ALL=C awk '
-      FILENAME == ARGV[1] { held[$0] = 1; next }
-      FILENAME == ARGV[2] { present[$1] = 1; next }
-      $0 != "" && !(("held " $0) in held) && !($0 in present) { print "prune " $0 }
-    ' "$run_tmp/verdicts" "$run_tmp/values" - >"$run_tmp/removals"
+  if [ -n "$run_removal_hold" ]; then
+    printf '  hold  removals — %s\n' "$run_removal_hold"
+  elif grep -Fqx policy.max_removal_fraction "$run_tmp/policy-holds"; then
+    # The fraction governs only prunes. Tombstones still use the count cap.
+    printf '  hold  prunes — removal fraction held\n'
+  else
+    fleet_record_read "$(fleet_applied_path "$run_store" "$run_host")" '{}' |
+      jq -r '(.items // {}) | keys[]' |
+      LC_ALL=C awk '
+        FILENAME == ARGV[1] { held[$0] = 1; next }
+        FILENAME == ARGV[2] { present[$1] = 1; next }
+        $0 != "" && !(("held " $0) in held) && !($0 in present) { print "prune " $0 }
+      ' "$run_tmp/verdicts" "$run_tmp/values" - >"$run_tmp/removals"
+  fi
   # A tombstone that would UNINSTALL something here is a genuine removal and
   # joins the list; one that finds nothing installed changes nothing and does
   # not. Undecidable (fleet_run_tombstone_target's 75) joins it, because the
   # cap is the direction to be wrong in.
   fleet_run_tombstone_items "$run_desired" >"$run_tmp/tombstones"
-  while IFS= read -r run_tomb_item; do
-    [ -n "$run_tomb_item" ] || continue
-    ! grep -Fqx "held $run_tomb_item" "$run_tmp/verdicts" || continue
-    run_tomb_value=$(fleet_item_value "$run_desired" "$run_tomb_item")
-    run_tomb_target=$(fleet_run_tombstone_target "$run_defs" \
-      "${run_tomb_item#plugins.}" "$run_tomb_value") || run_tomb_target=undecidable
-    [ -z "$run_tomb_target" ] || printf 'uninstall %s\n' "$run_tomb_item"
-  done <"$run_tmp/tombstones" >>"$run_tmp/removals"
-  run_removals_held=$(fleet_run_removals_over "$run_tmp/removals" \
-    "$(fleet_applied_count "$run_store" "$run_host")" "$run_fold")
-  run_cap_over=false
-  [ -z "$run_removals_held" ] || run_cap_over=true
-  fleet_alert_set "$run_store" "$run_host" removal-cap removal-cap "$run_cap_over" \
-    "over the removal cap, held whole: $(printf '%s\n' "$run_removals_held" |
-      awk '{ n[$1]++ } END { for (t in n) printf "%s%d %s", (s++ ? ", " : ""), n[t], t }')" ||
-    :
+  run_removals_held=
+  if [ -z "$run_removal_hold" ]; then
+    while IFS= read -r run_tomb_item; do
+      [ -n "$run_tomb_item" ] || continue
+      ! grep -Fqx "held $run_tomb_item" "$run_tmp/verdicts" || continue
+      run_tomb_value=$(fleet_item_value "$run_desired" "$run_tomb_item")
+      run_tomb_target=$(fleet_run_tombstone_target "$run_defs" \
+        "${run_tomb_item#plugins.}" "$run_tomb_value") || run_tomb_target=undecidable
+      [ -z "$run_tomb_target" ] || printf 'uninstall %s\n' "$run_tomb_item"
+    done <"$run_tmp/tombstones" >>"$run_tmp/removals"
+    run_removals_held=$(fleet_run_removals_over "$run_tmp/removals" \
+      "$(fleet_applied_count "$run_store" "$run_host")" "$run_fold")
+    run_cap_over=false
+    [ -z "$run_removals_held" ] || run_cap_over=true
+    fleet_alert_set "$run_store" "$run_host" removal-cap removal-cap "$run_cap_over" \
+      "over the removal cap, held whole: $(printf '%s\n' "$run_removals_held" |
+        awk '{ n[$1]++ } END { for (t in n) printf "%s%d %s", (s++ ? ", " : ""), n[t], t }')" ||
+      :
+  fi
   run_uninstalls_ok=true
   ! printf '%s\n' "$run_removals_held" | grep -q '^uninstall ' || run_uninstalls_ok=false
   printf '%s\n' "$run_removals_held" | grep -q '^prune ' ||
@@ -3909,24 +3968,10 @@ $(fleet_vcs_trailers "$run_host" scheduled/agent \
 
   # The pass's whole item set, for the sweep's retired-item rule.
   awk 'NF >= 2 { print $2 }' "$run_tmp/verdicts" | fleet_alert_items "$run_ledger"
-  # THE PLAN, not one lookup per item: every per-item read below — value,
-  # applied/ digest, review hold, revert signature, signature hold — answered
-  # once for the whole verdict list (fleet_run_item_plan), and every write
-  # queued and landed once per file after the loop (fleet_run_batch_*).
-  fleet_run_item_plan "$run_store" "$run_host" "$run_desired" "$run_tmp/verdicts" \
-    "$run_tmp/sigholds" >"$run_tmp/plan" || return $?
-  if [ "$run_state" != conflicted ]; then
+  if [ "$run_fetched" = true ] && [ "$run_state" != conflicted ]; then
     fleet_run_codex_hooks_prune "$run_tmp/plan"
   fi
-  # The host's managers, the canary verdicts and the package snapshot do not
-  # change while the loop runs, so they are asked once rather than per item.
   run_managers=$(fleet_run_package_managers "$run_fold" "$run_host")
-  : >"$run_tmp/canary-pass"
-  if [ "$run_self_canary" != true ] && [ -s "$run_tmp/canaries" ]; then
-    # shellcheck disable=SC2046 # the canary set, one host per argument
-    fleet_run_canary_passing "$run_store" "$run_wait" "$run_now" "$run_tmp/plan" \
-      $(cat "$run_tmp/canaries") >"$run_tmp/canary-pass"
-  fi
   fleet_run_apply_context_open "$run_tmp/apply-context" "$run_defs" "$run_managers" \
     "$run_tmp/plan"
   run_holds_grew=false
@@ -4009,15 +4054,17 @@ $(fleet_vcs_trailers "$run_host" scheduled/agent \
         [ -z "$(fleet_applied_digest "$run_store" "$run_host" "$run_item")" ]; then
         continue
       fi
-      if [ "$run_tomb_removal" = true ] && [ "$run_uninstalls_ok" != true ]; then
-        printf '  hold  %s — the removal set is over the cap\n' "$run_item"
-        fleet_run_runtime_hold "$run_item" 'removal cap' "$run_tmp/sigholds" || {
+      # Even a tombstone with no installed target can forget ownership.
+      if [ -n "$run_removal_hold" ] ||
+        { [ "$run_tomb_removal" = true ] && [ "$run_uninstalls_ok" != true ]; }; then
+        printf '  hold  %s — %s\n' "$run_item" "${run_removal_hold:-the removal set is over the cap}"
+        fleet_run_runtime_hold "$run_item" "${run_removal_hold:-removal cap}" "$run_tmp/sigholds" || {
           fleet_run_batch_close "$run_store" "$run_host"
           exit 65
         }
         run_holds_grew=true
         fleet_run_journal_queue "$run_store" "$run_host" "$run_item" "$run_digest" \
-          held "$run_now" removal-cap || :
+          held "$run_now" "${run_removal_hold:-removal-cap}" || :
         continue
       fi
     fi
@@ -4094,7 +4141,7 @@ $(fleet_vcs_trailers "$run_host" scheduled/agent \
     # themselves, a tombstone with nothing installed here is not a change
     # here (its `satisfied` is true whatever the canaries have seen), and a
     # plugin is never gated: plugins are always current (fleet_canary_exempt).
-    if [ "$run_self_canary" != true ] && [ -s "$run_tmp/canaries" ] &&
+    if [ "$run_canary_gated" = true ] &&
       ! fleet_canary_exempt "$run_item" &&
       { [ "$run_tombstone" != true ] || [ "$run_tomb_removal" = true ]; }; then
       # fleet_canary_gate's answer for every plan item was computed before
@@ -5177,13 +5224,8 @@ fleet_run_proposals() (
   # normal curation for this fleet (141 vs 58 standalone skills is intent, not
   # drift) and produces no proposal and no alert.
   #
-  # Each host's facts are folded once and every item is judged in one jq, the
-  # per-item loop's questions over the same data: the item universe is the
-  # sorted union of every host's items; a host whose fleet_item_value prints
-  # nothing contributes no `{host, value}` (the loop's `--argjson` refused the
-  # empty value, so it was skipped); fleet_proposal_unanimous's predicate
-  # decides; and the proposals are written as fleet_proposal_write writes them,
-  # through one batched record write.
+  # Keep one vote per enrolled host. A missing item or an unreadable host
+  # contributes null and breaks unanimity, as in fleet_proposal_unanimous.
   proposal_store=$1
   proposal_host=$2
   proposal_layers=$3
@@ -5214,10 +5256,8 @@ fleet_run_proposals() (
     # snapshots is how a plugin every host happened to have installed became
     # a fleet-wide want that no removal on any one host could undo.
     select(($item | startswith("plugins.") or startswith("skills.")) | not) |
-    [$hosts[] | .host as $h |
-      (.facts | if type == "object" then . else null end) as $f |
-      [$item | fleet_item_value($f)] as $v |
-      ($v | if length > 0 then {host: $h, value: .[0]} else empty end)] as $values |
+    [$hosts[] | (.facts | if type == "object" then . else null end) as $f |
+      {host: .host, value: ([$item | fleet_item_value($f)][0])}] as $values |
     select(($values | length) > 1 and all($values[]; .value != null) and
       ([$values[].value] | unique | length) == 1) |
     ($item | gsub("[./]"; "-")) as $slug |
@@ -5853,12 +5893,16 @@ fleet_accept_command() (
       ;;
   esac
   accept_store=$(fleet_store_path)
+  accept_lock=$(fleet_lock_path)
+  fleet_run_writer_lock_take "$accept_lock" fleet-accept || exit $?
+  trap 'fleet_lock_release "$accept_lock" "$fleet_lock_nonce_held" || :' EXIT
+  fleet_lock_signals_exit
   accept_file="$accept_store/proposals/$accept_slug.yaml"
   [ -f "$accept_file" ] || {
     printf 'roundhouse: no proposal at proposals/%s.yaml\n' "$accept_slug" >&2
     exit 66
   }
-  accept=$(fleet_record_read "$accept_file" '{}')
+  accept=$(fleet_record_read "$accept_file" '{}') || exit 65
   accept_item=$(printf '%s\n' "$accept" | jq -r '.item // empty')
   accept_to=$(printf '%s\n' "$accept" | jq -r '.to // empty')
   accept_value=$(printf '%s\n' "$accept" | jq -c '.value')
@@ -5866,44 +5910,64 @@ fleet_accept_command() (
     printf 'roundhouse: proposal %s names no item or no target layer\n' "$accept_slug" >&2
     exit 65
   }
-  # The target is store content, and it reaches a file path. It passes the same
-  # layer-path predicate the fold uses, so a proposal cannot name `../../.ssh`
-  # or a records directory and have this verb write there.
-  fleet_run_layer_path "$accept_to" || {
-    printf 'roundhouse: proposal %s targets %s, which is not a layer file\n' \
-      "$accept_slug" "$accept_to" >&2
+  # Recheck membership in the working copy, including new and split hosts.
+  [ ! -L "$accept_store/hosts" ] || exit 65
+  accept_hosts=$(fleet_ssh_render_hosts "$accept_store" | LC_ALL=C sort -u)
+  printf '%s\n' "$accept" | jq -se --arg hosts "$accept_hosts" '
+    select(length == 1) | .[0] |
+    .proposes == "move" and .to == "fleet.yaml" and (.item | type == "string") and .value != null and
+    (.from | type == "array" and length > 1) and
+    (.from | sort) == ($hosts | split("\n"))' >/dev/null || {
+    printf 'roundhouse: proposal %s is not a fleet promotion from all current hosts\n' \
+      "$accept_slug" >&2
     exit 65
   }
-  accept_split=$(fleet_item_split "$accept_item") || {
+  fleet_item_split_set "$accept_item" || {
     printf 'roundhouse: proposal %s names an unsplittable item: %s\n' \
       "$accept_slug" "$accept_item" >&2
     exit 65
   }
-  accept_category=$(printf '%s\n' "$accept_split" | sed -n 1p)
-  accept_name=$(printf '%s\n' "$accept_split" | sed -n 2p)
+  accept_category=$fleet_item_category
+  accept_name=$fleet_item_name
+  # Prepare every edit before the first write. Never erase a newer opinion,
+  # including an override in a host's directory.
+  accept_files=()
+  accept_edits=()
+  while IFS= read -r accept_from; do
+    fleet_host_name_ok "$accept_from" && [ ! -L "$accept_store/hosts/$accept_from" ] || exit 65
+    accept_found=false
+    for accept_host_file in "$accept_store/hosts/$accept_from.yaml" \
+      "$accept_store/hosts/$accept_from"/*.yaml; do
+      [ ! -L "$accept_host_file" ] || exit 65
+      [ -f "$accept_host_file" ] || continue
+      accept_doc=$(fleet_record_read "$accept_host_file" '{}') || exit 65
+      accept_edit=$(printf '%s\n' "$accept_doc" | jq -sc \
+        --arg c "$accept_category" --arg n "$accept_name" --argjson v "$accept_value" '
+          if length != 1 then error("expected one host document") else .[0] end |
+          getpath([$c, $n]) as $current |
+          if $current == null then empty
+          elif $current == $v then delpaths([[$c, $n]])
+          else error("host value changed") end') || {
+        printf 'roundhouse: proposal %s is stale for %s\n' "$accept_slug" "$accept_from" >&2
+        exit 65
+      }
+      [ -n "$accept_edit" ] || continue
+      accept_found=true
+      accept_files+=("$accept_host_file")
+      accept_edits+=("$accept_edit")
+    done
+    [ "$accept_found" = true ] || {
+      printf 'roundhouse: %s no longer carries %s\n' "$accept_from" "$accept_item" >&2
+      exit 65
+    }
+  done <<<"$accept_hosts"
   fleet_record_write "$accept_store/$accept_to" \
     "$(fleet_record_read "$accept_store/$accept_to" '{}' |
       jq -c --arg c "$accept_category" --arg n "$accept_name" \
-        --argjson v "$accept_value" 'setpath([$c, $n]; $v)')"
-  printf '%s\n' "$accept" | jq -r '(.from // [])[]' |
-    while IFS= read -r accept_from; do
-      [ -n "$accept_from" ] || continue
-      # `from[]` is store content reaching a WRITE path, exactly as `to` is —
-      # and only `to` was validated. `from: ["../../../.ssh/config"]` resolves
-      # outside the store, and the `-f` test below only limits it to
-      # overwriting an existing file with YAML.
-      fleet_host_name_ok "$accept_from" || {
-        printf 'roundhouse: proposal %s names an unusable host in from[]: %s\n' \
-          "$accept_slug" "$accept_from" >&2
-        continue
-      }
-      accept_host_file="$accept_store/hosts/$accept_from.yaml"
-      [ -f "$accept_host_file" ] || continue
-      fleet_record_write "$accept_host_file" \
-        "$(fleet_record_read "$accept_host_file" '{}' |
-          jq -c --arg c "$accept_category" --arg n "$accept_name" \
-            'delpaths([[$c, $n]])')"
-    done
+        --argjson v "$accept_value" 'setpath([$c, $n]; $v)')" || exit 65
+  for accept_index in "${!accept_files[@]}"; do
+    fleet_record_write "${accept_files[accept_index]}" "${accept_edits[accept_index]}" || exit 65
+  done
   # Acted on, so it goes. Leaving it would re-offer a promotion that has
   # already happened, and the next full pass re-proposes on its own if the
   # unanimity that produced it is somehow still true.

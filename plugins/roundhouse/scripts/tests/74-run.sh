@@ -1568,6 +1568,15 @@ YAML
     [ -z "$(find "$run_root/proposal-store/proposals" \
       -name 'promote-plugins-*' -o -name 'promote-skills-*' | head -1)" ] ||
       fail "a unanimous agent item was proposed for promotion"
+    # A missing item or unreadable host cannot turn two votes into unanimity.
+    printf '%s\n' finch >>"$run_root/proposal-tmp/hosts"
+    for run_prop_facts in 'platform: linux' 'packages: ['; do
+      printf '%s\n' "$run_prop_facts" >"$run_prop_root/hosts/finch.yaml"
+      fleet_run_proposals "$run_root/partial-store" vireo "$run_prop_root" \
+        "$run_root/proposal-tmp"
+      [ ! -e "$run_root/partial-store/proposals/promote-packages-jq-to-fleet.yaml" ] ||
+        fail "a package carried by only two of three hosts was proposed"
+    done
     # It stops at the working copy: no describe, no bookmark, no push. There is
     # no repository here at all, and seeding must not need one.
     [ ! -e "$run_store/.jj" ] ||
@@ -1913,12 +1922,35 @@ if [ -n "$fleet_fixture_yq" ]; then
     # --- fleet-accept: a promotion moves WHERE a value lives, never what it is
     fleet_record_write "$verb_store/proposals/promote-skills-tdd.yaml" \
       '{"proposes":"move","item":"skills.tdd","value":"enabled",
-        "from":["vireo"],"to":"fleet.yaml","by":"vireo",
+        "from":["vireo","wren"],"to":"fleet.yaml","by":"vireo",
         "evidence":"identical in every enrolled host file","at":"2026-08-07T00:00:00Z"}'
     fleet_record_write "$verb_store/hosts/vireo.yaml" \
       "$(fleet_record_read "$verb_store/hosts/vireo.yaml" '{}' |
         jq -c '.skills.tdd = "enabled"')"
     verb_before=$(fleet_item_digest "$(fleet_fold "$verb_store" vireo)" skills.tdd)
+    verb_refuse_promotion() {
+      verb_status=0
+      fleet_accept_command promote-skills-tdd >/dev/null 2>&1 || verb_status=$?
+      [ "$verb_status" -eq "$1" ] &&
+        [ -f "$verb_store/proposals/promote-skills-tdd.yaml" ] &&
+        ! grep -q 'tdd:' "$verb_store/fleet.yaml" &&
+        grep -q 'tdd: enabled' "$verb_store/hosts/vireo.yaml" ||
+        fail "fleet-accept did not refuse $2 before writing (exit $verb_status)"
+    }
+    fleet_record_write "$verb_store/hosts/wren.yaml" '{"skills":{"tdd":"disabled"}}'
+    verb_refuse_promotion 65 'a stale value on the last host'
+    grep -q 'tdd: disabled' "$verb_store/hosts/wren.yaml" ||
+      fail "a stale promotion erased a host edit"
+    fleet_record_write "$verb_store/hosts/wren.yaml" '{"platform":"linux"}'
+    verb_refuse_promotion 65 'a missing item on a listed host'
+    fleet_record_write "$verb_store/hosts/wren/skills.yaml" '{"skills":{"tdd":"enabled"}}'
+    fleet_record_write "$verb_store/hosts/finch/packages.yaml" '{"packages":{"jq":"enabled"}}'
+    verb_refuse_promotion 65 'a newly enrolled host missing from the proposal'
+    rm "$verb_store/hosts/finch/packages.yaml"
+    rmdir "$verb_store/hosts/finch"
+    fleet_lock_command >/dev/null
+    verb_refuse_promotion 75 'a held run lock'
+    fleet_unlock_command >/dev/null
     fleet_accept_command promote-skills-tdd >/dev/null
     [ ! -f "$verb_store/proposals/promote-skills-tdd.yaml" ] ||
       fail "an accepted proposal was left to be re-offered"
@@ -1928,6 +1960,8 @@ if [ -n "$fleet_fixture_yq" ]; then
     [ "$(fleet_record_read "$verb_store/hosts/vireo.yaml" '{}' |
       jq -r '.skills.tdd // "gone"')" = gone ] ||
       fail "the value was left behind in the host file it was promoted out of"
+    ! grep -q 'tdd:' "$verb_store/hosts/wren/skills.yaml" ||
+      fail "the value was left behind on the split host"
     [ "$(fleet_item_digest "$(fleet_fold "$verb_store" vireo)" skills.tdd)" = \
       "$verb_before" ] ||
       fail "promotion changed the item's digest, so every host would re-review it"

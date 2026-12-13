@@ -476,6 +476,18 @@ YAML
       grep -q 'outcome: held' ||
       fail "the canary still journaled held for an already-satisfied item"
 
+    # The new zero-hour wait would let the same pass use fresh evidence.
+    # A host-local refusal at that digest must take effect before the gate.
+    runjj_lib wren fleet_run_verdict_write policy.canary_wait_hours \
+      "$(fleet_item_digest "$(fleet_fold "$vireo" wren)" policy.canary_wait_hours)" \
+      pending human hold
+    runjj_out=$(runjj wren "$cli" fleet-run --fast) ||
+      fail "the held canary policy run failed: $runjj_out"
+    fleet_journal_entries "$wren" wren | jq -es '
+      any(.[]; .item == "mcp_servers.context7" and .outcome == "held") and
+      all(.[]; .item != "mcp_servers.context7" or .outcome != "satisfied")' >/dev/null ||
+      fail "a held zero-hour wait released a downstream item: $runjj_out"
+    runjj wren "$cli" fleet-review policy.canary_wait_hours pass approved >/dev/null
     runjj_out=$(runjj wren "$cli" fleet-run --fast) ||
       fail "wren's run failed on the satisfied item"
     case $runjj_out in
@@ -729,6 +741,29 @@ YAML
   [ -f "$vireo/alerts/vireo/removal-cap.yaml" ] ||
     fail "the capped run raised no removal-cap alert"
   runjj_dev_group 5
+  # A permissive cap under review cannot authorize either kind of removal.
+  fleet_applied_record "$vireo" vireo packages.gone old
+  fleet_applied_record "$vireo" vireo plugins.retired installed
+  runjj vireo "$cli" fleet-review policy.max_removals_per_run hold pending >/dev/null
+  runjj_still_owned() {
+    [ "$(fleet_applied_digest "$vireo" vireo packages.gone)" = old ] &&
+      [ "$(fleet_applied_digest "$vireo" vireo plugins.retired)" = installed ] &&
+      ! grep -q '^uninstall ' "$rjj/plugin-actions" ||
+      fail "$1 allowed a prune or a tombstone uninstall: $runjj_out"
+  }
+  runjj_out=$(runjj_tomb_run) || fail "the held policy run failed: $runjj_out"
+  runjj_still_owned 'a held removal policy'
+  runjj vireo "$cli" fleet-review policy.max_removals_per_run pass approved >/dev/null
+
+  # A failed fetch still permits local convergence, never disposal of owned items.
+  mv "$rjj/remote.git" "$rjj/remote.away"
+  runjj_out=$(runjj_tomb_run) || fail "the offline run failed: $runjj_out"
+  mv "$rjj/remote.away" "$rjj/remote.git"
+  case $runjj_out in
+    *'converged from last known'*) ;;
+    *) fail "the offline run did not exercise failed fetch: $runjj_out" ;;
+  esac
+  runjj_still_owned 'a failed fetch'
   runjj_alive_count() {
     grep -rh 'outcome: alive' "$vireo/journal/vireo" 2>/dev/null | grep -c . || true
   }
@@ -744,6 +779,8 @@ YAML
     fail "a pass whose only change was a tombstone published no heartbeat"
   grep -Fqx 'uninstall retired@test-market' "$rjj/plugin-actions" ||
     fail "the tombstone did not go through claude plugin uninstall"
+  [ -z "$(fleet_applied_digest "$vireo" vireo packages.gone)" ] ||
+    fail "the online pass did not resume pruning"
   # The cap no longer holds anything, so its CONDITION alert is cleared.
   [ ! -e "$vireo/alerts/vireo/removal-cap.yaml" ] ||
     fail "the removal-cap alert outlived its condition"

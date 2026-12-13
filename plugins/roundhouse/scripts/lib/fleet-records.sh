@@ -881,7 +881,7 @@ fleet_policy_get() {
   # is what makes it reviewable, signed and fleet-wide rather than a knob on
   # the box it governs. The caller supplies the fold, so this unit stays free
   # of jj.
-  policy_value=$(printf '%s\n' "$1" | jq -r --arg k "$2" '.policy[$k] // empty')
+  policy_value=$(printf '%s\n' "$1" | jq -r --arg k "$2" '.policy[$k] | select(. != null)')
   [ -z "$policy_value" ] || {
     printf '%s\n' "$policy_value"
     return
