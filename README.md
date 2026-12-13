@@ -78,8 +78,10 @@ explains how to tell those cases apart.
 ## Keep machines in sync
 
 [Set up a private store](https://railyard.express/start/fleet-bootstrap/)
-to share the tools and settings you want across machines. Each host checks
-the signed changes, applies eligible updates and records what happened.
+to share selected tools and settings. Sync is opt-in for each host. Installing
+Roundhouse or running inventory leaves sync off. Once enrolled, a host checks
+signed changes, applies eligible updates and records what happened when you
+run `fleet-run`. Enable scheduled runs separately with `fleet-schedule install`.
 [Trace a held update](docs/guide.md#trace-a-held-update) to see which
 setting won and what still needs attention.
 

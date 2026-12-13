@@ -1,13 +1,13 @@
 ---
 name: fleet-hosts
-description: "Add a host to the fleet or remove one, end to end: config entry, SSH reachability, the privilege lane's one-time OS approval, target prerequisites (agent harnesses, plugins, tmux/jq), and readiness verification. Use when the user says to add, enroll, onboard, remove, retire, or decommission a machine."
+description: "Add a host to the fleet or remove one, end to end: config entry, SSH reachability, optional privilege enrollment, target prerequisites (agent harnesses, plugins, tmux/jq), and readiness verification. Use when the user says to add, enroll, onboard, remove, retire, or decommission a machine."
 ---
 
 # Fleet Hosts
 
 Own the lifecycle of one fleet member at a time. Every mutating step names
-its target and gets explicit consent; the one privilege approval is its own
-consented step, never batched into silence. Resolve
+its target and gets explicit consent. A readiness check alone authorizes
+no changes. Resolve
 `SKILL_DIR` and `CLI="$SKILL_DIR/../../scripts/roundhouse"` as usual.
 
 ## Add a host
@@ -25,29 +25,25 @@ lane. Validation requires that sibling to be a configured `platform: wsl`,
 1. **Reachability** — `ssh -o BatchMode=yes <alias> 'echo ok'` through the
    login shell. Fix reachability first (`roundhouse:ssh-doctor` for macOS
    sshd faults); nothing else proceeds without it.
-2. **Config entry** — add the machine to
-   `${XDG_CONFIG_HOME:-$HOME/.config}/roundhouse/config.json` (scaffold from
-   the plugin's `config.example.json` if absent) and require
-   `"$CLI" validate-config` to pass.
-3. **Privilege lane** (consent; the one OS prompt; Linux and WSL hosts) —
-   `"$CLI" privilege-enroll HOST`: a single `sudo` password typed in the
-   terminal running the command (over `ssh -t` for a remote host). It
-   first checks that the host answers as the entry's `expected_hostname`
-   and `expected_user` (both must be configured) and refuses otherwise. The
-   approval installs a root-owned copy of the lane helper, an owner-only
-   request queue and one exact sudoers grant; after it, every privileged
-   apt action the fleet needs runs unattended. Without a terminal the
-   command does not prompt: it prints the exact command for the owner and
-   readiness reports `needs_one_time_approval` until it has run. Never ask
-   for or relay the sudo or Administrator password. The lane is on by
-   default; set `privilege_lane: "disabled"` in the machine entry to opt a
-   host out. On macOS and native Windows this step does not apply in this
-   version: readiness reports the lane as `not yet supported`, and the
-   command refuses without installing anything. The CA-certificate lane
-   (`prepare-ssh-identity`, `certify-ssh-node`, `enroll-ssh-posix`, the
-   `windows-sftp` route) is an optional high-assurance mode selected only
-   by an explicit `privilege_broker.automation_transport`; it is not part
-   of adding a host.
+2. **Config entry** — use `ROUNDHOUSE_CONFIG` or, by default,
+   `${XDG_CONFIG_HOME:-$HOME/.config}/roundhouse/config.json`. Record the
+   approved `expected_hostname` and `expected_user` and run
+   `"$CLI" validate-config`. Verify both over the configured SSH alias
+   before any remote write, including key generation or re-enrollment. Stop on
+   missing or mismatched identity. An SSH alias alone is insufficient.
+3. **Optional privilege lane** — on Linux and WSL, get separate explicit
+   consent for persistent access on this host as this user before running
+   `"$CLI" privilege-enroll HOST`. The owner approves at the OS prompt.
+   This installs a root-owned helper, an owner-only queue and a passwordless
+   sudoers grant for dispatch. Processes running as that user can request the
+   fixed apt actions unattended until revoked. Never ask for or relay a sudo
+   or Administrator password. Without approval, leave privileged work pending
+   (`needs_one_time_approval`) and continue ordinary setup.
+   `privilege_lane: "disabled"` opts out. A configured
+   `privilege_broker.automation_transport` selects the separate `legacy`
+   certificate route. In either case skip local enrollment and scheduled
+   apt actions, even with a helper present. Neither setting revokes a grant.
+   The local lane is unsupported on macOS and native Windows.
 4. **Prerequisites on the target** (consent, via the target's own managers) —
    `tmux` and `jq` through `roundhouse:fleet-update`; agent harnesses
    verified and user-authorized plugin/marketplace desired state supplied by
@@ -61,14 +57,16 @@ lane. Validation requires that sibling to be a configured `platform: wsl`,
    kept in `~/.ssh`, or a token held by a credential helper. **Never embed
    the credential in the remote URL** — a URL-embedded token replicates into
    config, logs, and every error message. Scope it to the single private
-   store repository and reuse it for nothing else; these are crown-jewel
-   secrets, since the store is a trusted-write surface on every fleet
-   machine.
-6. **Lane check** — `"$CLI" privilege-lane-status HOST OUT.json` must report
-   `ready` (or `disabled` when the host opted out; `unsupported` on macOS
-   and native Windows in this version). `drifted` means the root copy,
-   grant or queue no longer matches its identity record: run
-   `privilege-enroll` again (one more approval) rather than editing the
+   store repository and reuse it for nothing else. Keep credentials out of
+   plans, the store, logs and reports. For encrypted credential replacement,
+   follow `roundhouse:fleet-auth`. Stop if backup or atomic rename fails.
+   With explicit consent to enroll this host in the private store,
+   follow `roundhouse:fleet-agents` and run `"$CLI" fleet-add HOST` from an
+   enrolled durable sponsor. Obtain separate consent for scheduling.
+6. **Lane check** — run `"$CLI" privilege-lane-status HOST OUT.json`. Require
+   `ready` before local privilege work. Report `disabled`, `legacy`,
+   `unsupported`, `unreachable` or `needs_one_time_approval` as returned.
+   On `drifted`, get fresh consent before re-enrolling. Never edit the
    protected tree.
 7. **Browser automation** (consent; macOS and Linux hosts in the
    `browser-agents` group only) — after `roundhouse:fleet-agents` applies
@@ -95,7 +93,9 @@ Run `"$CLI" validate-config` on the sponsor and sibling. The sibling needs
 `/mnt/c/Program Files/PowerShell/7/pwsh.exe`. Use the same Roundhouse
 executor build on Windows and WSL.
 
-From an enrolled durable sponsor, run `"$CLI" fleet-add WINDOWS_NAME` to
+Verify the sibling's configured hostname and user over SSH and the native
+Windows identity separately. With consent for the Windows enrollment,
+use an enrolled durable sponsor to run `"$CLI" fleet-add WINDOWS_NAME` to
 create the Windows instance's separate store and key on the sibling. Log
 in interactively as the configured Windows user, open the sibling's WSL
 distro, and run `"$CLI" fleet-run --fast --with-windows`. This collects
@@ -103,22 +103,32 @@ native inventory and reports items that need Windows changes as held.
 
 ## Remove a host
 
-Order matters: clean up over SSH while access still works, revoke second.
+Before cleanup, check the shared roster and identify every sponsored
+ephemeral host. Removal cascades to those leaves. Confirm the full scope
+with the user and stop if any leaf must remain. For a lost or compromised
+host, revoke access promptly and report unreachable cleanup as outstanding.
 
-1. **Target-side cleanup** (consent) — while still enrolled: remove or
-   transfer any live work (worktrees, running sessions — check before
-   touching); optionally uninstall the fleet plugins on the target; remove
-   enrolled artifacts via the enroll scripts' own uninstall/revoke paths
-   (never raw deletion of the protected trees).
-2. **Revoke trust** — remove the privilege lane on the departing host:
-   `sudo /usr/local/libexec/roundhouse-lane/privilege-lane revoke`, one
-   local approval; it removes the grant, the root copy and the queue and
-   keeps the journal. A host on the optional CA lane follows
-   `"$SKILL_DIR/../../references/windows-sftp.md"` instead.
+1. **Target-side cleanup** — while access still works, stop the retiring
+   host's scheduled runs with `"$CLI" fleet-schedule uninstall` if managed.
+   Check live work and get consent before transferring sessions, removing
+   worktrees or uninstalling plugins. Keep the CLI available for revocation.
+2. **Retire shared membership** — for a store member, run
+   `"$CLI" fleet-remove HOST` on a remaining durable sponsor. Review the
+   `trust/signers.yaml` diff for the host and its sponsored leaves.
+   Verify that no stale `joins/<host>.yaml` requests remain for any of them
+   before the next full pass. Review other pending changes before
+   `fleet-run --fast`, which can also apply and publish them. Verify the
+   published roster and peer uptake. Report any pending propagation.
+3. **Revoke trust** — for each affected host with a local privilege grant,
+   have the owner run
+   `sudo /usr/local/libexec/roundhouse-lane/privilege-lane revoke` before
+   dropping SSH access. This removes the grant, root copy and queue and
+   keeps the journal. For a certificate broker use the platform's enrolled
+   revocation procedure (see `references/ssh-automation-identity.md` or
+   `references/windows-sftp.md`).
    **Revoke the store credential alongside SSH trust**:
-   delete the host's deploy key or token at the remote in the same step, so
-   a decommissioned machine loses store write access exactly when it loses
-   SSH trust.
+   revoke each retiring host’s deploy key or token at the remote and verify
+   that the revoked credential no longer grants access.
    **Browser-agents revocation** (host ran `agentcookie`), in this order:
    - remove the host's peer and every alias from each source and sink;
    - rotate any shared key;
@@ -134,9 +144,9 @@ Order matters: clean up over SSH while access still works, revoke second.
    other auth artifact previously synced to the retired host as
    `needs-rotation`, and keep each entry open until the owner confirms it is
    rotated. List names only, never values.
-3. **Config removal** — delete the machine entry, re-run
+4. **Config removal** — delete the machine entry, re-run
    `"$CLI" validate-config`, and drop the host from any groups.
-4. **Report** — if the entry shares a `physical_host` with others, say so
+5. **Report** — if the entry shares a `physical_host` with others, say so
    (removing one environment does not remove the hardware or its siblings).
    State what was removed, what was revoked, and any residual
    state deliberately left on the machine (an unenrolled box keeps its own
@@ -150,8 +160,8 @@ not a machine image: the store cannot restore secrets, per-machine auth, or
 SSH identity. **Read first** — show the full delta before touching
 anything. Then, in this order:
 
-1. **Enrollment** — run the add-a-host flow above for X: config entry and
-   the privilege lane's one approval.
+1. **Enrollment** — run the add-a-host flow above for X through step 4.
+   Verify identity afresh and get separate consent for any privilege grant.
 2. **Store credentials** — provision X's own store credential (step 5
    above), never reusing another host's.
 3. **Materialize file-carried surfaces** — skills, agents, hooks, and
@@ -174,12 +184,11 @@ run `fleet-verify-remote`, fetch the published enrollment head, rerun
 
 ## Boundaries
 
-- One host per invocation; a fleet-wide sweep is `fleet-readiness` /
-  `fleet-agents` territory.
+- One named host per invocation, including its approved retirement cascade.
+  Use `fleet-readiness` or `fleet-agents` for fleet-wide sweeps.
 - Never generate SSH keys anywhere but the host they identify; never move a
   private key between machines; the CSR is public-only by construction.
-- Privilege enrollment always gets its own explicit consent naming the exact
-  host, even inside a larger add flow: it is the one OS prompt, and nothing
-  else in the lifecycle needs one.
+- Never infer consent to enroll, restore or grant persistent privileges from
+  a join request, an old roster entry or a request to check readiness.
 - `railyard:setup` delegates per-host work here during first-run setup;
   this skill is also directly invocable any time after.
