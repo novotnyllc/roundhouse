@@ -87,6 +87,7 @@ results_dir=$state_dir/results
 journal_dir=$state_dir/journal
 journal_path=$journal_dir/events.log
 lock_dir=$state_dir/lock
+enrollment_pending=$state_dir/enrollment-pending
 
 fixture_mode() { [ -n "$fixture_root" ]; }
 
@@ -285,9 +286,8 @@ parse_identity() {
   [ "$id_plugin_root" = - ] || valid_abs_dir "$id_plugin_root" || return 1
   [ "$id_owner_uid" != "$(protected_uid)" ] || fixture_mode || return 1
 }
-# The identity has no activation flag: the canary runs synchronously under
-# the same sudo and an EXIT trap rolls everything back, so a half-activated
-# lane never exists.
+# Enrollment keeps a separate pending marker until the canary and journal
+# succeed. A crash can leave a complete identity before either step.
 render_identity() {
   # render_identity HOST PLATFORM UID NAME PLUGIN-ROOT MARKETPLACE PLUGIN VERSION SHA ENROLLED
   record 'lane-identity|1' "host-id|$1" "platform|$2" "owner-uid|$3" "owner-name|$4" \
@@ -430,7 +430,7 @@ lane_state() {
   # identity it read stays visible.
   st_detail=
   st_state=drifted
-  local platform d
+  local platform d binding
   platform=$(platform_boundary)
   case $platform in
     linux|wsl) ;;
@@ -450,6 +450,17 @@ lane_state() {
   fi
   if [ "$(sha256_file "$installed_script")" != "$id_sha256" ]; then
     st_detail='installed lane script digest differs from identity'; return 0
+  fi
+  # The owner can stat this marker even though the lock contents are private.
+  if [ -e "$enrollment_pending" ] && [ "${1:-}" != lane.probe.v1 ]; then
+    st_detail='enrollment pending or interrupted; retry enrollment after the current attempt ends'
+    return 0
+  fi
+  # The plugin can be newer than the protected copy. Check the enrolled
+  # helper's protocol too, before reporting the lane ready.
+  if ! binding=$("$installed_script" request --check-binding 2>/dev/null) || [ "$binding" != 'lane-binding|1' ]; then
+    st_detail='enrolled helper lacks request binding; re-enrollment required'
+    return 0
   fi
   if ! grant_present; then st_detail='sudoers grant missing or altered'; return 0; fi
   if [ ! -d "$ingress_dir" ] || [ -L "$ingress_dir" ] || [ "$(file_uid "$ingress_dir")" != "$id_owner_uid" ] ||
@@ -573,6 +584,10 @@ enroll_command() {
   # previous working installation when there was one (the owner's single
   # approval must survive a failed refresh), to nothing on a first attempt.
   backup_enrollment
+  # Survive a killed enrollment and reclamation of its stale lock. A failed
+  # retry cannot prove that the installation it restored ever passed a canary.
+  enroll_recovery=false
+  if [ -e "$enrollment_pending" ]; then enroll_recovery=true; else : >"$enrollment_pending"; fi
   trap 'rollback_enrollment; release_lock' EXIT
   (umask 022; mkdir -p "$libexec_dir" "$claims_dir" "$results_dir" "$journal_dir") ||
     die 74 'enroll: cannot create the lane directories'
@@ -617,6 +632,7 @@ enroll_command() {
     return 74
   fi
   trap 'release_lock' EXIT
+  rm -f "$lock_dir/probe" "$enrollment_pending"
   discard_enrollment_backup
   record 'lane-enrollment|1' 'state|enrolled' 'reason|one_time_approval_complete' "platform|$platform" \
     "host-id|$host" "owner-uid|$owner_uid" "owner-name|$owner" "lane-version|$version" "lane-sha256|$sha" \
@@ -724,6 +740,8 @@ rollback_enrollment() {
   if [ "$enroll_previous" = true ] && [ -n "$enroll_previous_ingress_uid" ] && [ -d "$ingress_dir" ]; then
     chown "$enroll_previous_ingress_uid" "$ingress_dir" 2>/dev/null || :
   fi
+  rm -f "$lock_dir/probe"
+  if [ "$enroll_recovery" = false ]; then rm -f "$enrollment_pending"; fi
 }
 discard_enrollment_backup() {
   rm -f "$installed_script.previous" "$identity_path.previous" "$sudoers_path.previous"
@@ -737,7 +755,7 @@ revoke_command() {
     guard_lane && take_lock || die 75 'revoke: a dispatch is running; retry when it has finished'
     trap 'release_lock' EXIT
   fi
-  rm -f "$sudoers_path" "$installed_script" "$identity_path"
+  rm -f "$sudoers_path" "$installed_script" "$identity_path" "$enrollment_pending"
   rm -rf "$ingress_dir" "$claims_dir" "$results_dir"
   [ ! -d "$journal_dir" ] || printf 'event|%s|revoke|-|-|-|revoked|lane_removed|-|-\n' "$(now)" >>"$journal_path"
   record 'lane-revocation|1' 'state|revoked' 'reason|grant_script_identity_and_queue_removed' \
@@ -848,10 +866,16 @@ dispatch_command() {
   if [ -e "$lock_dir/probe" ]; then
     # The enrolling process owns the directory. Never drain unrelated work,
     # even if it arrives between the positive dispatch and the probe.
+    local holder start
+    read -r holder <"$lock_dir/pid" && [[ $holder =~ ^[1-9][0-9]*$ ]] &&
+      read -r start <"$lock_dir/start" && [ -n "$start" ] &&
+      [ "$(process_start "$holder")" = "$start" ] ||
+      die 74 'dispatch: interrupted enrollment; re-enroll before dispatch'
     read -r probe_id <"$lock_dir/probe" && valid_request_id "$probe_id" ||
       die 75 'dispatch: invalid enrollment probe'
     set -- "$ingress_dir/$probe_id.request"
   else
+    [ ! -e "$enrollment_pending" ] || die 74 'dispatch: re-enrollment required'
     take_lock || die 75 'dispatch: another dispatch holds the lane lock'
     trap 'release_lock' EXIT
     trap 'exit 1' HUP INT TERM
@@ -1127,7 +1151,7 @@ request_command() {
   [ -n "$action" ] || die 64 'request: ACTION is required'
   valid_uint "$wait_seconds" && [ "$wait_seconds" -le 3600 ] || die 64 'request: --wait must be 0..3600 seconds'
   platform=$(platform_boundary)
-  lane_state
+  lane_state "$action"
   state=$st_state
   # Check the actual session before writing to ingress. A scheduled host
   # without an inventory has only the enrolled identity to compare.
@@ -1577,7 +1601,19 @@ check_enrollment_and_locks() (
   render_request "$id" test-host "$(id -u)" plan-0123456789abcdef "$(sha256_text plan)" 3 apt.update-metadata.v1 - - - - \
     "$(now)" "$(( $(now) + 600 ))" >"$ingress_file"
   cp "$ingress_file" "$root/queued"
+  # Simulate an interrupted canary. Dispatch cannot complete enrollment.
+  # A failed retry must preserve the hold even after reclaiming the lock.
+  mkdir "$lock_dir"
+  printf '999999\n' >"$lock_dir/pid"
+  printf 'gone\n' >"$lock_dir/start"
+  printf 'request-%s\n' "$(random_hex 32)" >"$lock_dir/probe"
+  : >"$fixture_state/enrollment-pending"
   for failure in enrollment ''; do
+    rc=0; out=$("$lane" status) || rc=$?
+    [ "$rc" -eq 74 ] && grep -Fqx 'state|drifted' <<<"$out" ||
+      self_fail "interrupted enrollment reported ready: $out"
+    rc=0; "$installed" dispatch >/dev/null 2>&1 || rc=$?
+    [ "$rc" -eq 74 ] || self_fail "interrupted enrollment allowed dispatch (rc $rc)"
     rc=0; out=$(ROUNDHOUSE_LANE_FIXTURE_FAIL_JOURNAL="$failure" "$lane" enroll --host-id test-host --owner "$(id -un)") || rc=$?
     if [ -n "$failure" ]; then
       [ "$rc" -eq 74 ] && grep -Fqx 'reason|journal_write_failed' <<<"$out" || self_fail "refresh rollback: $out"
@@ -1595,6 +1631,7 @@ check_enrollment_and_locks() (
   # Even the reserved filename cannot turn an enrollment probe into apt.
   mkdir "$lock_dir"
   printf '%s\n' "$$" >"$lock_dir/pid"
+  process_start "$$" >"$lock_dir/start"
   id=request-$(random_hex 32)
   printf '%s\n' "$id" >"$lock_dir/probe"
   render_request "$id" test-host "$(id -u)" plan-0123456789abcdef "$(sha256_text plan)" 3 apt.update-metadata.v1 - - - - \
@@ -1602,7 +1639,7 @@ check_enrollment_and_locks() (
   "$installed" dispatch >/dev/null
   grep -Fqx 'reason|enrollment_probe_required' "$fixture_state/results/$id.result" && [ ! -s "$root/apt.log" ] ||
     self_fail 'a mutation substituted for the enrollment probe executed'
-  rm -f "$lock_dir/probe"
+  rm -f "$lock_dir/probe" "$lock_dir/start"
   # A live holder may still be between the pid and start writes. Neither
   # a missing nor a just-truncated start file is evidence of pid reuse.
   for operation in dispatch revoke; do
@@ -1625,6 +1662,14 @@ check_enrollment_and_locks() (
   done
   take_lock && [ "$(cat "$lock_dir/pid")" = "$$" ] || self_fail 'guard holder failed to reclaim'
   release_lock
+  # A matching identity digest alone cannot establish protocol support.
+  local identity=${installed%/*}/lane.identity
+  printf '#!/bin/sh\nexit 64\n' >"$installed"
+  sed "s/^lane-sha256|.*/lane-sha256|$(sha256_file "$installed")/" "$identity" >"$identity.old"
+  mv "$identity.old" "$identity"
+  rc=0; out=$("$lane" status) || rc=$?
+  [ "$rc" -eq 74 ] && grep -Fqx 'state|drifted' <<<"$out" && grep -Fq 're-enrollment required' <<<"$out" ||
+    self_fail "incompatible protected helper was not held: $out"
 )
 check_rejection() {
   # check_rejection INSTALLED ROOT REASON HOST OWNER ACTION PACKAGE VERSION CREATED EXPIRES
