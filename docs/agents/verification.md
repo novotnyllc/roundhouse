@@ -19,13 +19,14 @@ plugin changes.
 
 ## POSIX gates
 
-1. **Syntax** — `bash -n` on every shipped Bash script:
+1. **Syntax** — run `bash -n` on the Bash entry points and sourced units.
+   This local check also covers `roundhouse-trustd` and `select-sections`.
 
    ```sh
    for s in roundhouse certify-ssh-node collect-posix enroll-privilege-posix \
            enroll-ssh-posix git-merge-plugin-version launcher-install preflight \
            prepare-ssh-identity privilege-broker-posix privilege-lane-posix \
-           select-sections test-roundhouse update-integrity; do
+           roundhouse-trustd select-sections test-roundhouse update-integrity; do
      bash -n "plugins/roundhouse/scripts/$s"
    done
    for s in plugins/roundhouse/scripts/lib/*.sh plugins/roundhouse/scripts/tests/*.sh; do
@@ -39,7 +40,7 @@ plugin changes.
 2. **Lint** — `shellcheck --extended-analysis=false --severity=warning -x -P SCRIPTDIR`
    (Linux job only; shellcheck 0.10+, pinned to 0.11.0 in CI — with data-flow
    analysis on, the one-program lint of `test-roundhouse` needs ~17 GB)
-   on the five substantial scripts: `roundhouse`, `collect-posix`,
+   on these six scripts — `roundhouse`, `collect-posix`,
    `launcher-install`, `privilege-lane-posix`, `test-roundhouse`, `update-integrity`. `-x` follows the `# shellcheck
    source=` directives, so `lib/` and `tests/` are analysed as part of the
    program that sources them rather than as standalone fragments.
@@ -152,10 +153,16 @@ ROUNDHOUSE_TEST_TIER=jj ROUNDHOUSE_REQUIRE_REAL_JJ=true \
   plugins/roundhouse/scripts/test-roundhouse
 ```
 
+To reproduce CI locally, put the pinned binaries first on `PATH` for the test
+process. The bookmark regression fixture expects `jj` to refuse a sideways
+move. Version 0.48 allows it with a warning, so that test fails there.
+
 The Windows collector, executor and scheduler fixtures run under `pwsh`
 wherever it is on PATH, as it is on both runner images, and skip silently
 otherwise. The `sections` jobs set `ROUNDHOUSE_REQUIRE_PWSH=true`, so a
-runner without `pwsh` fails the suite instead of dropping them. The driver
+runner without `pwsh` fails the suite instead of dropping them. Use standalone
+PowerShell for local tests. The fixtures narrow `PATH`, which can leave
+the .NET global tool unable to find `dotnet`. The driver
 also drops inherited `FNM_*` (from `fnm env`), which would otherwise point
 the npm and Node runtime fixtures at the operator's own fnm default.
 
@@ -169,5 +176,5 @@ executor verification against a generated executor requirement.
 ## Before committing
 
 - Keep skills usable by both Codex and Claude Code.
-- Validate JSON manifests and skill frontmatter — gates 5 and the manifest
-  parse above catch this, but do not push and wait for CI to tell you.
+- Check skill frontmatter against gate 5 and parse both plugin manifests
+  with `jq empty plugins/roundhouse/.{claude,codex}-plugin/plugin.json`.

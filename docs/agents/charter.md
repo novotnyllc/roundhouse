@@ -1,33 +1,34 @@
 # Charter and boundaries
 
-Roundhouse keeps the machines and infrastructure serviceable — the shop where
-the engines are maintained so the yard can run them. It never decides,
-routes, or executes delivery work; it makes sure every host and device is
-ready when work arrives.
+Roundhouse administers the operator’s machines and reports which prerequisites
+they meet. It works independently of a dispatcher.
 
 ## Belongs here
 
-Administering the operator's own machines and infrastructure —
+- **Readiness** — `fleet-readiness` combines inventory, project, agent and
+  authentication evidence for a requested task. The CLI preflight is one
+  input to [that assessment](../guide.md#check-a-specific-task).
+- **Host lifecycle** — `fleet-hosts` adds, restores or removes one machine.
+  Shared store enrollment and certificate-based transport are separate
+  choices. `railyard:setup` can call this skill during onboarding.
+- **Inventory and parity** — `fleet-inventory` takes read-only snapshots.
+  `fleet-agents` manages runtimes, plugins, skills and desired state.
+  `fleet-projects` checks repositories and saved projects. `fleet-auth`
+  checks authentication artifacts and native sessions.
+- **Updates** — `fleet-update` handles packages, Node and update schedules.
+  [Agent Utilities](https://github.com/novotnyllc/agent-utilities) provides
+  optional chezmoi integration through `fleet-chezmoi`.
+- **Connections** — `remote-mac` and `ssh-doctor` handle remote administration
+  and diagnosis. See [transports and privileged lanes](transports.md).
+  `mcp-shim` connects Codex and Claude Code to desktop MCP servers that
+  may go offline when an app closes.
 
-- *Readiness* — `fleet-readiness` synthesizes go/no-go from the narrow skills
-  below; it is what `railyard:orchestrate` consults before dispatch.
-- *Host lifecycle* — `fleet-hosts` adds or removes one machine end to end
-  (config, certificate enrollment/revocation, target prerequisites,
-  readiness); `railyard:setup` delegates here during onboarding.
-- *Inventory and parity* — `fleet-inventory` (read-only snapshots),
-  `fleet-agents` (harness runtimes, plugins, skills, capabilities),
-  `fleet-projects` (checkouts and saved projects), `fleet-auth` (credential
-  artifacts).
-- *Baselines* — `fleet-update` (packages and tools such as tmux and jq).
-  Optional chezmoi cooperation is `agent-utilities:fleet-chezmoi`.
-- *Transport and privileged lanes* — see
-  [transports](transports.md).
 ## Belongs elsewhere
 
-Deciding what work runs and where:
-[`railyard`](https://novotnyllc.github.io/railyard/) owns routing, delivery,
-orchestration, placement, and review gates — Roundhouse keeps no model or
-reasoning-effort policy and feeds its placement decisions. Craft skills are maintained outside Roundhouse.
+[Railyard](https://railyard.express/) owns work placement,
+delivery, model selection and review gates. Its orchestrator uses Roundhouse
+to check candidate hosts before dispatch. Fleet membership alone grants no
+authority to transfer data or run work.
 
-Scope discipline inside the plugin follows the same rule: reuse existing
-chezmoi and package-manager commands instead of reimplementing them.
+Use each tool’s own manager to install or change it. Keep general-purpose
+craft skills outside Roundhouse.
