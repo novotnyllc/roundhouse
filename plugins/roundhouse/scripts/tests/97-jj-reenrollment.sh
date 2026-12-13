@@ -72,6 +72,10 @@ SH
     mkdir -p "$node_bin"
     cat >"$node_bin/roundhouse" <<'SH'
 #!/usr/bin/env bash
+if [ "$1" = fleet-enroll ] && [ -n "${ROUNDHOUSE_REENROLL_FAIL_ENROLL:-}" ]; then
+  : >"$ROUNDHOUSE_REENROLL_FAIL_ENROLL"
+  exit 65
+fi
 exec "$ROUNDHOUSE_REENROLL_CLI" "$@"
 SH
     chmod 755 "$node_bin/roundhouse"
@@ -236,10 +240,45 @@ JSON
         printf '%s\n' "$join_public" >"$join_key.pub"
         jq --arg key "$join_public" '.key = $key' <<<"$join_request" >"$join_path"
       done
+      # A full pass continues after an unverified hint. Fail once during
+      # preparation and once after installation, then publish as it would.
+      printf 'groups: [durable]\n# local edit\n' >"$hub_store/hosts/joiner.yaml"
+      cp "$hub_store/hosts/joiner.yaml" "$reenroll_root/before-facts"
+      cp "$join_path" "$reenroll_root/before-join"
+      for failure in facts commit; do
+        (
+          case $failure in
+            facts) fleet_enroll_seed_host_facts() { : >"$reenroll_root/failed-facts"; return 1; } ;;
+            commit) fleet_enroll_commit() { : >"$reenroll_root/failed-commit"; return 65; } ;;
+          esac
+          fleet_enroll_process_joins "$hub_store" hub
+        )
+        [ -f "$reenroll_root/failed-$failure" ] &&
+          cmp -s "$join_path" "$reenroll_root/before-join" &&
+          cmp -s "$hub_store/hosts/joiner.yaml" "$reenroll_root/before-facts" &&
+          cmp -s "$hub_store/trust/signers.yaml" "$reenroll_root/before-add" ||
+          fail "a failed $failure step left partial enrollment or lost working-copy edits"
+      done
+      fleet_run_publish "$hub_store" hub scheduled/agent 'join failure' -
+      "$REAL_GIT" -C "$hub_remote" show main:trust/signers.yaml >"$reenroll_root/after-failure"
+      cmp -s "$reenroll_root/before-add" "$reenroll_root/after-failure" ||
+        fail "the pass published a grant after enrollment failed"
       fleet_enroll_process_joins "$hub_store" hub
       [ ! -e "$join_path" ] && [ -f "$join_identity" ] &&
         [ "$(yq -r '.durable.joiner.key' "$hub_store/trust/signers.yaml")" = "$join_public" ] ||
         fail "matching join did not consume the request and enroll the verified key"
+
+      # A lost push reply must stop the full pass before its ordinary finish.
+      (
+        cp "$reenroll_root/before-join" "$join_path"
+        fleet_enroll_join_pending() { return 0; }
+        fleet_enroll_add() { return 75; }
+        uncertain=0
+        (fleet_enroll_process_joins "$hub_store" hub || :; : >"$reenroll_root/retried") || uncertain=$?
+        [ "$uncertain" -eq 75 ] && [ ! -e "$reenroll_root/retried" ] ||
+          fail "uncertain publication was treated as a failed proof"
+        rm "$join_path"
+      )
     )
 
     # First add proves the new bootstrap against a host with no identity and
@@ -257,6 +296,25 @@ JSON
       fail "fresh bootstrap did not persist the pinned fleet domain"
     printf '%s\n' "$reenroll_first" | grep -Fq 'unverified over the SSH lane' ||
       fail "initial add did not guide the operator after an inconclusive posture probe"
+
+    # The bookmark is aligned, but the working copy contains unpublished
+    # content. Neither bootstrap nor the post-fetch move may leave it behind,
+    # even after an empty enrollment child has been created on top of it.
+    printf 'unpublished\n' >"$node_store/local-edit"
+    node_tip=$(fleet_vcs_head_origin "$node_store")
+    for position in edited child; do
+      [ "$position" = edited ] || jj -R "$node_store" new >/dev/null
+      node_before=$(jj -R "$node_store" log -r @ --no-graph -T commit_id)
+      if [ "$position" = edited ] && "$cli" fleet-add mac-studio >/dev/null 2>&1; then
+        fail "bootstrap moved off the edited working copy"
+      fi
+      if fleet_enroll_seed_main "$node_store" "$node_tip" >/dev/null 2>&1; then
+        fail "seeding abandoned unpublished work ($position)"
+      fi
+      [ "$(jj -R "$node_store" log -r @ --no-graph -T commit_id)" = "$node_before" ] &&
+        [ "$(cat "$node_store/local-edit")" = unpublished ] ||
+        fail "recipient working-copy contents changed ($position)"
+    done
 
     # Retire through the real verb, then wipe only the remote store. Identity
     # survives, matching the mac-studio failure; the next add is the sanctioned
@@ -276,6 +334,44 @@ JSON
         fleet_enroll_process_joins "$hub_store" hub
       )
       [ ! -e "$reenroll_root/replayed" ] || fail "a join replay reached enrollment for an $state member"
+      # The receipt stub marks any attempt to spend the one-use authority.
+      # Validate the target and every leaf before the first destructive step.
+      (
+        fleet_trust_authority_receipt_verify_and_consume() { : >"$reenroll_root/consumed"; }
+        roster="$hub_store/trust/signers.yaml"
+        cp "$roster" "$reenroll_root/$state-roster"
+        for invalid in pending mismatched duplicate malformed leaf ambiguous diverged repeated; do
+          if [ "$state" = active ]; then
+            [ "$invalid" != repeated ] || continue
+          else
+            [ "$invalid" = repeated ] || continue
+          fi
+          cp "$reenroll_root/$state-roster" "$roster"
+          case $invalid in
+            pending) yq -i 'del(.durable["mac-studio"])' "$roster" ;;
+            mismatched) yq -i '.durable["mac-studio"].principal = "mac-studio@other.invalid"' "$roster" ;;
+            duplicate) yq -i '.ephemeral["mac-studio"] = .durable["mac-studio"]' "$roster" ;;
+            malformed) yq -i '.durable["mac-studio"].key = "ssh-ed25519 AAAAfake"' "$roster" ;;
+            leaf) yq -i '.ephemeral.leaf.principal = "other@fleet.example.invalid"' "$roster" ;;
+            ambiguous) printf '\n---\n{}\n' >>"$roster" ;;
+          esac
+          cp "$roster" "$reenroll_root/rejected"
+          if (
+            if [ "$invalid" = diverged ]; then
+              fleet_vcs_heads_local() { printf 'first\nsecond\n'; }
+            fi
+            fleet_remove_command mac-studio --burn --authority-receipt fixture
+          ) >/dev/null 2>&1; then
+            fail "retirement accepted $invalid membership"
+          fi
+          [ ! -e "$reenroll_root/consumed" ] && cmp -s "$roster" "$reenroll_root/rejected" &&
+            [ -f "$hub_store/joins/mac-studio.yaml" ] && [ -f "$hub_store/joins/leaf.yaml" ] &&
+            { [ "$state" = retired ] || { [ -f "$hub_store/hosts/mac-studio.yaml" ] &&
+              [ ! -d "$hub_store/lineage" ]; }; } ||
+            fail "rejected retirement ($invalid) changed a file or spent authority"
+        done
+        cp "$reenroll_root/$state-roster" "$roster"
+      )
       if [ "$state" = active ]; then
         "$cli" fleet-remove mac-studio >/dev/null
         [ ! -e "$hub_store/joins/mac-studio.yaml" ] && [ ! -e "$hub_store/joins/leaf.yaml" ] ||
@@ -470,6 +566,63 @@ JSON
       "$hub_store/hosts/native-win.yaml"
     operated_desired=$(fleet_enroll_commit "$hub_store" hub 'set Windows fixture item')
     fleet_vcs_publish "$hub_store" "$operated_desired"
+
+    (
+      # A replacement has a fresh home on the configured SSH alias. A failed
+      # bootstrap leaves a readable public key, which alone grants no authority.
+      replacement="$reenroll_root/replacement"
+      mkdir -p "$replacement/.config/roundhouse" "$replacement/.ssh"
+      cp -R "$node_home/.codex" "$replacement/.codex"
+      cp "$node_home/.config/roundhouse/config.json" "$replacement/.config/roundhouse/"
+      export ROUNDHOUSE_REENROLL_NODE_HOME="$replacement"
+      roster="$hub_store/trust/signers.yaml"
+      fleet_enroll_keygen "$reenroll_root/orphan"
+      fleet_enroll_block "$roster" ephemeral orphan "$(jq -cn \
+        --arg key "$(fleet_signer_entry "$reenroll_root/orphan.pub")" \
+        '{key:$key, principal:"orphan@fleet.example.invalid", sponsor:"departed"}')"
+      old_key=$(yq -r '.durable["mac-studio"].key' "$roster")
+      old_generation=$(yq -r '.generation' "$roster")
+      old_head=$(fleet_vcs_heads_local "$hub_store")
+      cp "$roster" "$reenroll_root/before-rebuild"
+      printf 'pending\n' >"$hub_store/joins/mac-studio.yaml"
+      replacement_pub="$replacement/.ssh/roundhouse_node_ed25519.pub"
+      if ROUNDHOUSE_CONFIG="$reenroll_root/wrong-sibling.json" "$cli" fleet-reconstitute mac-studio >/dev/null 2>&1; then
+        fail "reconstitution accepted the wrong user"
+      fi
+      [ ! -e "$replacement_pub" ] || fail "reconstitution minted a key before checking the SSH user"
+      (
+        ssh() {
+          case "${!#}" in
+            *'-Y sign -n roundhouse-enroll'*) printf 'invalid proof\n' ;;
+            *) "$tmp/bin/ssh" "$@" ;;
+          esac
+        }
+        if fleet_reconstitute_command mac-studio >/dev/null 2>&1; then
+          fail "reconstitution accepted a failed possession proof"
+        fi
+      )
+      [ -f "$replacement_pub" ] && [ ! -e "$replacement/.config/roundhouse-custom/identity.yaml" ] ||
+        fail "the possession proof did not gate replacement bootstrap"
+      if ROUNDHOUSE_REENROLL_FAIL_ENROLL="$reenroll_root/bootstrap-failed" \
+        "$cli" fleet-reconstitute mac-studio >/dev/null 2>&1; then
+        fail "reconstitution used the key from a failed bootstrap"
+      fi
+      [ -f "$reenroll_root/bootstrap-failed" ] && [ -s "$replacement_pub" ] &&
+        [ -f "$hub_store/joins/mac-studio.yaml" ] &&
+        cmp -s "$roster" "$reenroll_root/before-rebuild" &&
+        [ -z "$(find "$hub_store/lineage" -name '*-rebuild.yaml')" ] ||
+        fail "reconstitution changed enrollment evidence before successful bootstrap"
+      "$cli" fleet-reconstitute mac-studio >/dev/null
+      [ "$(yq -r '.durable["mac-studio"].key' "$roster")" = "$(fleet_signer_entry "$replacement_pub")" ] &&
+        [ "$(yq -r '.retired["mac-studio"].key' "$roster")" = "$old_key" ] &&
+        [ "$(yq -r '.ephemeral.orphan.sponsor' "$roster")" = mac-studio ] &&
+        [ "$(yq -r '.generation' "$roster")" = "$((old_generation + 1))" ] &&
+        [ "$(fleet_vcs_heads_local "$hub_store")" = "$old_head" ] &&
+        [ ! -e "$hub_store/joins/mac-studio.yaml" ] &&
+        [ -n "$(find "$hub_store/lineage" -name '*-mac-studio-rebuild.yaml')" ] ||
+        fail "verified rebuild did not make a single unpublished roster transition"
+    )
+
     jq 'del(.machines["invalid-win"])' "$ROUNDHOUSE_CONFIG" >"$reenroll_root/operated-run.json"
     chmod 600 "$reenroll_root/operated-run.json"
     operated_status=0
