@@ -987,6 +987,69 @@ for auth_fault in backup rename unsafe; do
   )
 done
 
+# Interrupt the waiting installer as the same-directory rename completes.
+# The rollback rename must be allowed to run without a second signal.
+for auth_fault in signal-existing signal-absent restore-failed retrieve-absent verify-absent; do
+  (
+    # shellcheck source=../lib/host.sh
+    . "$script_dir/lib/host.sh"
+    # shellcheck source=../lib/plan-apply.sh
+    . "$script_dir/lib/plan-apply.sh"
+    HOME="$tmp/auth-fault-$auth_fault"
+    mkdir "$HOME"
+    case $auth_fault in
+      signal-existing|restore-failed)
+        cp "$tmp/auth-before-failed-verify" "$HOME/.test-auth"
+        chmod 400 "$HOME/.test-auth" ;;
+      retrieve-absent) op() { : >"$HOME/retrieved"; return 1; } ;;
+    esac
+    auth-check() { : >"$HOME/verified"; return 1; }
+    mv() {
+      case $auth_fault in
+        signal-*|restore-failed)
+          if [ ! -e "$HOME/moved" ]; then
+            bash -c 'mv "$@" && : >"$HOME/moved" && kill -TERM "$PPID"' bash "$@"
+            return
+          fi
+          [ "$auth_fault" != restore-failed ] || return 1 ;;
+      esac
+      command mv "$@"
+    }
+    auth_rc=0
+    # Capture the EXIT trap as well as the operation on Bash 3.2.
+    (
+      exec >"$HOME/output" 2>&1
+      execute_plan_operation "$tmp/auth-operation.json" "$tmp/config.json" test-host
+    ) || auth_rc=$?
+    [ "$auth_rc" = 70 ] || fail "auth $auth_fault returned $auth_rc"
+    if grep -Fq -f "$OP_SECRET_FILE" -f "$tmp/auth-before-failed-verify" "$HOME/output"; then
+      fail "auth $auth_fault exposed credential bytes"
+    fi
+    case $auth_fault in
+      retrieve-absent) [ -e "$HOME/retrieved" ] || fail "auth retrieval failure was not exercised" ;;
+      verify-absent) [ -e "$HOME/verified" ] || fail "auth verification failure was not exercised" ;;
+      *) [ -e "$HOME/moved" ] && [ ! -e "$HOME/verified" ] ||
+        fail "auth $auth_fault did not interrupt at replacement" ;;
+    esac
+    case $auth_fault in
+      *-absent) [ ! -e "$HOME/.test-auth" ] || fail "auth $auth_fault left a new credential" ;;
+      signal-existing)
+        cmp -s "$tmp/auth-before-failed-verify" "$HOME/.test-auth" &&
+          [ "$(test_file_mode "$HOME/.test-auth")" = 400 ] ||
+          fail "auth rename interruption lost the original bytes or mode" ;;
+      restore-failed)
+        set -- "$HOME"/.roundhouse-auth*
+        [ "$#" = 1 ] && cmp -s "$tmp/auth-before-failed-verify" "$1" &&
+          [ "$(test_file_mode "$1")" = 400 ] && grep -Fq "backup retained at $1" "$HOME/output" ||
+          fail "auth restore failure did not retain and report the private backup"
+        exit 0 ;;
+    esac
+    if find "$HOME" -name '.roundhouse-auth*' -print -quit | grep -q .; then
+      fail "auth $auth_fault left a temporary or backup file"
+    fi
+  )
+done
+
 if AUTH_CHECK_FAIL=1 "$cli" apply-plan "$tmp/auth-rollback-plan.json" \
   "$auth_rollback_plan_id" "$tmp/auth-rollback-result.jsonl" >/dev/null 2>&1; then
   fail "encrypted auth install succeeded despite failed native verification"

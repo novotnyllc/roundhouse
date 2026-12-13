@@ -85,7 +85,7 @@ invoke_pinned_ssh_client() (
 validate_node_identity_file() (
   identity=$1
   config=$2
-  check_private_owned_file "$identity" "node identity overlay"
+  check_private_owned_file "$identity" "node identity overlay" || exit 64
   jq -e --slurpfile config "$config" '
     . as $identity |
     type == "object" and
@@ -148,8 +148,8 @@ validate_node_identity_file() (
         ;;
     esac
   done
-  check_owner_only_file "$private_key" "node private key"
-  check_private_owned_file "$certificate" "node certificate"
+  check_owner_only_file "$private_key" "node private key" || exit 64
+  check_private_owned_file "$certificate" "node certificate" || exit 64
   check_private_owned_file "$known_hosts" "automation known-hosts file" || exit 64
   ssh_keygen=$(system_ssh_keygen_path) || exit 69
   tmp=$(mktemp -d "${TMPDIR:-/tmp}/roundhouse-identity.XXXXXX") || exit 64
@@ -236,7 +236,7 @@ validate_node_identity_file() (
 public_node_identity() (
   identity=$1
   config=$2
-  validate_node_identity_file "$identity" "$config"
+  validate_node_identity_file "$identity" "$config" || return
   jq -S '{
     schema:"roundhouse.originating-node-identity",schema_version:1,
     fleet_domain,node_id,node_key_fingerprint,fleet_ca_fingerprint,ca_generation,

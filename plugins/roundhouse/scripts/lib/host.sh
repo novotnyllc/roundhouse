@@ -308,7 +308,7 @@ check_private_owned_file() {
 }
 
 check_owner_only_file() {
-  check_private_owned_file "$1" "$2"
+  check_private_owned_file "$1" "$2" || return 64
   mode=$(file_mode "$1")
   permissions=$(printf '%s' "$mode" | sed 's/.*\(...\)$/\1/')
   [ "$(printf '%s' "$permissions" | cut -c 2-3)" = 00 ] || {

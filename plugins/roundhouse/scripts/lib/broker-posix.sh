@@ -438,7 +438,7 @@ make_posix_broker_envelope() (
   esac
   config=$(config_path)
   identity=$(identity_path)
-  validate_node_identity_file "$identity" "$config"
+  validate_node_identity_file "$identity" "$config" || return
   tmp=$(mktemp -d "${TMPDIR:-/tmp}/roundhouse-posix-envelope.XXXXXX")
   trap 'rm -rf "$tmp"' EXIT HUP INT TERM
   jq -e --argjson index "$index" '

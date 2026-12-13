@@ -439,7 +439,14 @@ matches.
   operator approves them, as Codex leaves them. Node is resolved PATH first,
   then Codex's bundled runtime
   (`%USERPROFILE%\.cache\codex-runtimes\codex-primary-runtime\dependencies\node\bin\node.exe`),
-  then Claude's. A refused registration is reported and `install` exits 75
+  then Claude's bundled Node as a last fallback. If none is available, the
+  Windows hook helper exits 69 and reports all three probes (`PATH node`,
+  `CODEX-BUNDLED node`, `Claude-bundled node`). Install Node on the Windows
+  PATH or repair Codex to restore its bundled `node.exe`. For
+  WSL interop recovery through a configured `wsl_interop_via` sibling, follow the
+  [fleet-agents routine](../fleet-agents/SKILL.md) and run the native Windows
+  tools from `/mnt/c`.
+  A refused registration is reported and `install` exits 75
   with the timers installed; `uninstall` removes the task.
 
 ```bash
@@ -480,10 +487,12 @@ Check the host's route before scheduled apt work. An explicit
 `privilege_lane: "disabled"` or a `legacy` route selected by
 `privilege_broker.automation_transport` opts out of scheduled apt actions
 on both cadences. The scheduler reads the inventory on the scheduled host.
-An invalid inventory or a missing machine entry holds local apt work. A host
-without an inventory can still use its enrolled lane, so record any opt-out
-on that host. Neither opt-out revokes an existing grant. Never switch routes
-or prompt for enrollment during a scheduled run.
+An invalid or inaccessible inventory, a missing machine entry, or a missing
+file named by `ROUNDHOUSE_CONFIG` holds local apt work. A host can use its
+enrolled lane without inventory only if `ROUNDHOUSE_CONFIG` is unset or
+empty and the default inventory is absent. Record any opt-out on that host.
+Neither opt-out revokes an existing grant. Never switch routes or prompt
+for enrollment during a scheduled run.
 
 On the local lane, require `ready` before the fast pass installs a missing
 apt package or the full pass refreshes metadata and upgrades unpinned
@@ -498,14 +507,23 @@ an owner-only queue. Before `roundhouse privilege-enroll HOST`, obtain
 explicit consent for persistent passwordless dispatch by the verified user
 on that host. See `roundhouse:fleet-hosts` for enrollment and revocation.
 
-After an upgrade, hold privileged work if the controller reports
-`incompatible_request_helper` or the lane reports `drifted` because the
-enrolled helper lacks request binding. Update the target plugin and
-launcher first. If the protected helper is incompatible or enrollment was
-interrupted, verify the host and user again and obtain fresh consent before
-re-running `roundhouse privilege-enroll HOST` from a terminal. Never clear a
-pending marker by hand. Require `privilege-lane-status` to report `ready`,
-then refresh inventory and seal a new plan for unsubmitted work.
+**Upgrading to request binding v2.** Hold new privileged work and reconcile
+outstanding requests on the original host before upgrading. Keep the sealed
+plan and any `lane-pending.json`. The new helper rejects queued v1 mutations
+and requests bound to a different enrollment (`enrollment_mismatch`). The
+new controller cannot look up plans without `lane_binding`. If the original
+receipt cannot be verified, keep the hold and reconcile the request ID with
+the target journal and fresh inventory. Never clear a pending marker by
+hand or replay a request with an unknown outcome.
+
+For `helper_upgrade_required` or `incompatible_request_helper`, update the
+target plugin and launcher first. If the protected helper lacks
+`lane-binding|2` or enrollment was interrupted, the lane reports `drifted`.
+Verify the hostname and user again and obtain fresh, separate consent for
+persistent dispatch on that host and account before re-running
+`roundhouse privilege-enroll HOST` in a terminal. Require
+`roundhouse privilege-lane-status HOST OUT.json` to report `ready`, then
+refresh inventory and seal a new plan only for work known to be unsubmitted.
 
 The catalog is closed. A request carries a package token and a
 version, never argv, an executable, an installer selector, an environment, a

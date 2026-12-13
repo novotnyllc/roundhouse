@@ -278,6 +278,42 @@ test_u1_contracts() {
     if invoke_windows_sftp_batch "$windows_route" "$tmp/u1-wrong-host-identity.json" "$tmp/request" 2>/dev/null; then
       fail "U1 sent a batch with a different bare host key"
     fi
+    # Both transports validate in conditionals. Keep the keys, signature and
+    # route pins valid so only the file safety check can stop the client.
+    mkdir "$tmp/u1-slot"
+    make_windows_readiness_slot test-windows "$tmp/u1-slot"
+    windows_sftp_submit_slot test-windows "$tmp/u1-slot"
+    assert_client_pin 22 RoundhouseRequest windows.example.invalid "$tmp/route-host-key.pub"
+    rm "$tmp/u1-slot/submit.batch" "$tmp/client.args"
+    for unsafe in overlay private-key certificate known-hosts; do
+      (
+        export ROUNDHOUSE_IDENTITY="$tmp/u1-unsafe-$unsafe.json"
+        cp "$tmp/identity-a.json" "$ROUNDHOUSE_IDENTITY"
+        case $unsafe in
+          overlay) chmod 666 "$ROUNDHOUSE_IDENTITY" ;;
+          private-key)
+            # A mode-0600 key can still have the wrong owner.
+            file_owner() {
+              if [ "$1" = "$u1_root/identity-a/node-key" ]; then printf 'other-owner\n'; else id -un; fi
+            } ;;
+          certificate|known-hosts)
+            field=certificate_path
+            [ "$unsafe" != known-hosts ] || field=known_hosts_path
+            ln -s "$(jq -r --arg field "$field" '.[$field]' "$tmp/identity-a.json")" "$tmp/u1-$unsafe"
+            jq --arg field "$field" --arg link "$tmp/u1-$unsafe" '.[$field]=$link' \
+              "$tmp/identity-a.json" >"$ROUNDHOUSE_IDENTITY" ;;
+        esac
+        if public_node_identity "$ROUNDHOUSE_IDENTITY" "$tmp/config.json" >/dev/null 2>&1; then
+          fail "U1 projected unsafe $unsafe"
+        fi
+        ssh_rc=0
+        sftp_rc=0
+        invoke_fixed_posix_dispatch test-apt "$tmp/request" "$tmp/response" 2>/dev/null || ssh_rc=$?
+        windows_sftp_submit_slot test-windows "$tmp/u1-slot" 2>/dev/null || sftp_rc=$?
+        [ "$ssh_rc" = 64 ] && [ "$sftp_rc" = 64 ] && [ ! -e "$tmp/client.args" ] ||
+          fail "U1 protected transport accepted unsafe $unsafe (SSH $ssh_rc, SFTP $sftp_rc)"
+      )
+    done
     if write_automation_host_key linux.example.invalid 2223 "$host_fingerprint" \
         "$tmp/identity-a/known-hosts" >/dev/null 2>&1; then
       fail "U1 fell back to bare host trust on a nondefault port"

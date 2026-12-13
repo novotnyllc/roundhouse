@@ -297,7 +297,8 @@ EOF
   printf '%s\n' "$(shasum -a 256 "$macos_bridge_broker" | awk '{print $1}')" \
     >"$macos_bridge_generation/broker.sha256"
   chmod 644 "$macos_bridge_generation"/*
-  ln -s generations/1 "$macos_bridge_root/etc/roundhouse/active"
+  macos_bridge_active=$macos_bridge_root/etc/roundhouse/active
+  ln -s generations/1 "$macos_bridge_active"
   macos_bridge_prepare() {
     ROUNDHOUSE_U2_FIXTURE_ROOT="$macos_bridge_root" ROUNDHOUSE_U2_FIXTURE_PLATFORM=macos \
       SUDO_UID="$(id -u)" SUDO_USER=roundhouse \
@@ -318,30 +319,44 @@ EOF
     fail "Homebrew admitted a request while re-enrollment was draining"
   rm "$macos_bridge_state/draining"
 
+  macos_pause_bridge() {
+    macos_pause=$tmp/macos-bridge-pause-$1
+    ROUNDHOUSE_U2_PAUSE_AT=homebrew-before-effect ROUNDHOUSE_U2_PAUSE_MARKER="$macos_pause" \
+      ROUNDHOUSE_U2_PAUSE_TIMEOUT=15 macos_bridge_prepare 2>"$macos_pause.stderr" &
+    macos_bridge_job=$!
+    for _ in $(seq 1 200); do
+      [ ! -e "$macos_pause" ] && kill -0 "$macos_bridge_job" 2>/dev/null || break
+      sleep 0.05
+    done
+    [ -f "$macos_pause" ] && [ -f "$macos_bridge_state/lock/active/homebrew" ] &&
+      [ "$(test_file_mode "$macos_bridge_state/lock/active")" = 700 ] ||
+      fail "Homebrew was not visible to the lifecycle drain barrier"
+  }
+  macos_expect_bridge_refusal() {
+    touch "$macos_pause.continue"
+    macos_bridge_rc=0
+    wait "$macos_bridge_job" || macos_bridge_rc=$?
+    [ "$macos_bridge_rc" = "$1" ] && grep -Fq "$2" "$macos_pause.stderr" &&
+      [ ! -e "$macos_bridge_state/lock/active" ] && [ ! -e "$tmp/macos-app-chown.log" ] ||
+      fail "Homebrew missed $2 during preflight or did not release admission"
+  }
+
   # A drain can start while the admitted bridge is checking protected files.
-  macos_pause=$tmp/macos-bridge-pause
-  ROUNDHOUSE_U2_PAUSE_AT=homebrew-before-effect ROUNDHOUSE_U2_PAUSE_MARKER="$macos_pause" \
-    ROUNDHOUSE_U2_PAUSE_TIMEOUT=15 macos_bridge_prepare 2>"$tmp/macos-paused" &
-  macos_bridge_job=$!
-  for _ in $(seq 1 200); do
-    [ ! -e "$macos_pause" ] && kill -0 "$macos_bridge_job" 2>/dev/null || break
-    sleep 0.05
-  done
-  [ -f "$macos_pause" ] && [ -f "$macos_bridge_state/lock/active/homebrew" ] &&
-    [ "$(test_file_mode "$macos_bridge_state/lock/active")" = 700 ] ||
-    fail "Homebrew was not visible to the lifecycle drain barrier"
+  macos_pause_bridge drain
   macos_bridge_rc=0
   macos_bridge_prepare 2>"$tmp/macos-busy" || macos_bridge_rc=$?
   [ "$macos_bridge_rc" = 75 ] && grep -Fq broker_busy "$tmp/macos-busy" ||
     fail "a second Homebrew bridge acquired busy admission"
   printf 'draining|2|operation=revoke\n' >"$macos_bridge_state/draining"
-  touch "$macos_pause.continue"
-  macos_bridge_rc=0
-  wait "$macos_bridge_job" || macos_bridge_rc=$?
-  [ "$macos_bridge_rc" = 75 ] && grep -Fq broker_draining "$tmp/macos-paused" &&
-    [ ! -e "$macos_bridge_state/lock/active" ] && [ ! -e "$tmp/macos-app-chown.log" ] ||
-    fail "Homebrew missed revocation during preflight or did not release admission"
+  macos_expect_bridge_refusal 75 broker_draining
   rm "$macos_bridge_state/draining"
+
+  # With no drain marker, the active generation alone must fence the effect.
+  mkdir "$macos_bridge_root/etc/roundhouse/generations/2"
+  macos_pause_bridge generation
+  ln -sfn generations/2 "$macos_bridge_active"
+  macos_expect_bridge_refusal 65 active_generation_changed
+  ln -sfn generations/1 "$macos_bridge_active"
   for macos_bad_bridge_args in \
       'prepare-app ../visual-studio-code' \
       'prepare-app visual-studio-code-insiders' \

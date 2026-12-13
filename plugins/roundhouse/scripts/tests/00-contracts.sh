@@ -329,6 +329,10 @@ assert_contains "$fleet_update_text" 'roundhouse fleet-schedule install'
 assert_contains "$fleet_update_text" 'systemd **user** timer pair'
 assert_contains "$fleet_update_text" 'per-user** scheduled task'
 case $fleet_update_text in
+  *'Windows hook helper exits 69'*'`PATH node`'*'`CODEX-BUNDLED node`'*'`Claude-bundled node`'*'WSL interop recovery'*) ;;
+  *) fail "fleet-update omits Windows hook runtime diagnostics or WSL recovery" ;;
+esac
+case $fleet_update_text in
   *'three-phase sync run'*)
     fail "fleet-update still schedules the deleted three-phase sync run"
     ;;

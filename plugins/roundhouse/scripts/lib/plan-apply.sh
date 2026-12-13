@@ -205,26 +205,26 @@ EOF
 
   temporary=$(mktemp "$parent/.roundhouse-auth.XXXXXX") || return 70
   backup=
-  installed=0
+  rollback_armed=0
   # shellcheck disable=SC2329 # invoked by the EXIT trap
   cleanup_auth_install() {
-    [ -z "$temporary" ] || rm -f "$temporary"
-    temporary=
-    if [ "$installed" -eq 1 ]; then
+    trap '' HUP INT TERM
+    # A same-directory rename consumes the staging file. Check before unlinking
+    # it so a failed mv leaves the original destination alone.
+    if [ -n "$temporary" ] && [ -e "$temporary" ]; then
+      rollback_armed=0
+      rm -f "$temporary"
+    fi
+    if [ "$rollback_armed" -eq 1 ]; then
       if [ -n "$backup" ]; then
-        if mv -f "$backup" "$destination"; then
-          backup=
-          installed=0
-        else
+        if ! mv -f "$backup" "$destination"; then
           printf 'roundhouse: failed to restore prior auth artifact; backup retained at %s\n' "$backup" >&2
         fi
-      else
-        rm -f "$destination"
-        installed=0
+      elif ! rm -f "$destination"; then
+        printf 'roundhouse: failed to remove unverified auth artifact\n' >&2
       fi
     elif [ -n "$backup" ]; then
       rm -f "$backup"
-      backup=
     fi
   }
   trap cleanup_auth_install EXIT
@@ -245,15 +245,16 @@ EOF
     chmod 600 "$backup" || return 70
     cp -p "$destination" "$backup" || return 70
   fi
+  # Bash can run a pending signal trap as soon as mv returns.
+  rollback_armed=1
   mv -f "$temporary" "$destination" || return 70
-  installed=1
   temporary=
 
   if ! "$@" >/dev/null 2>&1; then
     printf 'roundhouse: auth verification failed; restoring prior state\n' >&2
     return 70
   fi
-  installed=0
+  rollback_armed=0
   [ -z "$backup" ] || rm -f "$backup" || return 70
   backup=
   trap - EXIT HUP INT TERM
