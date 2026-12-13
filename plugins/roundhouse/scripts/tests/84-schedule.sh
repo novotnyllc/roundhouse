@@ -688,6 +688,30 @@ fleet_schedule_command "$@"'
         fail "the handoff ran a pass although another run held the lock"
       grep -q 'the run that holds it now sees it' "$sched_root/run.out" ||
         fail "the handoff did not leave the trigger to the run that holds the lock: $(cat "$sched_root/run.out")"
+      # Another writer can leave an enrollment pending after the store
+      # check, before the first lock acquisition or during the handoff.
+      sched_pending=$(fleet_instance_path store.local/enrollment-pending)
+      mkdir -p "$(dirname "$sched_pending")"
+      fleet_run_lock_take() {
+        if [ "$SCHED_LOCK_TAKES" -eq "$sched_prior" ]; then
+          fleet_lock_acquire "$3" || return 75
+          : >"$sched_pending"
+          sched_lock_release_real "$3" "$fleet_lock_nonce_held" || return 75
+        fi
+        SCHED_LOCK_TAKES=$((SCHED_LOCK_TAKES + 1))
+        sched_lock_take_real "$@"
+      }
+      for sched_prior in 0 1; do
+        SCHED_LOCK_TAKES=0
+        SCHED_LATE_TRIGGERS=$sched_prior
+        : >"$sched_calls"
+        sched_run --fast
+        [ "$sched_status" -eq 75 ] && [ -f "$sched_pending" ] &&
+          grep -q 'enrollment pending' "$sched_root/run.out" &&
+          [ "$(wc -l <"$sched_calls")" -eq "$sched_prior" ] && [ ! -e "$(fleet_lock_path)" ] ||
+          fail "pending enrollment before pass $((sched_prior + 1)) did not stop the run ($sched_status): $(cat "$sched_calls" "$sched_root/run.out")"
+        rm "$sched_pending"
+      done
       eval "fleet_run_lock_take() $(declare -f sched_lock_take_real | tail -n +2)"
       eval "fleet_lock_release() $(declare -f sched_lock_release_real | tail -n +2)"
       # A run whose lock is taken over mid-loop starts no further pass.

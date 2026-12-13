@@ -3571,6 +3571,9 @@ fleet_run_command() {
   trap '[ "$run_lock_held" != true ] || fleet_lock_release "$run_lock" "$run_lock_nonce" || :
     rm -rf "$run_tmp"' EXIT
   fleet_lock_signals_exit
+  # A writer may have left a pending enrollment since the store check.
+  # Recheck under the lock here and after each handoff, with cleanup armed.
+  fleet_enroll_reconciled || exit 75
   [ "$run_operated" = true ] || fleet_schedule_rotate_logs >/dev/null 2>&1 || :
   # §8.6: the abort button for a bad local apply, captured ONCE per run,
   # before its first pass and deliberately WITHOUT --ignore-working-copy (that
@@ -3636,6 +3639,7 @@ fleet_run_command() {
     esac
     run_lock_nonce=$fleet_lock_nonce_held
     run_lock_held=true
+    fleet_enroll_reconciled || exit 75
     run_round=$((run_round + 1))
     run_mode=fast
     printf 'roundhouse: a trigger arrived as this run released its lock; took it again and converging in-process\n'
