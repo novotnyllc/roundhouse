@@ -52,7 +52,9 @@ claude plugin install roundhouse@novotnyllc
 
 Check `codex plugin list --json` for `roundhouse` with `installed` and
 `enabled` both true, or `claude plugin list` for an enabled
-`roundhouse@novotnyllc`. Then open a new session.
+`roundhouse@novotnyllc`. Then open a new session. If the shell can’t find
+`roundhouse`, [locate the installed CLI](docs/guide.md#check-one-machine).
+You can use it without cloning this repository or editing your `PATH`.
 
 ## Start with a report
 

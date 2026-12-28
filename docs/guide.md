@@ -13,9 +13,34 @@ agent should choose a suitable host for work you have authorized.
 
 ## Check one machine
 
-On macOS, Linux or WSL, use Bash and `jq`. If you already have a
-`roundhouse` launcher on your path, set `CLI=roundhouse`. From the root
-of this repository you can use the bundled CLI directly.
+On macOS, Linux or WSL, use Bash and `jq`. If `roundhouse` is on your
+`PATH`, set `CLI=roundhouse`. Otherwise choose **one** option below.
+Keep the same shell open for the inventory.
+
+**Codex.** Find the enabled plugin’s version and check the standard cache
+location. This example uses the output of Codex CLI 0.180.0.
+
+```sh
+CLI=
+version=$(codex plugin list --marketplace novotnyllc --json |
+  jq -er '.installed[] | select(.pluginId == "roundhouse@novotnyllc" and .enabled) | .version') &&
+CLI="${CODEX_HOME:-$HOME/.codex}/plugins/cache/novotnyllc/roundhouse/$version/scripts/roundhouse" &&
+test -x "$CLI" && printf '%s\n' "$CLI"
+```
+
+**Claude Code.** Ask the client for the enabled plugin’s install path.
+
+```sh
+CLI=$(claude plugin list --json |
+  jq -er '.[] | select(.id == "roundhouse@novotnyllc" and .enabled) | .installPath + "/scripts/roundhouse"') &&
+test -x "$CLI" && printf '%s\n' "$CLI"
+```
+
+If the lookup fails or prints no path, stop and check the [installation](../README.md#install).
+For a custom cache, ask your client for the active plugin directory and
+set `CLI` to its `scripts/roundhouse` executable.
+
+**Source checkout.** From the root of this repository, use the bundled CLI.
 
 ```sh
 CLI=./plugins/roundhouse/scripts/roundhouse
@@ -61,7 +86,8 @@ local  snapshot          snapshot   present
 
 An `unavailable` privilege broker is expected on a machine without one.
 To inspect installed agent tools as well, add `--section agents` to the
-`collect` command.
+`collect` command. Compare each plugin with the listing for its own client.
+Claude Code can list built-in plugins even in a fresh configuration.
 
 An exit code of 2 from `collect` means partial results. Replace
 `render -` with `render --format json -` to inspect each record’s
