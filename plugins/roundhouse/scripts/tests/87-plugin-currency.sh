@@ -147,6 +147,10 @@ if [ "${1:-}" = app-server ] && [ "${2:-}" = --stdio ]; then
         [ ! -s "$PC_CODEX_SYNC_TO" ] || (sleep 1
           kill -0 "$server" 2>/dev/null || exit 0
           rev=$(cat "$PC_CODEX_SYNC_TO")
+          # Codex's own marketplace clone: a plain `git clone` found on PATH.
+          # A failed clone records nothing, as Codex's does.
+          [ -z "${PC_CODEX_CLONE_SRC:-}" ] || git -c safe.bareRepository=explicit \
+            clone -q "$PC_CODEX_CLONE_SRC" "$PC_CODEX_CLONE_DEST" >/dev/null 2>&1 || exit 0
           pc_catalog_dir=$PC_CODEX_ROOT/${PC_CODEX_CATALOG_DIR:-.agents/plugins}
           mkdir -p "$pc_catalog_dir"
           jq -n --arg rev "$rev" '{name: "novotnyllc", plugins: [
@@ -285,6 +289,61 @@ SH
       fleet_plugins_refresh "$pc/store" vireo '{}' '{}' fast "$pc" >/dev/null
       [ "$(fleet_plugins_memo_read codex novotnyllc attempted)" = "$pc_codex_head" ] ||
         fail "a fast-pass Codex sync was not remembered"
+      # A marketplace too big to clone within Codex's 30s limit: here a full
+      # clone fails ("early EOF") and only a partial one (--filter=blob:none)
+      # finishes. Roundhouse's app server must make Codex's own clone partial,
+      # or the marketplace is held for good; ROUNDHOUSE_CODEX_FULL_CLONE=1
+      # leaves Codex's clone alone and shows the hold.
+      (
+        mkdir -p "$pc/gitbin" "$pc/shim-tmp"
+        cat >"$pc/gitbin/git" <<SH
+#!/usr/bin/env bash
+case " \$* " in
+  *' clone '*)
+    printf '%s\\n' "\$*" >>"\$PC_GIT_LOG"
+    case " \$* " in
+      *' --filter=blob:none '*) ;;
+      *) printf '%s\\n' 'fatal: early EOF' >&2; exit 128 ;;
+    esac ;;
+esac
+exec "$REAL_GIT" "\$@"
+SH
+        chmod +x "$pc/gitbin/git"
+        pc_git --git-dir="$pc/codex-up.git" config uploadpack.allowFilter true
+        pc_codex_head=$(pc_commit codex-up 'a marketplace too big for a full clone')
+        printf '%s\n' "$pc_codex_head" >"$PC_CODEX_SYNC_TO"
+        printf 'novotnyllc%s%s%s%s\n' "$us" "$pc_codex_head" "$us" "$pc/codex-root" \
+          >"$pc/sync-targets"
+        PATH="$pc/gitbin:$PATH"
+        TMPDIR="$pc/shim-tmp"
+        export PATH TMPDIR PC_GIT_LOG="$pc/git-clones.log" \
+          PC_CODEX_CLONE_SRC="file://$pc/codex-up.git" PC_CODEX_CLONE_DEST="$pc/codex-cloned"
+        rm -rf "$PC_CODEX_CLONE_DEST"
+        : >"$PC_GIT_LOG"
+        pc_out=$(ROUNDHOUSE_CODEX_FULL_CLONE=1 ROUNDHOUSE_CODEX_SYNC_WAIT_MS=2500 \
+          fleet_plugins_codex_sync "$pc/sync-targets")
+        grep -Fq 'clone' "$PC_GIT_LOG" && ! grep -Fq 'filter' "$PC_GIT_LOG" ||
+          fail "the opt-out did not leave Codex's clone alone: $(cat "$PC_GIT_LOG")"
+        [ "$(fleet_plugins_memo_read codex novotnyllc attempted)" != "$pc_codex_head" ] ||
+          fail "a marketplace whose full clone failed was remembered as synced"
+        case $pc_out in
+          *'hold  marketplace novotnyllc (codex) — Codex did not sync it'*) ;;
+          *) fail "a marketplace too big to clone was not held: $pc_out" ;;
+        esac
+        rm -rf "$PC_CODEX_CLONE_DEST"
+        : >"$PC_GIT_LOG"
+        pc_out=$(ROUNDHOUSE_CODEX_SYNC_WAIT_MS=5000 \
+          fleet_plugins_codex_sync "$pc/sync-targets")
+        grep -Fq -- '-c safe.bareRepository=explicit clone --filter=blob:none' "$PC_GIT_LOG" ||
+          fail "Codex's marketplace clone was not made partial: $(cat "$PC_GIT_LOG")"
+        [ "$(pc_git -C "$PC_CODEX_CLONE_DEST" config remote.origin.partialclonefilter)" = blob:none ] ||
+          fail "the marketplace clone is not a partial clone"
+        [ "$(pc_git -C "$PC_CODEX_CLONE_DEST" rev-parse HEAD)" = "$pc_codex_head" ] ||
+          fail "the partial clone did not reach the wanted revision"
+        [ "$(fleet_plugins_memo_read codex novotnyllc attempted)" = "$pc_codex_head" ] ||
+          fail "a marketplace Codex cloned partially was not remembered: $pc_out"
+        [ -z "$(ls -A "$pc/shim-tmp")" ] || fail "the git shim directory was left behind"
+      )
       # One startup syncs every marketplace. A slow root missing its
       # deadline must not discard the result for a fast root that finished.
       (
