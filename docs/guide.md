@@ -2,7 +2,14 @@
 
 [Install the plugin](../README.md#install) for Codex or Claude Code, or
 try the local example from a checkout of this repository. Inventory works on
-one machine. A shared store is optional.
+one machine with no shared store, SSH setup, or scheduler.
+
+The first check below answers a small question. Can Roundhouse collect and
+validate a snapshot of this computer? Later, check whether another machine
+can test a specific commit or find out why an update is on hold.
+
+[Use Roundhouse with Railyard](https://railyard.express/start/) when an
+agent should choose a suitable host for work you have authorized.
 
 ## Check one machine
 
@@ -41,20 +48,29 @@ JSON
 )
 ```
 
-Validation succeeds silently. Look for a row like this in the rendered
-table, with your own hostname in the last column.
+Validation succeeds silently. A successful report looks like this example,
+with your hostname in the summary column and tab-separated fields.
 
 ```text
-HOST   KIND  ID     STATUS   SUMMARY
-local  host  local  present  laptop
+HOST   KIND              ID         STATUS       SUMMARY
+local  host              local      present      <your-hostname>
+local  operation         collect    present
+local  privilege_broker  readiness  unavailable
+local  snapshot          snapshot   present
 ```
 
 An `unavailable` privilege broker is expected on a machine without one.
+To inspect installed agent tools as well, add `--section agents` to the
+`collect` command.
+
 An exit code of 2 from `collect` means partial results. Replace
 `render -` with `render --format json -` to inspect each record’s
-`errors`. Keep that output private. For a missing or invalid file, check
-the path, JSON and file permissions. Collection requires a regular file
-you own, with no symlink and no group or world write access.
+`errors`. To save a snapshot, replace the pipe and render step with
+`--output host.jsonl` in a private directory. Use a new filename and verify
+it with `"$CLI" validate host.jsonl`. Keep snapshots private because they
+can identify machines and projects. For a missing or invalid file, check the
+path, JSON and file permissions. Collection requires a regular file you own,
+with no symlink and no group or world write access.
 
 For regular use, Roundhouse reads `ROUNDHOUSE_CONFIG` first, then
 `${XDG_CONFIG_HOME:-$HOME/.config}/roundhouse/config.json`.
@@ -70,11 +86,9 @@ Start with an SSH alias that already works from this computer. Replace
 you’ll use in later requests.
 
 ```text
-Add office-mac as build-mac
-with Roundhouse. Show me the
-config and prerequisites
-before making changes.
-Skip shared sync for now.
+Use Roundhouse to plan adding office-mac as build-mac.
+Show the config and prerequisites. Skip shared sync.
+Stop before making changes.
 ```
 
 [The fleet-hosts skill](../plugins/roundhouse/skills/fleet-hosts/SKILL.md) checks the
@@ -113,8 +127,10 @@ For a job decision, ask the [readiness skill](../plugins/roundhouse/skills/fleet
 to check the required repository, tools, login and transport. A clean
 checkout at the wrong commit can still pass the CLI preflight. For
 native Windows, ask for Windows evidence even when connecting through WSL.
-[Transport options](agents/transports.md) explain which checks each route
-supports.
+For [Codex remote-control](https://railyard.express/integrations/codex-remote-control/)
+hosts, CLI preflight emits findings because readiness requires
+controller-side evidence. [Transport options](agents/transports.md) explain
+which checks each route supports.
 
 ## Trace a held update
 
@@ -154,5 +170,32 @@ skills.sh with an explicit selection. Without that manager the install
 stays on hold. Existing skills and their update metadata stay in place.
 
 [Operate a fleet](https://railyard.express/roundhouse/operating/)
-covers schedules, reviews and recovery. For repository changes, start with
-[the contributor instructions](../AGENTS.md).
+covers schedules, reviews and recovery.
+
+## Boundaries and recovery
+
+- **Approving changes** — Inventory and the CLI preflight leave host
+  configuration in place. Shared store enrollment, `fleet-schedule install`, and
+  privileged lanes (`privilege-enroll`) each require a separate explicit
+  request.
+- **Host boundaries** — Each OS and harness boundary requires its own
+  evidence. WSL results never substitute for native Windows proof, SSH
+  reachability never proves agent access or permission to dispatch, and
+  fleet membership grants no authority to transfer data or run work.
+- **Codex remote-control task lifecycle** — Completed visible tasks stay
+  resumable. Task archival, worktree cleanup, and task deletion are
+  separate actions. Authorize each explicitly if needed.
+  See the [remote-control contract](../plugins/roundhouse/references/codex-remote-control.md).
+- **Stop scheduled updates** — Check `"$CLI" fleet-schedule status`.
+  Remove Roundhouse-managed jobs with `"$CLI" fleet-schedule uninstall`.
+  If the host uses `"scheduler": "external"`, stop the routine or supervisor
+  that runs `fleet-run` separately. Uninstalling jobs leaves it running.
+- **Undo an update** — Stopping a schedule leaves previous changes in place.
+  [Rollback](../plugins/roundhouse/skills/fleet-agents/SKILL.md#rollback)
+  sends a signed revert through review. It changes the desired settings.
+  For instance, reverting a hook setting cannot undo what the hook already
+  did. See [Operating](https://railyard.express/roundhouse/operating/)
+  for held changes and [Store recovery](https://railyard.express/roundhouse/store-recovery/)
+  for renewal, changes of authority and recovery checkpoints.
+
+For repository changes, start with [the contributor instructions](../AGENTS.md).

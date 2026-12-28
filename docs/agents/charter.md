@@ -17,7 +17,7 @@ they meet. It works independently of a dispatcher.
   checks authentication artifacts and native sessions.
 - **Updates** — `fleet-update` handles packages, Node and update schedules.
   [Agent Utilities](https://github.com/novotnyllc/agent-utilities) provides
-  optional chezmoi integration through `fleet-chezmoi`.
+  optional integrations such as `fleet-chezmoi` and `one-password`.
 - **Connections** — `remote-mac` and `ssh-doctor` handle remote administration
   and diagnosis. See [transports and privileged lanes](transports.md).
   `mcp-shim` connects Codex and Claude Code to desktop MCP servers that
@@ -25,10 +25,14 @@ they meet. It works independently of a dispatcher.
 
 ## Belongs elsewhere
 
-[Railyard](https://railyard.express/) owns work placement,
-delivery, model selection and review gates. Its orchestrator uses Roundhouse
-to check candidate hosts before dispatch. Fleet membership alone grants no
-authority to transfer data or run work.
+[Railyard](https://railyard.express/) owns work placement, [engineering
+delivery](https://railyard.express/delivery/), ongoing product management
+([Manage](https://railyard.express/skills/manage/)), model selection and review
+gates. Its orchestrator uses Roundhouse to check candidate hosts before
+dispatch. Fleet membership alone grants no authority to transfer data or run
+work, and [Codex remote-control](https://railyard.express/integrations/codex-remote-control/)
+task archival, worktree cleanup, and deletion remain separate explicit grants.
 
 Use each tool’s own manager to install or change it. Keep general-purpose
-craft skills outside Roundhouse.
+craft skills (such as those in [Agent Utilities](https://github.com/novotnyllc/agent-utilities))
+outside Roundhouse.
