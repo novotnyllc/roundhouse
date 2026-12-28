@@ -21,6 +21,7 @@ Keep the same shell open for the inventory.
 location. This example uses the output of Codex CLI 0.180.0.
 
 ```sh
+CLI=
 version=$(codex plugin list --marketplace novotnyllc --json |
   jq -er '.installed[] | select(.pluginId == "roundhouse@novotnyllc" and .enabled) | .version') &&
 CLI="${CODEX_HOME:-$HOME/.codex}/plugins/cache/novotnyllc/roundhouse/$version/scripts/roundhouse" &&
