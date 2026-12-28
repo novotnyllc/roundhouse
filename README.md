@@ -5,13 +5,31 @@
 **Find out which machines can run your agent work and what’s missing.**
 
 Roundhouse is a plugin for Codex and Claude Code. Check one laptop, compare
-plugins across machines, or keep a whole fleet in sync. Use it on its own or
-with [Railyard](https://railyard.express/), which decides where
-to run the work.
+plugins across machines, or keep a fleet in sync. Use it on its own or with
+[Railyard](https://railyard.express/), which coordinates work and delivery.
 
 [Try a local inventory](docs/guide.md#check-one-machine) ·
 [Add a remote Mac](docs/guide.md#add-a-remote-mac) ·
 [Read the Roundhouse guide](https://railyard.express/roundhouse/)
+
+## Should you use it?
+
+Use it when a command works on your laptop but fails on a build machine.
+Compare installed tools, plugins, runtimes and checkouts before changing
+either setup. On one machine, start with an inventory. You can leave SSH,
+shared storage and scheduled updates for later.
+
+Skip the plugin if your current tools already answer these questions and
+you have no need for repeatable reports or remote work.
+
+## How it fits
+
+- [Railyard](https://railyard.express/) coordinates a [delivery](https://railyard.express/delivery/)
+  or tracks a product initiative with [Manage](https://railyard.express/skills/manage/).
+  It can ask Roundhouse whether a machine is ready before assigning a job.
+  [Either plugin works on its own](https://railyard.express/start/).
+- [Agent Utilities](https://github.com/novotnyllc/agent-utilities) supplies
+  individual tools such as `fleet-chezmoi`, `one-password` and `cleanup-codex`.
 
 ## Install
 
@@ -39,20 +57,21 @@ Check `codex plugin list --json` for `roundhouse` with `installed` and
 ## Start with a report
 
 ```text
-Use Roundhouse here. List my
-plugins or show me a proposed
-config if I need one.
-Don't change anything.
+Use Roundhouse to list the agent plugins on this machine only.
+If you need a config, show me a proposal first.
+Don't change settings, install anything or contact other hosts.
 ```
 
-A first inventory needs no shared store. Once you have a second machine,
-use its configured name to ask a more specific question.
+Check the report against the plugin list from installation. If you need a
+configuration, [try a temporary one](docs/guide.md#check-one-machine).
+
+For a remote check, open a project at the commit you want to test. Replace
+`build-mac` with a configured machine name.
 
 ```text
-Can build-mac test this SHA?
-Check the repo, tools and
-login. Show me any blockers.
-Don't run tests or make edits.
+Use Roundhouse to check whether build-mac can test my current commit.
+Compare the checkout, tools and login. Show me any blockers.
+Do not run tests or make changes.
 ```
 
 Expect a verdict of **ready**, **not ready** or **unknown**, with evidence
@@ -84,6 +103,15 @@ signed changes, applies eligible updates and records what happened when you
 run `fleet-run`. Enable scheduled runs separately with `fleet-schedule install`.
 [Trace a held update](docs/guide.md#trace-a-held-update) to see which
 setting won and what still needs attention.
+
+## Boundaries and recovery
+
+A readiness check authorizes no repairs or job launches. You decide whether
+to enroll a machine, schedule updates or enable privileged work. After a
+[Codex remote-control task](https://railyard.express/integrations/codex-remote-control/)
+finishes, the task stays available to resume. Archiving it, removing its
+worktree and deleting the task each need separate permission.
+[See how to stop schedules and recover a store](docs/guide.md#boundaries-and-recovery).
 
 ## License
 
